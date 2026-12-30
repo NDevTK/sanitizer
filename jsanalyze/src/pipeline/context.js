@@ -1184,6 +1184,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     refinementScope: new WeakMap(),
     liveMaps: new Set(),
     scopedMutBumps: 0,
+    objMutBumps: 0,
     lastGlobalMut: 0,
     maxRefinementEpoch: new WeakMap(),
     liveRefCacheEpoch: -1,
@@ -1450,6 +1451,10 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     discardReturn: false,
     saveOnlyRegOrigin: null,
     blockStrongOverwritten: null,
+    observedPromiseBox: false,
+    observedSingletonId: false,
+    emittedFlows: null,
+    emittedFlowCalls: 0,
   });
 
   return Object.seal({

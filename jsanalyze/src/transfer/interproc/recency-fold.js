@@ -327,6 +327,7 @@ function collectLeakedRecencyIds(ctx, res, recencyAllocs, snap) {
     const promBoxes = ctx.events.promiseResolveBoxes;
     if (promBoxes && promBoxes.size > 0 &&
         (promBoxes.size !== snap.promBoxesBefore || (ctx.epochs.promise || 0) !== snap.promEpochBefore)) {
+      if (ctx.frame) ctx.frame.observedPromiseBox = true;
       for (const box of promBoxes.values()) {
         if (!box) continue;
         if (box.objId && recencyAllocs.has(box.objId)) leaked.add(box.objId);
@@ -1367,6 +1368,7 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   if (ctx.events) {
     const promBoxes = ctx.events.promiseResolveBoxes;
     if (promBoxes && promBoxes.size > 0) {
+      if (ctx.frame) ctx.frame.observedPromiseBox = true;
       for (const box of promBoxes.values()) {
         if (!box) continue;
         if (box.objId === recentId) return null;

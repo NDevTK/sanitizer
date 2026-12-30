@@ -569,6 +569,205 @@ const tests = [
         'inspectTag should not fail structural reuse on unused envCellId fixedOid, got ' + JSON.stringify(hot && hot.missReasons));
     },
   },
+  {
+    name: 'promiseEpoch decoupling reuses non-promise summaries across unrelated settlements while keeping promise-reading callees sound',
+    async fn() {
+      const code = `
+        function formatLabel(prefix, name) {
+          return prefix + ':' + name;
+        }
+        var a = formatLabel('id', 'alpha');
+        var p = new Promise(function(resolve) {
+          resolve(location.hash);
+        });
+        var b = formatLabel('id', 'alpha');
+        if (a !== 'id:alpha' || b !== 'id:alpha') {
+          document.getElementById('dead-prom').innerHTML = location.search;
+        }
+        function readProm(pr) {
+          pr.then(function(v) {
+            document.getElementById('prom-out').innerHTML = v;
+          });
+        }
+        var pClean = Promise.resolve('ok');
+        readProm(pClean);
+        readProm(p);
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'promiseEpoch decoupling test must converge cleanly');
+      assertEqual(tr.taintFlows.length, 1, 'only settled tainted promise p must flow; clean pClean and dead branch stay clean');
+      const hot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'formatLabel');
+      assert(hot && hot.summaryHits >= 1,
+        'formatLabel must hit summary cache across unrelated promise settlement, got ' + JSON.stringify(hot && { hits: hot.summaryHits, missR: hot.missReasons }));
+    },
+  },
+  {
+    name: 'Scoped obj-only summary hit replay preserves unrelated DOM/JSON refinements while invalidating mutated object refinements',
+    async fn() {
+      const code = `
+        function bumpCounter(box) {
+          box.n = box.n + 1;
+          return box.n;
+        }
+        var c1 = { n: 0 };
+        var c2 = { n: 0 };
+        bumpCounter(c1);
+        var el = document.getElementById('panel');
+        if (el && el.tagName === 'DIV') {
+          bumpCounter(c2);
+          if (el.tagName !== 'DIV') {
+            document.getElementById('dead-dom').innerHTML = location.hash;
+          }
+        }
+        var box = { k: 'safe' };
+        function mutateKey(o) { o.k = location.search; }
+        mutateKey({ k: 'safe' });
+        if (box.k === 'safe') {
+          mutateKey(box);
+          document.getElementById('mut-out').innerHTML = box.k;
+        }
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'scoped objMutBumps test must converge cleanly');
+      assertEqual(tr.taintFlows.length, 1, 'mutated box.k must flow while unrelated DOM refinement el.tagName === DIV stays live across obj-only hit');
+      const hot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'bumpCounter');
+      assert(hot && hot.summaryHits >= 1,
+        'bumpCounter should hit summary cache on c2, got ' + JSON.stringify(hot && { hits: hot.summaryHits, missR: hot.missReasons }));
+    },
+  },
+  {
+    name: 'Flow-emitting summary replay preserves distinct cross-file caller callSites and postMessage origin-check suppression',
+    async fn() {
+      const files = {
+        'index.html': [
+          '<div id="trusted-msg"></div>',
+          '<script src="lib.js"></script>',
+          '<script src="app.js"></script>',
+        ].join('\n'),
+        'lib.js': [
+          'function writeHtml(el, val) {',
+          '  el.innerHTML = val;',
+          '}',
+          'function nav(u) {',
+          '  location.href = u;',
+          '}',
+        ].join('\n'),
+        'app.js': [
+          'function callerA(x) { nav(x); }',
+          'function callerB(x) { nav(x); }',
+          'function callerC(x) { nav(x); }',
+          'var src = location.hash;',
+          'callerA(src);',
+          'callerB(src);',
+          'callerC(src);',
+          'window.addEventListener("message", function(e) {',
+          '  if (e.origin === location.origin) {',
+          '    writeHtml(document.getElementById("trusted-msg"), e.data);',
+          '  }',
+          '});',
+        ].join('\n'),
+      };
+      const tr = await api.analyze(files, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'flow-emitting summary replay test must converge cleanly');
+      const navFlows = tr.taintFlows.filter(f => f.sink && f.sink.prop === 'href');
+      assert(navFlows.length >= 1, 'location.hash -> location.href flow must be reported');
+      const allCallLines = new Set();
+      for (const f of navFlows) {
+        if (Array.isArray(f.callSites)) {
+          for (const cs of f.callSites) {
+            if (cs && cs.file === 'app.js' && cs.line != null) allCallLines.add(cs.line);
+          }
+        }
+      }
+      assert(allCallLines.has(1) && allCallLines.has(2) && allCallLines.has(3) && allCallLines.has(7),
+        'replayed flows must preserve callerA/B/C immediate and outer callSites (lines 1, 2, 3, 7), got ' + JSON.stringify(Array.from(allCallLines)));
+      const msgFlows = tr.taintFlows.filter(f => f.source && f.source.some(s => s && s.label === 'postMessage'));
+      assertEqual(msgFlows.length, 0, 'origin-checked postMessage call must stay suppressed');
+      const hot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'nav');
+      assert(hot && hot.summaryHits >= 1,
+        'nav should hit flow-emitting summary on third caller, got ' + JSON.stringify(hot && { hits: hot.summaryHits, missR: hot.missReasons }));
+    },
+  },
+  {
+    name: 'observedSingletonId shares structural summaries across singleton and multi-allocated objects unless identity equality is observed',
+    async fn() {
+      const code = `
+        function readTag(o) { return o.tag; }
+        var single = { tag: 'ok' };
+        var pool = [];
+        for (var i = 0; i < Number(location.search); i++) pool.push({ tag: 'ok' });
+        var r1 = readTag(single);
+        var p0 = pool[0];
+        var r2 = p0 ? readTag(p0) : 'ok';
+        if (r1 !== 'ok' || r2 !== 'ok') {
+          document.getElementById('dead-sing').innerHTML = location.hash;
+        }
+
+        function sameRef(a, b) { return a === b; }
+        var s1 = { v: 1 };
+        var s2 = { v: 1 };
+        if (sameRef(s1, s2)) {
+          document.getElementById('dead-eq').innerHTML = location.search;
+        }
+        var items = [];
+        for (var j = 0; j < Number(location.search); j++) items.push({ v: 1 });
+        // Multi-allocated cell aliases itself across opaque loop iterations; sameRef must NOT falsely prove false.
+        if (sameRef(items[0], items[1])) {
+          document.getElementById('may-eq').innerHTML = location.hash;
+        }
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'observedSingletonId test must converge cleanly');
+      assertEqual(tr.taintFlows.length, 1, 's1 === s2 stays pruned, readTag stays clean, and multi-allocated items[0] === items[1] remains sound');
+      const hot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'readTag');
+      assert(hot && hot.summaryHits >= 1,
+        'readTag should hit structural summary across singleton vs multi-allocated object, got ' + JSON.stringify(hot && { hits: hot.summaryHits, missR: hot.missReasons }));
+    },
+  },
+  {
+    name: 'Recursion fixpoint Pass 2 preserves callee #r recency hoisting while opaque loops fold cached non-loop factories',
+    async fn() {
+      const code = `
+        function makeEntry(k, v) {
+          var o = {};
+          o[k] = v;
+          return o;
+        }
+        function buildConfig(val) {
+          var a = makeEntry('safe', 'ok');
+          var b = makeEntry('user', val);
+          return { a: a, b: b };
+        }
+        function stepRec(depth, val) {
+          var cfg = buildConfig(val);
+          if (depth <= 0) return cfg;
+          var next = stepRec(depth - 1, 'clean');
+          return { cur: cfg, next: next };
+        }
+        var res = stepRec(2, location.hash);
+        document.getElementById('rec-safe').innerHTML = res.cur.a.safe;
+        document.getElementById('rec-vuln').innerHTML = res.cur.b.user;
+
+        // Pre-warm makeEntry outside loop (hoists #r), then call inside opaque loop: must not trigger hoistedRecencyDiff.
+        var pre = makeEntry('k', 'init');
+        function parseToks(s) {
+          var cur = s;
+          var acc = [];
+          while (cur.length > 0) {
+            acc.push(makeEntry('raw', cur));
+            cur = cur.slice(1);
+          }
+          return acc;
+        }
+        var toks = parseToks(location.search);
+        if (toks.length > 0) document.getElementById('loop-vuln').innerHTML = toks[0].raw;
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'recursion Pass-2 recency hoisting test must converge cleanly');
+      assertEqual(tr.taintFlows.length, 2, 'res.cur.b.user and toks[0].raw must flow while res.cur.a.safe stays unaliased and clean');
+    },
+  },
 ];
 
 module.exports = { tests };
+

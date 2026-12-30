@@ -10,7 +10,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const GEN = require('../../generations.js');
 const { REASONS } = require('../../assumptions.js');
-const { noteArrayLengthShrunk, calleeSiteContextKey, callStackAllowsDeepPeerSlots, findHeapCellMentioningObjId, recvAllocMask, recordRecvAllocCheck, collectReachableHeapTaintRaw, taintReachFingerprint, propagateTaintReachCheckToParent, isCleanOwnWritableDataProp, frameMatchesAllocObjId } = require('../primitives.js');
+const { noteArrayLengthShrunk, calleeSiteContextKey, callStackInOpaqueLoop, callStackAllowsDeepPeerSlots, findHeapCellMentioningObjId, recvAllocMask, recordRecvAllocCheck, collectReachableHeapTaintRaw, taintReachFingerprint, propagateTaintReachCheckToParent, isCleanOwnWritableDataProp, frameMatchesAllocObjId } = require('../primitives.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerNeedsMissDetail, describeCellDiffForProfile } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -179,7 +179,7 @@ function lookupCallSummary(summaryMeta, callArgs) {
     buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, callerFinalSlots, callerLiveBindings, canParamMask, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, extraArgsTag, getAlphaCanon, getBaseCacheKey, getCallerCapturedKeys, getFpAnyPBaseKey, getFpAnyPSiteKey, getFpAnyPSiteKeyNoFk, getFpBaseKey, getFpSiteKey, getFpSiteKeyNoFk, getHeapTag, getPureAnyPathKey, getPureCacheKey, getSiteCacheKey, getSiteCacheKeyNoFk, getStructCanon, hasPureKeys, matchSlotReadSnap, parentBranchTestSyms, parentReadLog, parentSlotReadLog, pathKey, pathProjOk, preEp, rawPreCallHeap,
   } = summaryMeta;
   const {
-    activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx, enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive, loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state, thisValue,
+    activeForInKey, allocChildSym, calleeFn, callerPath, callerShadowsLiveSlot, ctx, enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive, loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, replayCachedTaintFlows, state, thisValue,
   } = callArgs;
   let calleeResult = null;
   let cacheHit = false;
@@ -284,7 +284,15 @@ function lookupCallSummary(summaryMeta, callArgs) {
     };
     // Cheap O(1) guards checked BEFORE heap cell / slot comparisons so
     // non-matching entries reject immediately without touching the heap.
+    const curPromiseEpoch = preEp.hasPromiseBoxes ? preEp.promiseEpoch : -1;
     const cheapGuardsOk = (e) => {
+      if (e.requiredPromiseEpoch !== undefined && e.requiredPromiseEpoch !== curPromiseEpoch) {
+        if (trackMiss) {
+          lastGuardReason = 'epochDiff';
+          if (needGuardDetail) lastGuardDetail = 'promiseEpoch:' + e.requiredPromiseEpoch + '->' + curPromiseEpoch;
+        }
+        return false;
+      }
       if (e.requiredMutCount != null && e.requiredMutCount !== preEp.mutCount) {
         if (trackMiss) {
           lastGuardReason = 'mutCountDiff';
@@ -355,7 +363,9 @@ function lookupCallSummary(summaryMeta, callArgs) {
         }
       }
       if (e.hoistedRecency && e.hoistedRecency.length > 0) {
-        if (!ctx.frame || !ctx.frame.recencyPreHeap || isRecursive || existingRecRoot || enclosingSccHead) {
+        if (!ctx.frame || !ctx.frame.recencyPreHeap || isRecursive || existingRecRoot || enclosingSccHead ||
+            (state && state.callStack && state.callStack.length > 0 &&
+              callStackInOpaqueLoop(state.callStack, !!(ctx && ctx.step && ctx.step.inLoopBlock)))) {
           if (trackMiss) {
             lastGuardReason = 'hoistedRecencyDiff';
             if (needGuardDetail) lastGuardDetail = 'hoistedRecency:frame';
@@ -599,7 +609,7 @@ function lookupCallSummary(summaryMeta, callArgs) {
     if (!cacheHit && (km & 28)) {
       const bHit = (km & 4)
         ? matchMapSlot(calleeFn._summaryCache.get(getBaseCacheKey()),
-          (e) => checkSlotGuards(e, false, false))
+          (e) => checkSlotGuards(e, true, false))
         : null;
       if (bHit) {
         calleeResult = bHit;
@@ -934,6 +944,16 @@ function lookupCallSummary(summaryMeta, callArgs) {
           if (!e.canonReadSpecs || e.canonReadSpecs.length !== sc.canonCells.length) {
             if (trackMiss && !missReason) missReason = 'structLenDiff';
             return false;
+          }
+          if (e.requiredSingBits) {
+            const rsb = e.requiredSingBits;
+            const csb = sc.canonSingBits;
+            for (let ci = 0; ci < rsb.length; ci++) {
+              if (rsb[ci] !== csb[ci]) {
+                if (trackMiss && !missReason) missReason = 'structSingDiff';
+                return false;
+              }
+            }
           }
           const fixedOids = e.fixedCanonOids || null;
           if (fixedOids) {
@@ -1533,6 +1553,15 @@ function lookupCallSummary(summaryMeta, callArgs) {
     else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id, forInKey: activeForInKey || null, heapTag: getHeapTag() }, missDetail);
   }
   if (cacheHit) {
+    if (calleeResult && calleeResult.requiredPromiseEpoch !== undefined && ctx && ctx.frame) {
+      ctx.frame.observedPromiseBox = true;
+    }
+    if (calleeResult && calleeResult.observedSingletonId && ctx && ctx.frame) {
+      ctx.frame.observedSingletonId = true;
+    }
+    if (calleeResult && calleeResult.exactFlowOnly && calleeResult.emittedFlows && replayCachedTaintFlows) {
+      replayCachedTaintFlows(ctx, calleeResult.emittedFlows, callerPath, loc);
+    }
     if (calleeResult && calleeResult.requiredJobKey !== undefined) {
       GEN.noteSourceRead(ctx);
     }
@@ -1695,7 +1724,11 @@ function lookupCallSummary(summaryMeta, callArgs) {
       }
     }
     if (calleeResult && calleeResult.mutatedRefinements && ctx.gens.hasRefinements) {
-      ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
+      if (calleeResult.mutatedRefinements === 'obj') {
+        GEN.markObjHeapMutated(ctx);
+      } else {
+        ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
+      }
     }
     if (parentBranchTestSyms && calleeResult) {
       if (calleeResult.testedSyms) {
@@ -1961,7 +1994,7 @@ function lookupCallSummary(summaryMeta, callArgs) {
       for (const fid of calleeResult.usedEnvCellFns) ctx.frame.usedEnvCellFns.add(fid);
     }
     if (calleeResult.siteCtxFlags && ctx && ctx.frame) {
-      const keepMask = (ctx.step && ctx.step.inLoopBlock) ? 6 : 14;
+      const keepMask = (ctx.step && ctx.step.inLoopBlock) ? 6 : 46;
       const propSiteCtx = (calleeResult.siteCtxFlags & keepMask) | ((calleeResult.siteCtxFlags & 16) >> 1);
       if (propSiteCtx) ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | propSiteCtx;
     }

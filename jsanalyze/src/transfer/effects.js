@@ -964,6 +964,7 @@ const _epochSnapCache = new WeakMap();
 const _EMPTY_EPOCH_SNAP = Object.freeze({
   mutSeq: 0,
   mutCount: 0,
+  objMutBumps: 0,
   tamperEpoch: 0,
   promiseEpoch: 0,
   hasPromiseBoxes: false,
@@ -980,6 +981,7 @@ function snapshotEpochs(ctx) {
   if (!ctx) return _EMPTY_EPOCH_SNAP;
   const mutSeq = (ctx.epochs && ctx.epochs.mutSeq) || 0;
   const mutCount = (ctx.epochs && ctx.epochs.mutCount) || 0;
+  const objMutBumps = (ctx.gens && ctx.gens.objMutBumps) || 0;
   const tamperEpoch = (ctx.tamper && ctx.tamper.epoch) || 0;
   const hasPromiseBoxes = !!(ctx.events && ctx.events.promiseResolveBoxes.size > 0);
   const promiseEpoch = hasPromiseBoxes ? ((ctx.epochs && ctx.epochs.promise) || 0) : 0;
@@ -1009,6 +1011,7 @@ function snapshotEpochs(ctx) {
   if (rec &&
       rec.mutSeq === mutSeq &&
       rec.mutCount === mutCount &&
+      rec.objMutBumps === objMutBumps &&
       rec.tamperEpoch === tamperEpoch &&
       rec.promiseEpoch === promiseEpoch &&
       rec.hasPromiseBoxes === hasPromiseBoxes &&
@@ -1028,16 +1031,14 @@ function snapshotEpochs(ctx) {
   const tamperedMethodsKey = (rec && rec.tmRef === tmRef && rec.tmSize === tmSize)
     ? rec.snap.tamperedMethodsKey
     : (tmSize > 0 ? Array.from(tmRef).sort().join(',') : '');
-  const tagBase = (hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
-    (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
+  const tagBase = (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
     (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
     (opaqueBits ? '|ob=' + opaqueBits : '') +
     (opaqueCallableKeysEpoch ? '|ck=' + opaqueCallableKeysEpoch : '');
   const tagMc = mutCount
-    ? ((hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
-        (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
+    ? ((jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
         (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
@@ -1048,6 +1049,7 @@ function snapshotEpochs(ctx) {
   const snap = Object.freeze({
     mutSeq,
     mutCount,
+    objMutBumps,
     tamperEpoch,
     promiseEpoch,
     hasPromiseBoxes,
@@ -1062,13 +1064,14 @@ function snapshotEpochs(ctx) {
   });
   if (!rec) {
     rec = {
-      mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
+      mutSeq, mutCount, objMutBumps, tamperEpoch, promiseEpoch, hasPromiseBoxes,
       flowEmitCount, builtinProtoTouched, opaqueBits, opaqueCallableKeysEpoch, jiRef, jiSize, tmRef, tmSize, snap,
     };
     _epochSnapCache.set(ctx, rec);
   } else {
     rec.mutSeq = mutSeq;
     rec.mutCount = mutCount;
+    rec.objMutBumps = objMutBumps;
     rec.tamperEpoch = tamperEpoch;
     rec.promiseEpoch = promiseEpoch;
     rec.hasPromiseBoxes = hasPromiseBoxes;
@@ -1101,10 +1104,14 @@ function epochsChanged(before, after, opts) {
   return false;
 }
 
-function epochCacheTag(ep, includeMutCount) {
+function epochCacheTag(ep, includeMutCount, includePromiseEpoch) {
   if (!ep) return '';
-  if (ep._tagBase !== undefined) return includeMutCount ? ep._tagMc : ep._tagBase;
-  return (ep.hasPromiseBoxes ? '|pe=' + ep.promiseEpoch : '') +
+  const pePrefix = (includePromiseEpoch && ep.hasPromiseBoxes) ? ('|pe=' + ep.promiseEpoch) : '';
+  if (ep._tagBase !== undefined) {
+    const core = includeMutCount ? ep._tagMc : ep._tagBase;
+    return pePrefix ? (pePrefix + core) : core;
+  }
+  return pePrefix +
     (ep.jobInvalidatedKey ? '|inv=' + ep.jobInvalidatedKey : '') +
     (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +

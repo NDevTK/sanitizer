@@ -684,6 +684,7 @@ function markObjHeapMutated(ctx) {
     }
   }
   g.scopedMutBumps++;
+  g.objMutBumps++;
   ctx.epochs.mutCount = nextMc;
 }
 

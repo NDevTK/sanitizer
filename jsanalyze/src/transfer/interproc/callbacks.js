@@ -658,6 +658,7 @@ function createCallbackHelpers(deps, hooks) {
           // every time it is walked, and its result settles the promise
           // `.then()` returned.
           if (tv && tv._promiseBox && (instr.methodName === 'then' || instr.methodName === 'catch')) {
+            if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
             callOpts.promiseBox = tv._promiseBox;
             callOpts.promiseReject = desc.callbackRejectArg === idx;
             callOpts.derivedBox = derivedPromiseBox(ctx, tv._promiseBox, instr);

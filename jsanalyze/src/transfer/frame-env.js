@@ -60,6 +60,10 @@ const FRAME_ENV_KEYS = Object.freeze([
   'discardReturn',
   'saveOnlyRegOrigin',
   'blockStrongOverwritten',
+  'observedPromiseBox',
+  'observedSingletonId',
+  'emittedFlows',
+  'emittedFlowCalls',
 ]);
 
 /**
@@ -104,6 +108,10 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Map<string, object> | null | undefined} recencyCleanHeaps
  * @property {Set<string> | null | undefined} rolledOverRecencyIds
  * @property {boolean} discardReturn
+ * @property {boolean} observedPromiseBox
+ * @property {boolean} observedSingletonId
+ * @property {Array<object> | null | undefined} emittedFlows
+ * @property {number} emittedFlowCalls
  * @property {boolean} _ownsFrameArgs
  */
 
@@ -166,6 +174,10 @@ function pushFrameEnv(ctx, patch) {
     discardReturn: !!frame.discardReturn,
     saveOnlyRegOrigin: frame.saveOnlyRegOrigin,
     blockStrongOverwritten: frame.blockStrongOverwritten,
+    observedPromiseBox: !!frame.observedPromiseBox,
+    observedSingletonId: !!frame.observedSingletonId,
+    emittedFlows: frame.emittedFlows,
+    emittedFlowCalls: frame.emittedFlowCalls || 0,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {

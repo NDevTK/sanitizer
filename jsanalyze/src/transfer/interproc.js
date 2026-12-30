@@ -137,7 +137,7 @@ function createInterproc(deps) {
     valueStaysInJsonClosure, protoCellStaysInJsonClosure,
     resolveOwnKeyRefToken, resolveSummaryArrRegToken, isObjIdDeadGarbage,
     implicitCallInstr, applyOpaqueCallArgEffects, allocChildSym, parentScopeFromSym,
-    invalidateAllCelDomSubtreeHtml,
+    invalidateAllCelDomSubtreeHtml, replayCachedTaintFlows,
   } = deps;
 
   const {
@@ -1203,9 +1203,9 @@ function createInterproc(deps) {
       rawPreCallHeap, thisObjIdForDyn,
     } = summaryMeta;
     let { cacheHit, calleeResult, isFpHit } = lookupCallSummary(summaryMeta, {
-      activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
+      activeForInKey, allocChildSym, calleeFn, callerPath, callerShadowsLiveSlot, ctx,
       enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state, thisValue,
+      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, replayCachedTaintFlows, state, thisValue,
     });
     if (cacheHit && !recMemberKey && parentCalledUnknownMemberFns) {
       parentCalledUnknownMemberFns.add(calleeFn.id);
@@ -1929,6 +1929,7 @@ function createInterproc(deps) {
       }
     }
     if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
+      if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
       const isReject = !effCallee._promiseResolveToken;
       const box = ctx.events.promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
       if (box) {

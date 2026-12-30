@@ -100,6 +100,7 @@ function createCast(deps) {
           }
         }
         if (pendingBox) {
+          if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
           // Whatever the promise's resolver functions have delivered so
           // far; the driver re-walks this code if more arrives later.
           if (pendingBox.rejected) rej = rej ? D.join(rej, pendingBox.rejected) : pendingBox.rejected;

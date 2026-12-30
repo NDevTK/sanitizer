@@ -618,6 +618,10 @@ const tests = [
           discardReturn: false,
           saveOnlyRegOrigin: null,
           blockStrongOverwritten: null,
+          observedPromiseBox: false,
+          observedSingletonId: false,
+          emittedFlows: null,
+          emittedFlowCalls: 0,
         }),
         walk: Object.seal({ activeArgsCount: new Map([['args:outer', 1]]) }),
       };

@@ -67,6 +67,7 @@ function createPromiseHelpers(deps, hooks) {
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
   function promiseBoxFor(ctx, key, sites) {
+    if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
     let box = ctx.events.promiseResolveBoxes.get(key);
     if (!box) {
       box = {
@@ -138,6 +139,7 @@ function createPromiseHelpers(deps, hooks) {
   }
 
   function linkPromisePassThrough(ctx, from, to, kind) {
+    if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
     const list = kind === 'reject' ? from.passReject : from.passFulfil;
     if (from === to || list.indexOf(to) !== -1) return;
     list.push(to);
@@ -175,6 +177,7 @@ function createPromiseHelpers(deps, hooks) {
   // the state after any reactions it ran. Resolving with a promise
   // adopts that promise's own outcome.
   async function settlePromiseBox(ctx, state, instr, box, isReject, val, loc) {
+    if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
     const work = [{ box, isReject, val }];
     const linked = new Set();
     const settledInCall = new Set();
@@ -315,6 +318,7 @@ function createPromiseHelpers(deps, hooks) {
   }
 
   function noteAwaitRead(ctx, box) {
+    if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
     if (!ctx.walk.inTopLevelWalk) return;
     if (!ctx.events.awaitReads) ctx.events.awaitReads = new Map();
     ctx.events.awaitReads.set(box, promiseBoxFingerprint(box));

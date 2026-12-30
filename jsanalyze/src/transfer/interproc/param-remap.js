@@ -269,6 +269,7 @@ const VALID_NON_NAN_PRIM_EXCLUSIONS = new Set([
 
 function isNonPrimNonNaNOpaqueForValId(u) {
   if (!u || u.kind !== D.V.OPAQUE) return false;
+  if (u.domCell === 'dom:global:document' || u.domCell === 'dom:global:window') return false;
   if (!u.typeName) {
     // Untyped opaque values (e.g. JSON.parse property reads prior to an
     // in-callee `typeof`/truthiness guard) may narrow to an object/function

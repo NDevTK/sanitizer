@@ -818,7 +818,6 @@ function createSummaryKeyBuilder(deps, hooks) {
       if (flowInputKeyCache !== null) return flowInputKeyCache;
       const parts = [
         ctx.frame.handlerContext || '',
-        (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) ? ctx.step.stateAssumptionIds.join(',') : '',
         thisValue ? valueFlowMetaSig(thisValue) : '',
       ];
       if (effectiveArgs) {

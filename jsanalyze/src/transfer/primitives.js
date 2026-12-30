@@ -1739,6 +1739,16 @@ function frameHasObjId(frame, id) {
   return false;
 }
 
+function callStackInOpaqueLoop(callStack, inLoopBlock) {
+  if (!Array.isArray(callStack) || callStack.length === 0) return false;
+  for (let i = callStack.length - 1; i >= 0; i--) {
+    const fr = callStack[i];
+    if (!fr) continue;
+    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop || inLoopBlock)) return true;
+  }
+  return false;
+}
+
 function callStackAllowsDeepPeerSlots(callStack, inLoopBlock) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
   for (let i = callStack.length - 1; i >= 0; i--) {
@@ -2089,9 +2099,6 @@ function siteObjId(ctx, state, instr, tag) {
     const top = hasStack ? state.callStack[state.callStack.length - 1] : null;
     const inLoopSite = !!(ctx && ctx.step && ctx.step.inLoopBlock);
     const allowDeep = hasStack ? callStackAllowsDeepPeerSlots(state.callStack, inLoopSite) : true;
-    if (top && top.hasOpaqueArg && !top.isRecursive && !inLoopSite && ctx && ctx.frame) {
-      ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 8;
-    }
     const hasRecvTarget = !!(top && !top.isRecursive && top.usesThis && top.thisVal);
     const useRecvCheck = !!(allowDeep && hasRecvTarget);
     const checkRecv = !!(
@@ -2115,7 +2122,9 @@ function siteObjId(ctx, state, instr, tag) {
     if (checkRecv && useRecvCheck && ctx) {
       recordRecvAllocCheck(ctx, baseId, top.thisVal);
     }
+    let didCollide = false;
     if (checkRecv && isSlotLive(id)) {
+      didCollide = true;
       if (useRecvCheck && ctx && ctx.frame) {
         ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 4;
       }
@@ -2133,6 +2142,7 @@ function siteObjId(ctx, state, instr, tag) {
         const rawHeap = (allowDeep && state.heap) ? D.overlayWithoutReadLog(state.heap) : null;
         const maxSlots = allowDeep ? 3 : 1;
         if (stackHasObjId(state.callStack, baseId, rawHeap)) {
+          didCollide = true;
           let picked = baseId + '~' + maxSlots;
           for (let slot = 1; slot <= maxSlots; slot++) {
             const alt = baseId + '~' + slot;
@@ -2151,6 +2161,10 @@ function siteObjId(ctx, state, instr, tag) {
         ctx.frame.usedRecvAllowDeepFalse = true;
         ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 4;
       }
+    }
+    if (top && top.hasOpaqueArg && !top.isRecursive && !inLoopSite && ctx && ctx.frame &&
+        (!allowDeep || (hasRecvTarget && (effTag === 'a' || isFreshCopyTag)) || didCollide)) {
+      ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 8;
     }
   }
   if (ctx && ctx.alloc && state && state.heap &&
@@ -3302,6 +3316,7 @@ module.exports = {
   frameMatchesAllocObjId,
   calleeSiteContextKey,
   currentEnvCellId,
+  callStackInOpaqueLoop,
   callStackAllowsDeepPeerSlots,
   stackHasObjId,
   recvAllocMask,

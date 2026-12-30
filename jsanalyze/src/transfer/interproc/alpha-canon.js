@@ -778,6 +778,7 @@ function createStructCanonGetter(args) {
       return effEnvCells;
     };
 
+    const canonSingBits = [];
     const tryAddObj = (oid) => {
       if (isExcludedStructOid(oid)) return false;
       if (excludedOids && excludedOids.has(oid)) return false;
@@ -788,10 +789,11 @@ function createStructCanonGetter(args) {
       const isSing = !!(singObj && singObj.has(oid) && !(multiObj && multiObj.has(oid)));
       oidToCanon.set(oid, '$A' + idx);
       oidToCanonIdx.set(oid, idx);
-      oidToTag.set(oid, '$A' + idx + ':' + c.kind + (isSing ? ':1' : ':0'));
+      oidToTag.set(oid, '$A' + idx + ':' + c.kind);
       canonOids.push(oid);
       canonCells.push(c);
       canonMeta.push({ isFnCell: false, isEnv: false });
+      canonSingBits.push(isSing ? 1 : 0);
       return true;
     };
 
@@ -809,10 +811,11 @@ function createStructCanonGetter(args) {
       const isSing = !!(singFn && singFn.has(fc) && !(multiFn && multiFn.has(fc)));
       oidToCanon.set(fc, '$A' + idx);
       oidToCanonIdx.set(fc, idx);
-      oidToTag.set(fc, '$F' + idx + ':' + (c ? c.kind : 'U') + (isSing ? ':1' : ':0'));
+      oidToTag.set(fc, '$F' + idx + ':' + (c ? c.kind : 'U'));
       canonOids.push(fc);
       canonCells.push(c);
       canonMeta.push({ isFnCell: true, isEnv: false });
+      canonSingBits.push(isSing ? 1 : 0);
       return true;
     };
 
@@ -832,6 +835,7 @@ function createStructCanonGetter(args) {
       canonOids.push(eid);
       canonCells.push(ec);
       canonMeta.push({ isFnCell: false, isEnv: true });
+      canonSingBits.push(0);
       return true;
     };
 
@@ -1040,6 +1044,7 @@ function createStructCanonGetter(args) {
       canonOids,
       canonCells,
       canonMeta,
+      canonSingBits: Uint8Array.from(canonSingBits),
       excludedOids,
       structKey,
       structAnyPKey,

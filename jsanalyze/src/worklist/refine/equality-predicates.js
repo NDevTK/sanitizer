@@ -530,18 +530,20 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
     // intrinsics (`o === Object.prototype`, `c !== Object`), verified single-
     // allocation objects (`x !== SENTINEL`), and verified single-activation
     // closures (`y === helperFn` / `y !== helperFn`).
-    const isVerifiedSingletonObj = (v) => !!(
-      v && v.kind === D.V.OBJECT && v.objId && (
-        v.objId.startsWith('builtin:') ||
-        (ctx && ctx.alloc && ctx.alloc.singletonObjIds.has(v.objId) &&
-         !ctx.alloc.multiAllocObjIds.has(v.objId))
-      )
-    );
-    const isVerifiedSingletonFn = (v) => !!(
-      v && v.kind === D.V.CLOSURE && v.fnCell &&
-      ctx && ctx.alloc && ctx.alloc.singletonFnCells.has(v.fnCell) &&
-      !ctx.alloc.multiAllocFnCells.has(v.fnCell)
-    );
+    const isVerifiedSingletonObj = (v) => {
+      if (!v || v.kind !== D.V.OBJECT || !v.objId) return false;
+      if (v.objId.startsWith('builtin:')) return true;
+      if (!ctx || !ctx.alloc) return false;
+      if (ctx.frame) ctx.frame.observedSingletonId = true;
+      return !!(ctx.alloc.singletonObjIds.has(v.objId) &&
+        !ctx.alloc.multiAllocObjIds.has(v.objId));
+    };
+    const isVerifiedSingletonFn = (v) => {
+      if (!v || v.kind !== D.V.CLOSURE || !v.fnCell || !ctx || !ctx.alloc) return false;
+      if (ctx.frame) ctx.frame.observedSingletonId = true;
+      return !!(ctx.alloc.singletonFnCells.has(v.fnCell) &&
+        !ctx.alloc.multiAllocFnCells.has(v.fnCell));
+    };
     const isSingletonIdentity = (v) => !!(
       v && (
         isVerifiedSingletonObj(v) ||
@@ -601,10 +603,10 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
       const next = D.refineReg(state, targetReg, narrowed);
       return refineClosureCellIfRead(next, defs, targetReg, narrowed);
     };
-    if (isSingletonIdentity(rv) && lv && lv.kind === D.V.DISJUNCT) {
+    if (lv && lv.kind === D.V.DISJUNCT && isSingletonIdentity(rv)) {
       return tryNarrowSingleton(def.left, lv, rv);
     }
-    if (isSingletonIdentity(lv) && rv && rv.kind === D.V.DISJUNCT) {
+    if (rv && rv.kind === D.V.DISJUNCT && isSingletonIdentity(lv)) {
       return tryNarrowSingleton(def.right, rv, lv);
     }
     if ((op === '===' && taken) || (op === '!==' && !taken)) {

@@ -317,10 +317,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
-    const isVerifiedSingleton = a.objId.startsWith('builtin:') ||
-      (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@')) ||
-      !!(ctx && ctx.alloc && ctx.alloc.singletonObjIds.has(a.objId) &&
-         !ctx.alloc.multiAllocObjIds.has(a.objId));
+    let isVerifiedSingleton = a.objId.startsWith('builtin:') ||
+      (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@'));
+    if (!isVerifiedSingleton && ctx && ctx.alloc) {
+      if (ctx.frame) ctx.frame.observedSingletonId = true;
+      isVerifiedSingleton = !!(ctx.alloc.singletonObjIds.has(a.objId) &&
+        !ctx.alloc.multiAllocObjIds.has(a.objId));
+    }
     if (isVerifiedSingleton) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));
@@ -333,8 +336,12 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
-    const isVerifiedSingletonFn = !!(ctx && ctx.alloc && ctx.alloc.singletonFnCells.has(a.fnCell) &&
-      !ctx.alloc.multiAllocFnCells.has(a.fnCell));
+    let isVerifiedSingletonFn = false;
+    if (ctx && ctx.alloc) {
+      if (ctx.frame) ctx.frame.observedSingletonId = true;
+      isVerifiedSingletonFn = !!(ctx.alloc.singletonFnCells.has(a.fnCell) &&
+        !ctx.alloc.multiAllocFnCells.has(a.fnCell));
+    }
     if (isVerifiedSingletonFn) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));

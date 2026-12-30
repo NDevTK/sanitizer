@@ -8,6 +8,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const GEN = require('../../generations.js');
 const { REASONS } = require('../../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 const { markEscapedArgsValue, findHeapCellMentioningObjId } = require('../primitives.js');
@@ -371,7 +372,7 @@ function createCtorChain(deps, helpers) {
         }
       }
       const preEp = snapshotEpochs(ctx);
-      const epochKey = epochCacheTag(preEp, inputsHaveRefProps);
+      const epochKey = epochCacheTag(preEp, inputsHaveRefProps, true);
       const pathKey = ctorCallerPath ? ctorCallerPath.expr : '';
       const ntTag = curNewTarget ? ('|nt=' + D.valueFingerprint(curNewTarget, true)) : '';
       const fkTag = activeForInKey ? ('|fk=' + activeForInKey) : '';
@@ -613,7 +614,11 @@ function createCtorChain(deps, helpers) {
       if (ctorCacheHit) {
         if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
         if (ctorCacheHit.mutatedRefinements && ctx.gens.hasRefinements) {
-          ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
+          if (ctorCacheHit.mutatedRefinements === 'obj') {
+            GEN.markObjHeapMutated(ctx);
+          } else {
+            ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
+          }
         }
         const resolveKeyHit = (k) => (ctorHitIsCanon && k === CTOR_THIS_CANON) ? workObjId : k;
         if (parentReadLog !== undefined) {
@@ -977,7 +982,7 @@ function createCtorChain(deps, helpers) {
         !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) &&
         flowsAfter === flowsBefore && cbsAfter === cbsBefore &&
         ctorReadLog && !ctorReadLog._fullScan &&
-        epochCacheTag(postEp, inputsHaveRefProps) === epochKey
+        epochCacheTag(postEp, inputsHaveRefProps, true) === epochKey
       );
       if (canStoreSummary) {
         let shapeSplitCells = null;
@@ -1222,7 +1227,9 @@ function createCtorChain(deps, helpers) {
           slotReadSnap,
           unaliasedObjIds: ctorUnaliasedObjIds,
           requiredMutCount: readCellHasRefProps ? preEp.mutCount : null,
-          mutatedRefinements: postEp.mutCount !== preEp.mutCount,
+          mutatedRefinements: (postEp.mutCount === preEp.mutCount)
+            ? false
+            : ((postEp.mutCount - preEp.mutCount) === (postEp.objMutBumps - preEp.objMutBumps) ? 'obj' : true),
           _hotIdx: 0,
           ctorReturn: cCtorRet,
           shapeSplitCells: cShapeSplitCells,

@@ -690,6 +690,16 @@ function createTaintFlows(deps, hooks) {
         }
       }
       if (flowChanged) ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
+      if (!savedCtx && ctx.frame) {
+        ctx.frame.emittedFlowCalls = (ctx.frame.emittedFlowCalls || 0) + 1;
+        if (!ctx.frame.emittedFlows) ctx.frame.emittedFlows = [];
+        ctx.frame.emittedFlows.push({
+          flow: existingFlow,
+          sinkLoc,
+          effPath,
+          valueFormula: valueFormula || null,
+        });
+      }
       return;
     }
 
@@ -725,6 +735,111 @@ function createTaintFlows(deps, hooks) {
     ctx.taintFlows.push(flow);
     ctx.epochs.flowEmit = (ctx.epochs.flowEmit || 0) + 1;
     ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
+    if (!savedCtx && ctx.frame) {
+      ctx.frame.emittedFlowCalls = (ctx.frame.emittedFlowCalls || 0) + 1;
+      if (!ctx.frame.emittedFlows) ctx.frame.emittedFlows = [];
+      ctx.frame.emittedFlows.push({
+        flow,
+        sinkLoc,
+        effPath,
+        valueFormula: valueFormula || null,
+      });
+    }
+  }
+
+  function replayCachedTaintFlows(ctx, emittedFlows, callerPath, callLoc) {
+    if (!ctx || !ctx.taintFlows || ctx.taintEnabled === false || !Array.isArray(emittedFlows) || emittedFlows.length === 0) return;
+    const unconstrained = ctx.dedup.unconstrainedFlows;
+    const stateIds = ctx.step && ctx.step.stateAssumptionIds;
+    const effCallStack = buildFlowCallStack(ctx);
+    const copiedCallLoc = (callLoc && callLoc.file && callLoc.line) ? copyLocObj(callLoc) : null;
+    for (let i = 0; i < emittedFlows.length; i++) {
+      const rec = emittedFlows[i];
+      if (!rec || !rec.flow) continue;
+      const flow = rec.flow;
+      const replayPath = rec.useFixedPath
+        ? (rec.effPath || null)
+        : (rec.pathDelta
+            ? (callerPath ? SMT.mkAnd(callerPath, rec.pathDelta) : rec.pathDelta)
+            : (callerPath || null));
+      ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+      ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+      ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+      ctx.epochs.flowEmit = (ctx.epochs.flowEmit || 0) + 1;
+      let flowChanged = false;
+      const oldPath = flow.pathFormula || null;
+      const nextPath = D.joinPaths(oldPath, replayPath);
+      if (nextPath !== oldPath && (nextPath ? nextPath.expr : null) !== (oldPath ? oldPath.expr : null)) {
+        flowChanged = true;
+      }
+      flow.pathFormula = nextPath;
+      const oldF = flow.valueFormula || null;
+      const newF = rec.valueFormula || null;
+      const wasUnconstrained = unconstrained.has(flow);
+      if (wasUnconstrained || !newF) {
+        if (flow.valueFormula !== null || !wasUnconstrained) flowChanged = true;
+        flow.valueFormula = null;
+        unconstrained.add(flow);
+      } else if (!oldF) {
+        if (!wasUnconstrained) flowChanged = true;
+        unconstrained.add(flow);
+      } else if (oldF.expr !== newF.expr) {
+        flowChanged = true;
+        if (oldPath && replayPath && oldPath.expr !== replayPath.expr && oldF.sort === newF.sort) {
+          flow.valueFormula = SMT.mkIte(replayPath, newF, oldF);
+        } else {
+          flow.valueFormula = null;
+          unconstrained.add(flow);
+        }
+      }
+      if (stateIds && stateIds.length > 0) {
+        const mergeIds = (prevList) => {
+          const prevLen = prevList ? prevList.length : 0;
+          const idSet = new Set(prevList || []);
+          for (let si = 0; si < stateIds.length; si++) idSet.add(stateIds[si]);
+          if (idSet.size !== prevLen) {
+            flowChanged = true;
+            return Array.from(idSet);
+          }
+          return prevList || [];
+        };
+        flow.reachabilityAssumptionIds = mergeIds(flow.reachabilityAssumptionIds);
+        flow.assumptionIds = mergeIds(flow.assumptionIds);
+      }
+      const newCallSites = extractCallerCallSites(effCallStack, rec.sinkLoc);
+      const sinkFile = rec.sinkLoc && rec.sinkLoc.file ? rec.sinkLoc.file : null;
+      if (copiedCallLoc && (!sinkFile || copiedCallLoc.file !== sinkFile)) {
+        newCallSites.push(copiedCallLoc);
+      }
+      if (newCallSites.length > 0) {
+        if (!Array.isArray(flow.callSites)) flow.callSites = [];
+        const seenCs = new Set();
+        for (let ci = 0; ci < flow.callSites.length; ci++) {
+          const cs = flow.callSites[ci];
+          if (cs && cs.file) seenCs.add(cs.file + ':' + (cs.line || 0) + ':' + (cs.col || 0));
+        }
+        for (let ci = 0; ci < newCallSites.length; ci++) {
+          const cs = newCallSites[ci];
+          const k = cs.file + ':' + (cs.line || 0) + ':' + (cs.col || 0);
+          if (!seenCs.has(k)) {
+            seenCs.add(k);
+            flow.callSites.push(cs);
+            flowChanged = true;
+          }
+        }
+      }
+      if (flowChanged) ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
+      if (ctx.frame) {
+        ctx.frame.emittedFlowCalls = (ctx.frame.emittedFlowCalls || 0) + 1;
+        if (!ctx.frame.emittedFlows) ctx.frame.emittedFlows = [];
+        ctx.frame.emittedFlows.push({
+          flow,
+          sinkLoc: rec.sinkLoc,
+          effPath: replayPath,
+          valueFormula: rec.valueFormula || null,
+        });
+      }
+    }
   }
 
   // WHATWG HTML §4.6.3: assigning `href` / `protocol` / `setAttribute('href', …)`
@@ -1023,6 +1138,7 @@ function createTaintFlows(deps, hooks) {
       if (writtenDesc && writtenDesc.source) GEN.invalidateSource(ctx, writtenDesc.source);
     }
     if (val && (val._promiseBox || val.resolutionValue)) {
+      if (val._promiseBox && ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
       val = unwrapPromiseValue(val);
     }
     if (!val || !val.labels || val.labels.size === 0) return;
@@ -1076,6 +1192,7 @@ function createTaintFlows(deps, hooks) {
       ? baseTypeNames.concat(['Element'])
       : baseTypeNames;
     if (val && (val._promiseBox || val.resolutionValue)) {
+      if (val._promiseBox && ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
       val = unwrapPromiseValue(val);
     }
     if (!val || !val.labels || val.labels.size === 0) return false;
@@ -1136,6 +1253,7 @@ function createTaintFlows(deps, hooks) {
     const db = ctx.typeDB;
     if (!db) return;
     if (argValues && argValues.some(a => a && (a._promiseBox || a.resolutionValue))) {
+      if (ctx && ctx.frame && argValues.some(a => a && a._promiseBox)) ctx.frame.observedPromiseBox = true;
       argValues = argValues.map(a => (a && (a._promiseBox || a.resolutionValue)) ? unwrapPromiseValue(a) : a);
     }
   
@@ -1300,6 +1418,7 @@ function createTaintFlows(deps, hooks) {
   return {
     attributeTaintSources,
     emitTaintFlow,
+    replayCachedTaintFlows,
     flushDetachedAnchorFlows,
     flushDetachedAnchorSubtree,
     flushEscapedDetachedAnchors,

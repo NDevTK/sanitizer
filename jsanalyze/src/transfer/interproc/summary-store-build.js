@@ -1309,7 +1309,25 @@ function buildFpSnapshotsAndPatches(opts) {
         }
       }
       let auxMask = rlAux ? ((rlAux.get(rk) || 0) | D.AUX_META_ARRAY_ANY) : D.AUX_META_ALL;
-      if (wDelta || tDelta || sbDeltas) auxMask |= D.AUX_META_IS_SUMMARY;
+      if (wDelta || tDelta || sbDeltas) {
+        const deltaNeedsIsSummary = (d) => {
+          if (!d) return false;
+          if (d.isRecencyJoinDelta || d.isUwDelta || d.isArrPushDelta) return true;
+          const ents = d.entries;
+          if (!ents) return false;
+          for (let ei = 0; ei < ents.length; ei++) {
+            if (!ents[ei] || !ents[ei].isJoinWrite) return true;
+          }
+          return false;
+        };
+        let needSum = !rc || !!rc.isSummary || deltaNeedsIsSummary(wDelta) || deltaNeedsIsSummary(tDelta);
+        if (!needSum && sbDeltas) {
+          for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+            if (deltaNeedsIsSummary(sbDeltas[si2].delta)) { needSum = true; break; }
+          }
+        }
+        if (needSum) auxMask |= D.AUX_META_IS_SUMMARY;
+      }
       fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
         if (writtenPatch) writtenPatch.delete(rk);

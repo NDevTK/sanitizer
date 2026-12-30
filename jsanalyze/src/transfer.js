@@ -683,6 +683,7 @@ function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   // Synthetic `resolve(val)` / `reject(err)` tokens created by
   // `new Promise(executor)` or `Promise.withResolvers()`.
   if (callee && (callee._promiseResolveToken || callee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
+    if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
     const isReject = !callee._promiseResolveToken;
     const box = ctx.events.promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
     if (box) {
@@ -1904,7 +1905,7 @@ const {
   'propLookupForVariant', 'writeHeapMeta',
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
-  'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow',
+  'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow', 'replayCachedTaintFlows',
   'allocSourceSym', 'allocChildSym', 'parentScopeFromSym', 'invalidateAllCelDomSubtreeHtml',
 ])));
 

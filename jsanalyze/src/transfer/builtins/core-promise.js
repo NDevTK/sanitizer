@@ -52,6 +52,7 @@ function createCorePromise(deps, hooks) {
   // `passFulfil` / `passReject`: the parent's outcome of that kind
   // has no handler here and becomes this promise's outcome.
   function derivedPromise(ctx, parentBox, instr, known, loc, passFulfil, passReject) {
+    if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
     const dbox = derivedPromiseBox(ctx, parentBox, instr);
     const adopt = (slot, val) => {
       if (!val) return;
@@ -127,6 +128,7 @@ function createCorePromise(deps, hooks) {
       if (isPromise) {
         const box = cur._promiseBox || null;
         if (box) {
+          if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
           if (seenBoxes.has(box) && !cur.resolutionValue && !cur.rejectionValue && !cur.innerType) continue;
           seenBoxes.add(box);
         }
@@ -209,6 +211,7 @@ function createCorePromise(deps, hooks) {
         if (rv.resolutionValue) remStack.push(rv.resolutionValue);
         if (rv.rejectionValue) remStack.push(rv.rejectionValue);
         if (rv._promiseBox) {
+          if (ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
           if (rv._promiseBox.value) remStack.push(rv._promiseBox.value);
           if (rv._promiseBox.rejected) remStack.push(rv._promiseBox.rejected);
         }
@@ -289,6 +292,7 @@ function createCorePromise(deps, hooks) {
       return (async () => {
       const db = ctx.typeDB;
       const box = tv._promiseBox || null;
+      if (box && ctx && ctx.frame) ctx.frame.observedPromiseBox = true;
       const curRes = (box && box.value)
         ? (tv.resolutionValue ? D.join(tv.resolutionValue, box.value) : box.value)
         : tv.resolutionValue;

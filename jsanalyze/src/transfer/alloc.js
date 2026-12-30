@@ -1692,11 +1692,11 @@ function createAlloc(deps) {
         ? state.callStack[state.callStack.length - 1]
         : null;
       const fnId = instr.functionId;
-      if (!ctx.step.inLoopBlock && topFrame && ctx.frame &&
-          (!ctx.alloc.multiAllocFnCells.has(fnCell) || (fnId && !ctx.alloc.multiInstFnIds.has(fnId)))) {
-        ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 8;
-      }
       const inAnyLoop = !!(ctx.step.inLoopBlock || (topFrame && topFrame.inLoop));
+      if (!inAnyLoop && topFrame && ctx.frame &&
+          (!ctx.alloc.multiAllocFnCells.has(fnCell) || (fnId && !ctx.alloc.multiInstFnIds.has(fnId)))) {
+        ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 32;
+      }
       const curFrameId = topFrame ? topFrame._frameId : 0;
       if (inAnyLoop || ctx.alloc.multiAllocFnCells.has(fnCell)) {
         ctx.alloc.singletonFnCells.delete(fnCell);

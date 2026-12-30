@@ -50,6 +50,7 @@ function createSinks(deps) {
   const {
     attributeTaintSources,
     emitTaintFlow,
+    replayCachedTaintFlows,
     flushDetachedAnchorFlows,
     flushDetachedAnchorSubtree,
     flushEscapedDetachedAnchors,
@@ -83,6 +84,7 @@ function createSinks(deps) {
     extractValueFormula,
     attributeTaintSources,
     emitTaintFlow,
+    replayCachedTaintFlows,
     flushDetachedAnchorFlows,
     flushDetachedAnchorSubtree,
     flushEscapedDetachedAnchors,
