@@ -699,19 +699,21 @@ function buildCallReturnNonCached(args) {
         : normalPostState;
       normalSplitState = applyParamAddedSan(normalSplitState);
       let throwSplitState = preCallState;
-      if (isFpHit && ((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
-          (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))) {
-        let thH = throwSplitState.heap;
-        if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
-          thH = applyWrittenPatchMap(
-            thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
-            throwSplitState, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
-          );
+      if (isFpHit) {
+        if ((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
+            (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0)) {
+          let thH = throwSplitState.heap;
+          if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
+            thH = applyWrittenPatchMap(
+              thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
+              throwSplitState, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
+            );
+          }
+          if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
+            thH = applyFieldDeltaMapToHeap(thH, calleeResult.thrownFieldPatch);
+          }
+          throwSplitState = D.withHeap(throwSplitState, thH);
         }
-        if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
-          thH = applyFieldDeltaMapToHeap(thH, calleeResult.thrownFieldPatch);
-        }
-        throwSplitState = D.withHeap(throwSplitState, thH);
       } else if (calleeResult.thrownHeap && calleeResult.thrownHeap !== preCallHeap &&
           !isEmptyOverlayOver(calleeResult.thrownHeap, preCallHeap)) {
         const nextThHeap = parentReadLog !== undefined

@@ -1440,9 +1440,10 @@ function createInterproc(deps) {
       !calleeFn.isAsync && !calleeFn.isGenerator &&
       calleeResult && !calleeResult.alwaysThrows &&
       (calleeResult.mayThrow || hasCalleeThrown) &&
-      ((isFpHit && ((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
-          (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))) ||
-        (calleeResult.thrownHeap && calleeResult.thrownHeap !== state.heap))
+      (isFpHit
+        ? ((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
+           (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))
+        : (calleeResult.thrownHeap && calleeResult.thrownHeap !== state.heap))
     );
     let preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;

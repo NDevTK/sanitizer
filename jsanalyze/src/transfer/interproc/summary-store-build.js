@@ -15,6 +15,7 @@ const {
 } = require('./recursion-helpers.js');
 const { filterRebindableExitDynIdx } = require('./alpha-canon.js');
 const { stripCallerScopedKeyTags } = require('./param-remap.js');
+const { collectReturnReachableKeys } = require('./recency-fold.js');
 const { isCleanOwnWritableDataProp } = require('../primitives.js');
 
 // Cross-call-site caching is alias-safe whenever the callee does not
@@ -447,6 +448,7 @@ function buildFpSnapshotsAndPatches(opts) {
     thrownLocalAllocOnly,
     alwaysThrows,
     freshHasThrown,
+    returnValue,
     splitSummaries,
     preEp,
     valHasRefinedProps,
@@ -498,6 +500,27 @@ function buildFpSnapshotsAndPatches(opts) {
     preHeapCache.set(k, c === undefined ? null : c);
     return c;
   };
+  let returnReachableFresh = null;
+  if (!alwaysThrows && !freshHasThrown && returnValue && writtenHeapKeys && !localAllocOnly &&
+      (returnValue.kind === D.V.OBJECT || returnValue.kind === D.V.CLOSURE || returnValue.kind === D.V.DISJUNCT)) {
+    const freshCand = new Set();
+    for (let wi = 0; wi < writtenHeapKeys.length; wi++) {
+      const wk = writtenHeapKeys[wi];
+      if (getPreCell(wk) === undefined &&
+          !wk.startsWith('builtin:') && !wk.startsWith('dom:') && !wk.startsWith('env:') &&
+          wk.indexOf('#r') === -1 && wk.indexOf('#init') === -1 &&
+          !isCalleeDeadGcFresh(wk)) {
+        const nv = D.overlayGetRaw(rawExitHeap, wk);
+        if (nv && !nv.isSummary &&
+            (nv.kind === 'Object' || nv.kind === 'object' || nv.kind === 'Array' || nv.kind === 'ClosureCell')) {
+          freshCand.add(wk);
+        }
+      }
+    }
+    if (freshCand.size > 0) {
+      returnReachableFresh = collectReturnReachableKeys(returnValue, rawExitHeap, rawPreCallHeap, freshCand);
+    }
+  }
   let deletedKeySet = null;
   const isFreshWriteOnly = (k) =>
     getPreCell(k) === undefined &&
@@ -516,7 +539,7 @@ function buildFpSnapshotsAndPatches(opts) {
         deletedKeySet.add(wk);
       } else {
         writtenPatch.set(wk, nv);
-        if (isFreshWriteOnly(wk)) {
+        if (!(returnReachableFresh && returnReachableFresh.has(wk)) && isFreshWriteOnly(wk)) {
           if (!freshWriteKeys) freshWriteKeys = new Set();
           freshWriteKeys.add(wk);
         } else if (isCalleeDeadGcFresh(wk)) {
@@ -826,6 +849,7 @@ function buildFpSnapshotsAndPatches(opts) {
       }
     }
     if (rc === undefined && calleeFn && !calleeFn.isGenerator &&
+        !(returnReachableFresh && returnReachableFresh.has(rk)) &&
         rlFreshMrabAllocs && rlFreshMrabAllocs.get(rk) === calleeFn.id &&
         isEligibleFreshKey(rk) &&
         !(calleeReadLog && calleeReadLog._fullScan) &&

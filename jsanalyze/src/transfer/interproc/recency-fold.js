@@ -687,16 +687,113 @@ function foldRegisteredCallbacks(ctx, foldMap, rewriter) {
   }
 }
 
-function isDirectlyReturnedObjId(val, rid) {
-  if (!val || typeof val !== 'object') return false;
-  if (val.kind === D.V.OBJECT) return val.objId === rid;
-  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
-    for (let i = 0; i < val.variants.length; i++) {
-      const v = val.variants[i];
-      if (v && v.kind === D.V.OBJECT && v.objId === rid) return true;
+function collectReturnReachableKeys(returnValue, rawH, callPreHeap, targetKeys) {
+  if (!returnValue || !targetKeys || targetKeys.size === 0) return null;
+  const reachable = new Set();
+  const visitedCells = new Set();
+  const seenVals = new Set();
+  const q = [];
+  const totalTarget = targetKeys.size;
+
+  const markId = (id) => {
+    if (typeof id !== 'string') return;
+    if (targetKeys.has(id)) reachable.add(id);
+    if (rawH && !visitedCells.has(id)) {
+      const c = D.overlayGetRaw(rawH, id);
+      if (c) {
+        const preC = callPreHeap ? D.overlayGetRaw(callPreHeap, id) : undefined;
+        if (c !== preC) {
+          visitedCells.add(id);
+          q.push(id);
+        }
+      }
+    }
+  };
+
+  const scanVal = (root) => {
+    if (!root || typeof root !== 'object' || reachable.size >= totalTarget || seenVals.has(root)) return;
+    const stk = [root];
+    while (stk.length > 0 && reachable.size < totalTarget) {
+      const v = stk.pop();
+      if (!v || typeof v !== 'object' || seenVals.has(v)) continue;
+      seenVals.add(v);
+      if (v.objId) markId(v.objId);
+      if (v.fnCell) markId(v.fnCell);
+      if (v._promiseBox && v._promiseBox.objId) markId(v._promiseBox.objId);
+      if (v._proxyRevokeTarget) markId(v._proxyRevokeTarget);
+      if (reachable.size >= totalTarget) return;
+      if (v.boundCall) {
+        if (v.boundCall.callee) stk.push(v.boundCall.callee);
+        if (v.boundCall.target) stk.push(v.boundCall.target);
+        if (v.boundCall.thisArg) stk.push(v.boundCall.thisArg);
+        if (v.boundCall.boundThis) stk.push(v.boundCall.boundThis);
+        const bArgs = v.boundCall.boundArgs || v.boundCall.args;
+        if (Array.isArray(bArgs)) {
+          for (let bi = 0; bi < bArgs.length; bi++) stk.push(bArgs[bi]);
+        }
+      }
+      if (v.refinedProps && typeof v.refinedProps === 'object') {
+        for (const pk in v.refinedProps) {
+          if (pk !== '_epoch') stk.push(v.refinedProps[pk]);
+        }
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) if (v.variants[vi]) stk.push(v.variants[vi]);
+      } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+        for (let ci = 0; ci < v.captures.length; ci++) {
+          const cap = v.captures[ci];
+          if (!cap) continue;
+          if (cap.envCellId) markId(cap.envCellId);
+          if (cap.envCellIds) {
+            for (const eid of cap.envCellIds) markId(eid);
+          }
+          if (cap.value) stk.push(cap.value);
+        }
+      } else if (v.kind === D.V.OPAQUE) {
+        if (v.resolutionValue) stk.push(v.resolutionValue);
+        if (v.rejectionValue) stk.push(v.rejectionValue);
+      }
+    }
+  };
+
+  scanVal(returnValue);
+  if (rawH) {
+    const maps = D.CELL_VALUE_MAPS;
+    for (let qi = 0; qi < q.length && reachable.size < totalTarget; qi++) {
+      const id = q[qi];
+      const c = D.overlayGetRaw(rawH, id);
+      if (!c) continue;
+      const preC = callPreHeap ? D.overlayGetRaw(callPreHeap, id) : undefined;
+      if (c === preC) continue;
+      if (!preC || c.protos !== preC.protos || c.proto !== preC.proto) {
+        const ps = D.cellProtos(c);
+        for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') markId(ps[pi]);
+      }
+      if (Array.isArray(c.classChain) && (!preC || c.classChain !== preC.classChain)) {
+        for (let ci = 0; ci < c.classChain.length; ci++) if (typeof c.classChain[ci] === 'string') markId(c.classChain[ci]);
+      }
+      for (let mi = 0; mi < maps.length && reachable.size < totalTarget; mi++) {
+        const mn = maps[mi];
+        const m = c[mn];
+        if (!m) continue;
+        const preM = preC && preC[mn];
+        if (m === preM) continue;
+        for (const fk in m) {
+          const fv = m[fk];
+          if (preM && preM[fk] === fv) continue;
+          scanVal(fv);
+          if (reachable.size >= totalTarget) break;
+        }
+      }
     }
   }
-  return false;
+  return reachable.size > 0 ? reachable : null;
+}
+
+function collectReturnReachableHoistIds(res, recencyAllocs, callPreHeap) {
+  if (!res || !res.returnValue || !recencyAllocs || recencyAllocs.size === 0) return null;
+  const rawH = res.exitState && res.exitState.heap ? D.overlayWithoutReadLog(res.exitState.heap) : null;
+  return collectReturnReachableKeys(res.returnValue, rawH, callPreHeap, recencyAllocs);
 }
 
 function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap, hoistOpts) {
@@ -706,12 +803,15 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
   const canHoistMap = !!(hoistOpts && hoistOpts.callerRecencyPreHeap && hoistOpts.hoistedOut && res.returnValue);
   const callPreHeap = (hoistOpts && hoistOpts.callPreHeap) || preCallHeap;
   const callerRolled = hoistOpts && hoistOpts.callerRolledOverRecencyIds;
+  const hoistReachable = canHoistMap
+    ? collectReturnReachableHoistIds(res, recencyAllocs, callPreHeap)
+    : null;
   for (const [rid, baseId] of recencyAllocs) {
     if (leaked.has(rid)) {
       if (ctx.alloc && ctx.alloc.leakedRecencyIds) ctx.alloc.leakedRecencyIds.add(rid);
       if (res.exitState) noteObjectAllocation(ctx, res.exitState, rid);
     } else if (canHoistMap &&
-        isDirectlyReturnedObjId(res.returnValue, rid) &&
+        hoistReachable && hoistReachable.has(rid) &&
         !D.overlayGetRaw(hoistOpts.callerRecencyPreHeap, rid) &&
         !(callPreHeap && D.overlayGetRaw(callPreHeap, rid) !== undefined) &&
         !(callerRolled && callerRolled.has(rid))) {
@@ -1585,6 +1685,7 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
 }
 
 module.exports = {
+  collectReturnReachableKeys,
   foldRecencyAllocs,
   tryRolloverRecencyId,
 };

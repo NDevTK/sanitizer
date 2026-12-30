@@ -1017,6 +1017,7 @@ function storeCallSummary(args) {
           thrownLocalAllocOnly,
           alwaysThrows: !!calleeResult.alwaysThrows,
           freshHasThrown: !!freshHasThrown,
+          returnValue: calleeResult.returnValue,
           splitSummaries,
           preEp,
           valHasRefinedProps,

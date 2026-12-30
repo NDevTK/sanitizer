@@ -453,6 +453,121 @@ const tests = [
         'both escaping .then and click callbacks must observe post-registration mutation to payload, got ' + trace.taintFlows.length);
     },
   },
+  {
+    name: 'FP summary replay with clean normal exit and non-clean throw path preserves unrelated caller heap mutations and allocations',
+    async fn() {
+      const code = `
+        var log = { err: null };
+        function checkGuard(flag) {
+          var tmp = { seen: flag };
+          if (flag === 'boom') {
+            log.err = new Error('boom');
+            throw log.err;
+          }
+          return tmp.seen === 'ok';
+        }
+        function run(flag) {
+          var cfg = { method: 'GET' };
+          checkGuard(flag);
+          cfg.method = 'POST';
+          var fresh = { payload: location.hash };
+          checkGuard(flag);
+          document.getElementById('out').innerHTML = fresh.payload;
+          var xhr = new XMLHttpRequest();
+          xhr.open(cfg.method, 'https://example.com/api/submit', true);
+          xhr.send('ok=1');
+        }
+        document.getElementById('btn').addEventListener('click', function () {
+          run(window.guardFlag);
+        });
+      `;
+      const trace = await api.analyze(code, { platform: 'browser' });
+      assert(trace.partial === false, 'FP summary replay test must converge full');
+      assert(trace.taintFlows.length === 1,
+        'newly allocated object between two FP-cached calls must survive replay and preserve taint flow, got ' + trace.taintFlows.length);
+      const reqs = api.security.fetchTrace.fromTrace(trace);
+      assert(reqs.length === 1, 'expected 1 XHR request, got ' + reqs.length);
+      assert(reqs[0].method === 'POST',
+        'FP summary replay must not revert unrelated caller field back to GET, got ' + JSON.stringify(reqs[0].method));
+    },
+  },
+  {
+    name: 'Return-reachable #r hoisting isolates closure-capturing factory state across callback fixpoint iterations',
+    async fn() {
+      const code = `
+        function makeEmitter() {
+          var fired = false;
+          var list = [];
+          var apiObj = {
+            add: function (fn) {
+              if (list) {
+                list.push(fn);
+                if (fired) fn();
+              }
+              return apiObj;
+            },
+            fire: function () {
+              fired = true;
+              for (var i = 0; i < list.length; i++) list[i]();
+              list = '';
+            }
+          };
+          return apiObj;
+        }
+        function sendRequest(opts) {
+          var cfg = Object.assign({ method: 'GET' }, opts);
+          var em = makeEmitter();
+          em.add(function () {
+            document.getElementById('status').textContent = 'done';
+          });
+          cfg.method = opts.method || cfg.method;
+          var xhr = new XMLHttpRequest();
+          xhr.open(cfg.method, 'https://example.com/api/submit', true);
+          xhr.onload = function () { em.fire(); };
+          xhr.send('a=1');
+          return em;
+        }
+        document.getElementById('btn').addEventListener('click', function () {
+          sendRequest({ method: 'POST' });
+        });
+      `;
+      const trace = await api.analyze(code, { platform: 'browser' });
+      assert(trace.partial === false, 'closure-capturing factory test must converge full');
+      const reqs = api.security.fetchTrace.fromTrace(trace);
+      assert(reqs.length === 1, 'expected 1 XHR request, got ' + reqs.length);
+      assert(reqs[0].method === 'POST',
+        'fresh emitter #r hoisting must prevent prior-iteration fired/disabled state from throwing while cfg.method is GET, got ' + JSON.stringify(reqs[0].method));
+    },
+  },
+  {
+    name: 'Return-reachable #r hoisting isolates nested objects returned by factories across callback fixpoint iterations',
+    async fn() {
+      const code = `
+        function makeBag(m) {
+          return { meta: { method: m }, items: [m] };
+        }
+        function submit() {
+          var bag = makeBag('POST');
+          var xhr = new XMLHttpRequest();
+          xhr.open(bag.meta.method, 'https://example.com/api/nested', true);
+          xhr.onload = function () {
+            bag.meta.method = 'GET';
+            bag.items.push('old');
+          };
+          xhr.send('x=1');
+        }
+        document.getElementById('btn').addEventListener('click', function () {
+          submit();
+        });
+      `;
+      const trace = await api.analyze(code, { platform: 'browser' });
+      assert(trace.partial === false, 'nested factory #r hoisting test must converge full');
+      const reqs = api.security.fetchTrace.fromTrace(trace);
+      assert(reqs.length === 1, 'expected 1 XHR request, got ' + reqs.length);
+      assert(reqs[0].method === 'POST',
+        'nested meta object returned by factory must hoist #r cleanly across callback iterations, got ' + JSON.stringify(reqs[0].method));
+    },
+  },
 ];
 
 module.exports = { tests };
