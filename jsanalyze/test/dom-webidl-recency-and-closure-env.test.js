@@ -568,6 +568,42 @@ const tests = [
         'nested meta object returned by factory must hoist #r cleanly across callback iterations, got ' + JSON.stringify(reqs[0].method));
     },
   },
+  {
+    name: 'freshEnvSnapshot pruning preserves transitively captured slots across hoisted sibling closures',
+    async fn() {
+      const code = `
+        var mod = {};
+        (function (exports) {
+          function entry(list, payload) {
+            return applyAll(list, payload);
+          }
+          function applyAll(list, payload) {
+            var out = '';
+            list.forEach(function (k) {
+              out += wrapOne(k, payload);
+            });
+            return out;
+          }
+          function wrapOne(k, payload) {
+            return helper.render(k, payload);
+          }
+          exports.entry = entry;
+          var helper = {
+            render: function (k, v) { return '<p>' + k + ':' + v + '</p>'; },
+          };
+          var unusedLocal = 'never-captured-by-escaping-chain';
+        })(mod);
+        var html = mod.entry(['bio'], location.hash.slice(1));
+        document.getElementById('out').innerHTML = html;
+      `;
+      const trace = await api.analyze(code, { platform: 'browser' });
+      assert(trace.partial === false, 'transitive env-slot closure test must converge full');
+      assert(trace.innerHtmlAssignments.length >= 1,
+        'innerHTML assignment must be reached without throwing TypeError on pruned sibling slot');
+      assert(trace.taintFlows.length >= 1,
+        'tainted payload must flow through hoisted sibling chain entry -> applyAll -> wrapOne -> helper.render');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -156526,15 +156526,29 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       !D.overlayGetRaw(rawPreCallHeap, calleeEnvCellId)) {
     const envSeenValsByHeap = new Map();
     const envSeenCellObjs = new Set();
+    const envScanHeaps = [];
+    const envScanHeapSet = new Set();
+    const registerEnvScanHeap = (h) => {
+      if (h && !envScanHeapSet.has(h)) {
+        envScanHeapSet.add(h);
+        envScanHeaps.push(h);
+      }
+    };
+    registerEnvScanHeap(rawExitHeap);
+    registerEnvScanHeap(rawThrownHeap);
     let allEnvSlotsEscape = false;
     let escapedEnvSlots = null;
+    const escapedSlotQueue = [];
     const noteEscapedCapture = (cap) => {
       if (allEnvSlotsEscape || !cap) return;
       if (cap.envCellId === calleeEnvCellId ||
           (cap.envCellIds && cap.envCellIds.has(calleeEnvCellId))) {
         if (typeof cap.slotKey === 'string') {
           if (!escapedEnvSlots) escapedEnvSlots = new Set();
-          escapedEnvSlots.add(cap.slotKey);
+          if (!escapedEnvSlots.has(cap.slotKey)) {
+            escapedEnvSlots.add(cap.slotKey);
+            escapedSlotQueue.push(cap.slotKey);
+          }
         } else {
           allEnvSlotsEscape = true;
         }
@@ -156542,6 +156556,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     };
     const scanForEnvEscape = (rootVal, heapForScan) => {
       if (allEnvSlotsEscape || !rootVal) return;
+      registerEnvScanHeap(heapForScan);
       const hKey = heapForScan || null;
       let envSeenVals = envSeenValsByHeap.get(hKey);
       if (!envSeenVals) {
@@ -156563,6 +156578,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             if (cap.value) st.push(cap.value);
           }
         }
+        if (v.receiver) st.push(v.receiver);
         if (v.boundCall) {
           if (v.boundCall.callee) st.push(v.boundCall.callee);
           if (v.boundCall.target) st.push(v.boundCall.target);
@@ -156602,6 +156618,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
         };
         const oid = (v.kind === D.V.OBJECT && v.objId) ? v.objId : (v.fnCell || v.domCell || (v._promiseBox && v._promiseBox.objId) || null);
         if (oid) scanCellById(oid);
+        if (v.fnCell && v.fnCell !== oid) scanCellById(v.fnCell);
         if (v._promiseBox && v._promiseBox.objId && v._promiseBox.objId !== oid) {
           scanCellById(v._promiseBox.objId);
         }
@@ -156611,6 +156628,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     const scanHeapDeltaForEnv = (h) => {
       if (allEnvSlotsEscape || !h || h === rawPreCallHeap || scannedDeltaHeaps.has(h)) return;
       scannedDeltaHeaps.add(h);
+      registerEnvScanHeap(h);
       const dKeys = getDeltaKeys(h);
       if (!dKeys || dKeys.size === 0) return;
       for (const dk of dKeys) {
@@ -156807,6 +156825,31 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       for (let yi = 0; yi < ctx.frame.generatorYields.length; yi++) {
         scanForEnvEscape(ctx.frame.generatorYields[yi], rawExitHeap);
         if (allEnvSlotsEscape) break;
+      }
+    }
+    // Transitive closure over escaped slots of `calleeEnvCellId`: an escaping
+    // closure can invoke a hoisted or late-assigned sibling closure stored in
+    // `freshEnvSnapshot[sk]` (whose `cap.value` at outer closure creation was
+    // `undefined` or stale), which in turn reads further slots of the same env.
+    for (let esq = 0; !allEnvSlotsEscape && esq < escapedSlotQueue.length; esq++) {
+      const sk = escapedSlotQueue[esq];
+      if (Object.prototype.hasOwnProperty.call(freshEnvSnapshot, sk) && freshEnvSnapshot[sk]) {
+        const sv = freshEnvSnapshot[sk];
+        if (envScanHeaps.length > 0) {
+          for (let hi = 0; hi < envScanHeaps.length; hi++) {
+            scanForEnvEscape(sv, envScanHeaps[hi]);
+            if (allEnvSlotsEscape) break;
+          }
+        } else {
+          scanForEnvEscape(sv, rawExitHeap);
+        }
+      }
+      for (let hi = 0; !allEnvSlotsEscape && hi < envScanHeaps.length; hi++) {
+        const h = envScanHeaps[hi];
+        const ec = h ? D.overlayGetRaw(h, calleeEnvCellId) : null;
+        if (ec && ec.fields && Object.prototype.hasOwnProperty.call(ec.fields, sk) && ec.fields[sk]) {
+          scanForEnvEscape(ec.fields[sk], h);
+        }
       }
     }
     if (!allEnvSlotsEscape) {
