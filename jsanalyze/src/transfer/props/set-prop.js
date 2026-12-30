@@ -1653,7 +1653,7 @@ function createSetProp(deps, hooks) {
               newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
               if (!dh) newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
               D.noteAuxMetaRead(newState.heap, writeDomCell, D.AUX_META_IS_SUMMARY);
-              const ec = D.overlayGet(newState.heap, writeDomCell);
+              const ec = D.overlayGetRaw(newState.heap, writeDomCell);
               if (!useWeak && !(ec && ec.isSummary) && materializeSafeTemplateString(val) !== null) {
                 newState = domExactSetChildren(newState, writeDomCell, 'H', loc);
               } else {
@@ -1691,7 +1691,7 @@ function createSetProp(deps, hooks) {
             if (isTrackedDomSubtreeCell(writeDomCell)) {
               newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc, ctx);
               D.noteAuxMetaRead(newState.heap, writeDomCell, D.AUX_META_IS_SUMMARY);
-              const ec = D.overlayGet(newState.heap, writeDomCell);
+              const ec = D.overlayGetRaw(newState.heap, writeDomCell);
               if (!useWeak && !(ec && ec.isSummary)) {
                 newState = domExactSetChildren(newState, writeDomCell, '', loc);
               } else {

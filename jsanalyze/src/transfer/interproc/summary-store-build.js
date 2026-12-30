@@ -1018,7 +1018,9 @@ function buildFpSnapshotsAndPatches(opts) {
             const preVal = rc.fields[fk];
             const postVal = postCell.fields[fk];
             let mainKind = null;
-            if (D.equals(postVal, wVal) && !D.leq(preVal, wVal, ctx.typeDB, null, true)) {
+            if (rk === 'dom:pool' && D.equals(postVal, D.join(preVal, wVal, ctx.typeDB))) {
+              mainKind = (postVal === preVal && splitSummaries) ? null : 'join';
+            } else if (D.equals(postVal, wVal) && !D.leq(preVal, wVal, ctx.typeDB, null, true)) {
               mainKind = 'strong';
             } else if (!D.equals(postVal, wVal) && D.equals(postVal, D.join(preVal, wVal, ctx.typeDB))) {
               // When postVal === preVal (e.g. preVal was already O:Boolean and wVal is false),

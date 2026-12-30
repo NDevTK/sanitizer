@@ -269,6 +269,77 @@ const tests = [
         'folding #r recency across thrownHeap/thrownStates must keep d.global === false on every call');
     },
   },
+  {
+    name: 'Monotonic dom:pool writes and write/read-free literal #r elision preserve taint soundness and cache reuse',
+    async fn() {
+      const code = `
+        function writeText(el, s) { el.textContent = s; }
+        var a = document.getElementById('a');
+        var b = document.getElementById('b');
+        writeText(a, location.hash);
+        writeText(b, location.search);
+        // Cross-access DOM pool read must still observe tainted text written through writeText.
+        document.getElementById('sink-pool').innerHTML = document.querySelector('span').textContent;
+
+        // Write/read-free literal pushed into a queue before calling inner drain must stay sound.
+        function makeBus() {
+          var q = [];
+          var last = 'init';
+          function drain() {
+            while (q.length > 0) {
+              var pair = q.shift();
+              last = pair[0];
+            }
+          }
+          return {
+            emit: function (v) {
+              var item = [v, 'meta'];
+              q.push(item);
+              drain();
+              return this;
+            },
+            get: function () { return last; },
+          };
+        }
+        var busClean = makeBus();
+        var busDirty = makeBus();
+        busClean.emit('safe1').emit('safe2');
+        busDirty.emit('ok').emit(location.hash);
+        document.getElementById('clean-bus').innerHTML = busClean.get();
+        document.getElementById('dirty-bus').innerHTML = busDirty.get();
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.partial === false, 'dom:pool and write-free literal test must converge full');
+      assert(trace.taintFlows.length === 2, 'exactly sink-pool and dirty-bus must flow; clean-bus stays clean, got ' + trace.taintFlows.length);
+    },
+  },
+  {
+    name: 'Structural summary alpha-renames canonical $A_i roots inside taintReachChecks across recursive graphs',
+    async fn() {
+      const code = `
+        function walk(node) {
+          if (!node) return '';
+          var out = node.text || '';
+          if (node.next) out += walk(node.next);
+          return out;
+        }
+        var c1 = { text: 'a', next: null };
+        c1.next = c1;
+        var c2 = { text: 'a', next: null };
+        c2.next = c2;
+        var c3 = { text: location.hash, next: null };
+        c3.next = c3;
+        document.getElementById('safe-walk').innerHTML = walk(c1) + walk(c2);
+        document.getElementById('vuln-walk').innerHTML = walk(c3);
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.partial === false, 'recursive graph walk must converge full');
+      assert(trace.taintFlows.length === 1, 'only cyclic tainted graph c3 must flow; c1 and c2 stay clean, got ' + trace.taintFlows.length);
+      const walkHot = (trace.stats && trace.stats.hotspots || []).find(h => h.name === 'walk');
+      assert(walkHot && walkHot.hitKinds && (walkHot.hitKinds.struct || 0) >= 1,
+        'walk(c2) should structurally reuse walk(c1) despite recursive taintReachChecks, got ' + JSON.stringify(walkHot && walkHot.hitKinds));
+    },
+  },
 ];
 
 module.exports = { tests };

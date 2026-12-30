@@ -891,8 +891,12 @@ function createCells(deps) {
 
   function domPoolWrite(ctx, state, kind, val) {
     if (!kind || !val || !val.labels || val.labels.size === 0) return state;
-    const prev = domCellRead(state, DOM_POOL_CELL, kind);
-    return writeHeapField(state, DOM_POOL_CELL, kind, prev ? D.join(prev, val) : val);
+    const prevCell = D.overlayGetRaw(state.heap, DOM_POOL_CELL);
+    const prev = (prevCell && prevCell.fields) ? prevCell.fields[kind] : null;
+    const joined = prev ? D.join(prev, val) : val;
+    const nextState = writeHeapField(state, DOM_POOL_CELL, kind, joined, false, true);
+    D.noteFieldWrite(nextState.heap, DOM_POOL_CELL, kind, val, D.join, null);
+    return nextState;
   }
 
   // Is `cellId` an identity no OTHER access path can denote — a created

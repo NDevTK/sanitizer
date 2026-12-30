@@ -37,6 +37,22 @@ const {
   remapObjIdsInFieldPatchMap,
 } = require('../construct/ctor-canon.js');
 
+function remapTaintReachIds(arr, canonOids) {
+  if (!arr || !canonOids) return arr;
+  let out = null;
+  for (let i = 0; i < arr.length; i++) {
+    const id = arr[i];
+    if (typeof id === 'string' && id.startsWith('$A')) {
+      const idx = Number(id.slice(2));
+      if (idx >= 0 && idx < canonOids.length) {
+        if (!out) out = arr.slice();
+        out[i] = canonOids[idx];
+      }
+    }
+  }
+  return out || arr;
+}
+
 function lookupCallSummary(args) {
   const {
     allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, recMemberKey, siteCacheKey, siteCacheKeyNoFk, state, thisValue
@@ -69,22 +85,28 @@ function lookupCallSummary(args) {
       }
       return curAllowDeepVal;
     };
-    const taintReachChecksOk = (e) => {
+    const taintReachChecksOk = (e, canonOids) => {
       if (e.taintReachChecks && e.taintReachChecks.length > 0) {
         const exactChains = !!e.exactFlowOnly;
+        const doRemap = !!(e.taintReachCanonRemapped && canonOids);
         for (let ti = 0; ti < e.taintReachChecks.length; ti++) {
           const chk = e.taintReachChecks[ti];
-          let rawReached = taintReachMemo ? taintReachMemo.get(chk.key) : undefined;
+          const effRoots = doRemap ? remapTaintReachIds(chk.roots, canonOids) : chk.roots;
+          const effStops = doRemap ? remapTaintReachIds(chk.stopIds, canonOids) : chk.stopIds;
+          const effKey = (effRoots === chk.roots && effStops === chk.stopIds)
+            ? chk.key
+            : (effRoots.join('\x01') + '\x02' + (effStops ? effStops.join('\x01') : ''));
+          let rawReached = taintReachMemo ? taintReachMemo.get(effKey) : undefined;
           if (rawReached === undefined) {
-            rawReached = collectReachableHeapTaintRaw(rawPreCallHeap, chk.roots, chk.stopIds, chk.key, ctx);
+            rawReached = collectReachableHeapTaintRaw(rawPreCallHeap, effRoots, effStops, effKey, ctx);
             if (!taintReachMemo) taintReachMemo = new Map();
-            taintReachMemo.set(chk.key, rawReached);
+            taintReachMemo.set(effKey, rawReached);
           }
           const curFp = taintReachFingerprint(rawReached, ctx, exactChains, chk.baseLabels, chk.baseChains);
           if (curFp !== chk.fp) {
             if (trackMiss) {
               lastGuardReason = 'taintReachDiff';
-              if (needGuardDetail) lastGuardDetail = 'taintReach:' + (chk.roots[0] || '') + '(' + chk.fp + '->' + curFp + ')';
+              if (needGuardDetail) lastGuardDetail = 'taintReach:' + (effRoots[0] || '') + '(' + chk.fp + '->' + curFp + ')';
             }
             return false;
           }
@@ -92,7 +114,7 @@ function lookupCallSummary(args) {
       }
       return true;
     };
-    const mutCountOk = (e, skipTaintReach) => {
+    const mutCountOk = (e, skipTaintReach, canonOids) => {
       if (e.requiredMutCount != null && e.requiredMutCount !== preEp.mutCount) {
         if (trackMiss) {
           lastGuardReason = 'mutCountDiff';
@@ -200,7 +222,7 @@ function lookupCallSummary(args) {
           }
         }
       }
-      if (!skipTaintReach && !taintReachChecksOk(e)) return false;
+      if (!skipTaintReach && !taintReachChecksOk(e, canonOids)) return false;
       if (e.recencyJoinChecks && e.recencyJoinChecks.length > 0) {
         const cs = state && state.callStack;
         const leaked = ctx.alloc && ctx.alloc.leakedRecencyIds;
@@ -785,7 +807,7 @@ function lookupCallSummary(args) {
             if (trackMiss && !missReason) missReason = 'passMetaDiff';
             return false;
           }
-          if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); return false; }
+          if (!mutCountOk(e, false, sc.canonOids)) { if (trackMiss) recordGuardMiss(); return false; }
           if (!dynIdxSafeHit(e, sc)) { if (trackMiss) recordDynMiss(); return false; }
           if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; return false; }
           if (!e.canonReadSpecs || e.canonReadSpecs.length !== sc.canonCells.length) {
@@ -1812,9 +1834,16 @@ function lookupCallSummary(args) {
       if (propSiteCtx) ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | propSiteCtx;
     }
     if (calleeResult.taintReachChecks && calleeResult.taintReachChecks.length > 0 && parentReadLog !== undefined) {
+      const trSc = (isStructHit && calleeResult.taintReachCanonRemapped) ? getStructCanon() : null;
+      const trCanonOids = trSc ? trSc.canonOids : null;
       for (let ti = 0; ti < calleeResult.taintReachChecks.length; ti++) {
         const chk = calleeResult.taintReachChecks[ti];
-        propagateTaintReachCheckToParent(ctx, state.heap, rawPreCallHeap, chk.roots, chk.stopIds, chk.baseLabels, chk.baseChains, chk.key);
+        const effRoots = trCanonOids ? remapTaintReachIds(chk.roots, trCanonOids) : chk.roots;
+        const effStops = trCanonOids ? remapTaintReachIds(chk.stopIds, trCanonOids) : chk.stopIds;
+        const effKey = (effRoots === chk.roots && effStops === chk.stopIds)
+          ? chk.key
+          : (effRoots.join('\x01') + '\x02' + (effStops ? effStops.join('\x01') : ''));
+        propagateTaintReachCheckToParent(ctx, state.heap, rawPreCallHeap, effRoots, effStops, chk.baseLabels, chk.baseChains, effKey);
       }
     }
     if (calleeResult.hoistedRecency && calleeResult.hoistedRecency.length > 0) {

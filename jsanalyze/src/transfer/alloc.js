@@ -7,9 +7,213 @@
 
 const D = require("../domain.js");
 const SMT = require("../smt.js");
+const { OP } = require("../ir.js");
 const { getFunctionById, noteObjectAllocation, frameMatchesAllocObjId } = require("./primitives.js");
 const { noteAccessorClosures } = require("./effects.js");
 const { tryRolloverRecencyId } = require("./interproc/recency-fold.js");
+
+// Statically identify `OP.ALLOC` Object/Array literal destinations in `fn`
+// whose value has zero local property/index writes, reads, receiver method
+// calls, spreads, captures, comparisons, or return/throw escapes. Under
+// Balakrishnan–Reps recency abstraction, such literals gain no intra-procedural
+// strong-update initialization benefit from a transient `#r` cell and can fold
+// directly into their summary `objId` without leaking `#r` across inner calls.
+function getWriteReadFreeAllocDests(fn) {
+  if (!fn || !fn.cfg || !fn.cfg.blocks || fn.hasDirectEval) return null;
+  if (fn._writeReadFreeAllocDests !== undefined) return fn._writeReadFreeAllocDests;
+  const usedRegs = new Set();
+  const markUse = (r) => { if (typeof r === 'string') usedRegs.add(r); };
+  const readProps = new Set();
+  const readPropObjs = new Set();
+  let hasGetIndex = false;
+  for (const [, block] of fn.cfg.blocks) {
+    if (!block) continue;
+    const instrs = block.instructions;
+    if (Array.isArray(instrs)) {
+      for (let i = 0; i < instrs.length; i++) {
+        const ins = instrs[i];
+        if (!ins) continue;
+        markUse(ins.object); markUse(ins.key); markUse(ins.value);
+        markUse(ins.left); markUse(ins.right); markUse(ins.operand);
+        markUse(ins.source); markUse(ins.callee); markUse(ins.thisArg); markUse(ins.ctor);
+        if (ins.op === OP.GET_INDEX) {
+          hasGetIndex = true;
+        } else if (ins.op === OP.GET_PROP) {
+          if (typeof ins.prop === 'string') readProps.add(ins.prop);
+          if (typeof ins.object === 'string') readPropObjs.add(ins.object);
+        }
+        if (Array.isArray(ins.args)) { for (let k = 0; k < ins.args.length; k++) markUse(ins.args[k]); }
+        if (Array.isArray(ins.incoming)) { for (let k = 0; k < ins.incoming.length; k++) if (ins.incoming[k]) markUse(ins.incoming[k].value); }
+        if (ins.fields instanceof Map) { for (const v of ins.fields.values()) markUse(v); }
+        if (ins.getters instanceof Map) { for (const v of ins.getters.values()) markUse(v); }
+        if (ins.setters instanceof Map) { for (const v of ins.setters.values()) markUse(v); }
+        if (Array.isArray(ins.computed)) { for (let k = 0; k < ins.computed.length; k++) { const c = ins.computed[k]; if (c) { markUse(c.keyReg); markUse(c.valReg); } } }
+        if (Array.isArray(ins.entries)) { for (let k = 0; k < ins.entries.length; k++) { const e = ins.entries[k]; if (e) { markUse(e.reg); markUse(e.valReg); markUse(e.keyReg); markUse(e.value); markUse(e.key); } } }
+        if (Array.isArray(ins.elements)) { for (let k = 0; k < ins.elements.length; k++) { const e = ins.elements[k]; if (typeof e === 'string') markUse(e); else if (e) markUse(e.reg || e.value); } }
+        if (Array.isArray(ins.spreads)) { for (let k = 0; k < ins.spreads.length; k++) { const s = ins.spreads[k]; if (typeof s === 'string') markUse(s); else if (s) markUse(s.reg); } }
+        if (Array.isArray(ins.captures)) { for (let k = 0; k < ins.captures.length; k++) if (ins.captures[k]) markUse(ins.captures[k].outerReg); }
+      }
+    }
+    const term = block.terminator;
+    if (term) { markUse(term.cond); markUse(term.value); markUse(term.discriminant); }
+  }
+  const allocDests = [];
+  const closureCellRegs = new Set();
+  if (Array.isArray(fn.captures)) {
+    for (let ci = 0; ci < fn.captures.length; ci++) {
+      const cap = fn.captures[ci];
+      if (cap && typeof cap.reg === 'string') closureCellRegs.add(cap.reg);
+    }
+  }
+  const dirty = new Set();
+  const fwd = new Map();
+  const addEdge = (from, to) => {
+    if (typeof from !== 'string' || typeof to !== 'string' || from === to) return;
+    let list = fwd.get(from);
+    if (!list) { list = []; fwd.set(from, list); }
+    list.push(to);
+  };
+  for (const [, block] of fn.cfg.blocks) {
+    if (!block) continue;
+    const instrs = block.instructions;
+    if (Array.isArray(instrs)) {
+      for (let i = 0; i < instrs.length; i++) {
+        const ins = instrs[i];
+        if (!ins) continue;
+        const op = ins.op;
+        if (op === OP.ALLOC) {
+          if (ins.kind === 'ClosureCell' && typeof ins.dest === 'string') {
+            closureCellRegs.add(ins.dest);
+          }
+          if ((ins.kind === 'Object' || ins.kind === 'object' || ins.kind === 'Array') &&
+              typeof ins.dest === 'string') {
+            allocDests.push(ins.dest);
+          }
+          if (ins.fields instanceof Map && typeof ins.dest === 'string') {
+            for (const v of ins.fields.values()) addEdge(v, ins.dest);
+          }
+          if (Array.isArray(ins.computed) && typeof ins.dest === 'string') {
+            for (let ci = 0; ci < ins.computed.length; ci++) {
+              const c = ins.computed[ci];
+              if (c && typeof c.valReg === 'string') addEdge(c.valReg, ins.dest);
+            }
+          }
+          if (Array.isArray(ins.spreads)) {
+            for (let si = 0; si < ins.spreads.length; si++) {
+              const sp = ins.spreads[si];
+              if (typeof sp === 'string') dirty.add(sp);
+              else if (sp && typeof sp.reg === 'string') dirty.add(sp.reg);
+            }
+          }
+          if (Array.isArray(ins.entries)) {
+            for (let ei = 0; ei < ins.entries.length; ei++) {
+              const en = ins.entries[ei];
+              if (!en) continue;
+              if ((en.spread || en.kind === 'spread') && typeof en.reg === 'string') dirty.add(en.reg);
+              else if (typeof ins.dest === 'string' && typeof en.valReg === 'string') addEdge(en.valReg, ins.dest);
+            }
+          }
+          if (Array.isArray(ins.elements)) {
+            for (let ei = 0; ei < ins.elements.length; ei++) {
+              const el = ins.elements[ei];
+              if (el && el.spread && typeof el.reg === 'string') dirty.add(el.reg);
+            }
+          }
+        } else if (op === OP.PHI) {
+          if (typeof ins.dest === 'string' && Array.isArray(ins.incoming)) {
+            for (let ii = 0; ii < ins.incoming.length; ii++) {
+              const inc = ins.incoming[ii];
+              if (inc && typeof inc.value === 'string') addEdge(inc.value, ins.dest);
+            }
+          }
+        } else if (op === OP.CAST) {
+          if (typeof ins.source === 'string' && typeof ins.dest === 'string') {
+            addEdge(ins.source, ins.dest);
+          }
+        } else if (op === OP.GET_PROP || op === OP.GET_INDEX ||
+                   op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+          if (typeof ins.object === 'string') dirty.add(ins.object);
+        } else if (op === OP.SET_INDEX) {
+          if (typeof ins.object === 'string') dirty.add(ins.object);
+          if (typeof ins.value === 'string') dirty.add(ins.value);
+        } else if (op === OP.SET_PROP) {
+          if (typeof ins.object === 'string') dirty.add(ins.object);
+          if (typeof ins.value === 'string') {
+            const isClosureWrite = typeof ins.object === 'string' && closureCellRegs.has(ins.object);
+            if (hasGetIndex ||
+                (isClosureWrite ? readPropObjs.has(ins.object) : (typeof ins.prop === 'string' && readProps.has(ins.prop)))) {
+              dirty.add(ins.value);
+            }
+          }
+        } else if (op === OP.CALL) {
+          if (typeof ins.thisArg === 'string') dirty.add(ins.thisArg);
+          if (typeof ins.callee === 'string') dirty.add(ins.callee);
+          const resultUsed = typeof ins.dest === 'string' && usedRegs.has(ins.dest);
+          if (Array.isArray(ins.args)) {
+            if (!ins.thisArg || resultUsed || hasGetIndex) {
+              for (let ai = 0; ai < ins.args.length; ai++) {
+                if (typeof ins.args[ai] === 'string') dirty.add(ins.args[ai]);
+              }
+            } else if (Array.isArray(ins.spreadIndices)) {
+              for (let si = 0; si < ins.spreadIndices.length; si++) {
+                const r = ins.args[ins.spreadIndices[si]];
+                if (typeof r === 'string') dirty.add(r);
+              }
+            }
+          }
+        } else if (op === OP.NEW) {
+          if (typeof ins.ctor === 'string') dirty.add(ins.ctor);
+          if (Array.isArray(ins.args)) {
+            for (let ai = 0; ai < ins.args.length; ai++) {
+              if (typeof ins.args[ai] === 'string') dirty.add(ins.args[ai]);
+            }
+          }
+        } else if (op === OP.BIN_OP) {
+          if (typeof ins.left === 'string') dirty.add(ins.left);
+          if (typeof ins.right === 'string') dirty.add(ins.right);
+        } else if (op === OP.UN_OP) {
+          if (typeof ins.operand === 'string') dirty.add(ins.operand);
+        } else if (op === OP.FUNC) {
+          if (Array.isArray(ins.captures)) {
+            for (let ci = 0; ci < ins.captures.length; ci++) {
+              const cap = ins.captures[ci];
+              if (cap && typeof cap.outerReg === 'string') dirty.add(cap.outerReg);
+            }
+          }
+        } else if (op === OP.YIELD) {
+          if (typeof ins.value === 'string') dirty.add(ins.value);
+        }
+      }
+    }
+    const term = block.terminator;
+    if (term && (term.op === OP.RETURN || term.op === OP.THROW) && typeof term.value === 'string') {
+      dirty.add(term.value);
+    }
+  }
+  const free = new Set();
+  for (let ai = 0; ai < allocDests.length; ai++) {
+    const start = allocDests[ai];
+    if (dirty.has(start)) continue;
+    const seen = new Set([start]);
+    const stk = [start];
+    let isDirty = false;
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (dirty.has(cur)) { isDirty = true; break; }
+      const next = fwd.get(cur);
+      if (next) {
+        for (let ni = 0; ni < next.length; ni++) {
+          const nr = next[ni];
+          if (!seen.has(nr)) { seen.add(nr); stk.push(nr); }
+        }
+      }
+    }
+    if (!isDirty) free.add(start);
+  }
+  const result = free.size > 0 ? free : null;
+  fn._writeReadFreeAllocDests = result;
+  return result;
+}
 
 function createAlloc(deps) {
   const {
@@ -1310,7 +1514,16 @@ function createAlloc(deps) {
       ctx.frame.deadGcObjIds.add(objId);
     }
     let targetObjId = objId;
+    let skipTransientRecency = false;
     if (!canStrongOverwrite && existingCell && !inRecReentry &&
+        (instr.kind === 'Object' || instr.kind === 'object' || instr.kind === 'Array') &&
+        instr && typeof instr.dest === 'string' &&
+        ctx && ctx.module && ctx.step.currentFnId) {
+      const curFnForRec = getFunctionById(ctx.module, ctx.step.currentFnId);
+      const freeDests = curFnForRec ? getWriteReadFreeAllocDests(curFnForRec) : null;
+      if (freeDests && freeDests.has(instr.dest)) skipTransientRecency = true;
+    }
+    if (!canStrongOverwrite && !skipTransientRecency && existingCell && !inRecReentry &&
         (instr.kind === 'Object' || instr.kind === 'object' ||
          instr.kind === 'Array' || instr.kind === 'ClosureCell') &&
         ctx && ctx.frame && ctx.frame.recencyPreHeap &&

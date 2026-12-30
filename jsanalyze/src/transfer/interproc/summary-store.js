@@ -1872,10 +1872,14 @@ function storeCallSummary(args) {
               for (let ti = 0; ti < cacheEntry.taintReachChecks.length; ti++) {
                 const chk = cacheEntry.taintReachChecks[ti];
                 if (chk.roots) {
-                  for (let ri = 0; ri < chk.roots.length; ri++) addExtraId(chk.roots[ri]);
+                  for (let ri = 0; ri < chk.roots.length; ri++) {
+                    if (idxOfCanon(chk.roots[ri]) < 0) addExtraId(chk.roots[ri]);
+                  }
                 }
                 if (chk.stopIds) {
-                  for (let si = 0; si < chk.stopIds.length; si++) addExtraId(chk.stopIds[si]);
+                  for (let si = 0; si < chk.stopIds.length; si++) {
+                    if (idxOfCanon(chk.stopIds[si]) < 0) addExtraId(chk.stopIds[si]);
+                  }
                 }
               }
             }
@@ -2234,6 +2238,34 @@ function storeCallSummary(args) {
                   }
                 }
               }
+              let stTaintReachChecks = cacheEntry.taintReachChecks;
+              let taintReachCanonRemapped = false;
+              if (cacheEntry.taintReachChecks && cacheEntry.taintReachChecks.length > 0) {
+                const remapTrArr = (arr) => {
+                  if (!arr) return null;
+                  let out = null;
+                  for (let i = 0; i < arr.length; i++) {
+                    const cIdx = idxOfCanon(arr[i]);
+                    if (cIdx >= 0 && !pinnedArr[cIdx]) {
+                      if (!out) out = arr.slice();
+                      out[i] = '$A' + cIdx;
+                    }
+                  }
+                  return out || arr;
+                };
+                let nextChecks = null;
+                for (let ti = 0; ti < cacheEntry.taintReachChecks.length; ti++) {
+                  const chk = cacheEntry.taintReachChecks[ti];
+                  const nr = remapTrArr(chk.roots);
+                  const ns = remapTrArr(chk.stopIds);
+                  if (nr !== chk.roots || ns !== chk.stopIds) {
+                    if (!nextChecks) nextChecks = cacheEntry.taintReachChecks.slice();
+                    nextChecks[ti] = Object.assign({}, chk, { roots: nr, stopIds: ns });
+                    taintReachCanonRemapped = true;
+                  }
+                }
+                if (nextChecks) stTaintReachChecks = nextChecks;
+              }
               const effOtherSets = otherObjIdSets.length > 0 ? otherObjIdSets : null;
               const needSiteKey = !siteFreeCtx;
               const stPatch = {
@@ -2246,6 +2278,8 @@ function storeCallSummary(args) {
                 writtenFieldPatch: stWFP,
                 slotReadSnap: stSlotReadSnap,
                 slotReadSnapCanonRemapped,
+                taintReachChecks: stTaintReachChecks,
+                taintReachCanonRemapped,
                 canonReadSpecs,
                 fixedCanonOids,
                 otherReadSnap,
