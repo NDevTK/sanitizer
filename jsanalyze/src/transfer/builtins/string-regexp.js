@@ -9,6 +9,7 @@ const SMT = require('../../smt.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
 const BOUNDS = require('../../bounds.js');
+const { OP } = require('../../ir.js');
 const { computeBinOp } = require('../operators.js');
 
 const PURE_CONCRETE_STR_METHODS = new Set([
@@ -332,6 +333,116 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
   }
 
   function handlePostSymbol(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // --- 7a. Pointwise `OneOf<string>` match-remainder slice (ECMA-262 §22.2.5.2.2) ---
+    // When `r = re.exec(s)` matched a finite `OneOf` string `s` at index 0,
+    // `s.slice(r[0].length)` evaluates each matched `(s_i, r_i[0])` pair
+    // pointwise instead of taking the unsound Cartesian cross-product across
+    // distinct lengths (including after `if (r)` narrows `s` to a subset).
+    if (m === 'slice' && effectiveArgs.length >= 1 &&
+        ((tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0) ||
+         (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+      const a0 = unwrapPromiseValue(effectiveArgs[0]);
+      const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const a1Undef = !a1 || (a1.kind === D.V.CONCRETE && a1.value === undefined);
+      const emp = a0 && a0.execMatchPrefix;
+      if (a1Undef && emp && Array.isArray(emp.oneOfPairs) && emp.oneOfPairs.length > 0 &&
+          instr && instr.thisArg != null && instr.thisArg === emp.subjectReg) {
+        const tvStrs = tv.kind === D.V.CONCRETE ? [tv.value] : tv.values;
+        const subjMatches = emp.subjectVal === tv ||
+          (emp.subjectVal && emp.subjectVal.kind === D.V.ONE_OF && Array.isArray(emp.subjectVal.values) &&
+           tvStrs.every(sv => typeof sv === 'string' && emp.subjectVal.values.indexOf(sv) !== -1));
+        if (subjMatches) {
+          const curFnE = ctx && ctx.walk && ctx.walk.fnStack && ctx.walk.fnStack.length > 0
+            ? ctx.walk.fnStack[ctx.walk.fnStack.length - 1] : null;
+          const curActE = ctx && ctx.walk && ctx.walk.actIdStack && ctx.walk.actIdStack.length > 0
+            ? ctx.walk.actIdStack[ctx.walk.actIdStack.length - 1] : null;
+          const curFnActKey = (curFnE && curActE != null) ? (curFnE.id + '#' + curActE) : null;
+          let safeSameIter = !emp.fnActKey || emp.fnActKey === curFnActKey;
+          if (safeSameIter && curFnE && Array.isArray(instr.args) && instr.args.length >= 1 &&
+              !(instr.spreadIndices && instr.spreadIndices.length > 0)) {
+            const isLoopHeaderPhiReg = (reg) => {
+              if (reg == null || !curFnE._defs || !curFnE._wlMeta || !curFnE._wlMeta.blockMeta) return false;
+              const d = curFnE._defs.get(reg);
+              if (!d || d.op !== OP.PHI) return false;
+              for (const bm of curFnE._wlMeta.blockMeta.values()) {
+                if (bm && bm.backPreds && bm.backPreds.size > 0 && bm.ownPhiRegSet && bm.ownPhiRegSet.has(reg)) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            const defs = curFnE._defs;
+            if (defs) {
+              const stack = [instr.args[0]];
+              const seen = new Set();
+              while (stack.length > 0 && safeSameIter) {
+                const r = stack.pop();
+                if (r == null || r === emp.subjectReg || seen.has(r)) continue;
+                seen.add(r);
+                const d = defs.get(r);
+                if (!d) continue;
+                if (d.op === OP.PHI) {
+                  if (isLoopHeaderPhiReg(r)) {
+                    safeSameIter = false;
+                  } else if (Array.isArray(d.incomings)) {
+                    for (let ii = 0; ii < d.incomings.length; ii++) {
+                      const inc = d.incomings[ii];
+                      if (inc && inc.value != null) stack.push(inc.value);
+                    }
+                  }
+                } else if (d.op === OP.GET_PROP) {
+                  if (d.propName === 'length' || d.propName === '0') {
+                    stack.push(d.object);
+                  } else {
+                    safeSameIter = false;
+                  }
+                } else if (d.op === OP.GET_INDEX) {
+                  stack.push(d.object);
+                } else if (d.op === OP.GET_GLOBAL) {
+                  safeSameIter = false;
+                } else if (d.op === OP.CAST) {
+                  stack.push(d.operand);
+                } else if (d.op === OP.CALL) {
+                  if ((d.methodName === 'exec' && d.args && d.args[0] === emp.subjectReg) ||
+                      (d.methodName === 'match' && d.thisArg === emp.subjectReg)) {
+                    continue;
+                  }
+                  if (d.methodName === 'shift' || d.methodName === 'slice') {
+                    if (d.thisArg != null) stack.push(d.thisArg);
+                  } else if (Array.isArray(d.args) && d.args.length > 0) {
+                    for (let ai = 0; ai < d.args.length; ai++) stack.push(d.args[ai]);
+                  } else {
+                    safeSameIter = false;
+                  }
+                }
+              }
+            }
+          }
+          if (safeSameIter) {
+            const tvSet = new Set(tvStrs);
+            const remSet = new Set();
+            for (let pi = 0; pi < emp.oneOfPairs.length; pi++) {
+              if (tvSet.has(emp.oneOfPairs[pi][0])) remSet.add(emp.oneOfPairs[pi][1]);
+            }
+            if (remSet.size > 0) {
+              const mergedLabels = mergeLabelSets(tv.labels, a0.labels);
+              const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+              if (a0.assumptionIds) for (let ai = 0; ai < a0.assumptionIds.length; ai++) ids.push(a0.assumptionIds[ai]);
+              const subSan = (tv.sanitizedFor && mergedLabels && mergedLabels.size > 0)
+                ? TF.propagate('substring', tv.sanitizedFor) : null;
+              const parts = [];
+              for (const rem of remSet) {
+                let rv = D.concrete(rem, 'string', loc, mergedLabels);
+                if (ids.length > 0) rv = D.withAssumptionIds(rv, ids);
+                if (subSan) rv = D.withSanitizedFor(rv, subSan);
+                parts.push(rv);
+              }
+              return { state, value: D.joinMany(parts, ctx.typeDB) };
+            }
+          }
+        }
+      }
+    }
     // --- 7b. Finite OneOf<string> pointwise dispatch for pure String.prototype methods ---
     if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
         PURE_CONCRETE_STR_METHODS.has(m) &&
@@ -431,13 +542,41 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         if (tv.value === '' && isEmptyIdxSafeArg(a0) && isEmptyIdxSafeArg(a1)) {
           return { state, value: wrapConcStr('', null, null, 'substring') };
         }
-        const ok0 = !a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'));
-        const ok1 = !a1 || (a1.kind === D.V.CONCRETE && (a1.value === undefined || typeof a1.value === 'number'));
-        if (ok0 && ok1) {
-          const s0 = a0 && typeof a0.value === 'number' ? a0.value : undefined;
-          const s1 = a1 && typeof a1.value === 'number' ? a1.value : undefined;
-          const resStr = s1 !== undefined ? tv.value[m](s0, s1) : (s0 !== undefined ? tv.value[m](s0) : tv.value[m]());
-          return { state, value: wrapConcStr(resStr, null, null, 'substring') };
+        const numValsOf = (arg) => {
+          if (!arg || (arg.kind === D.V.CONCRETE && arg.value === undefined)) return [undefined];
+          if (arg.kind === D.V.CONCRETE && typeof arg.value === 'number') return [arg.value];
+          if (arg.kind === D.V.ONE_OF && arg.typeName === 'number' &&
+              Array.isArray(arg.values) && arg.values.length > 0 &&
+              arg.values.every(x => typeof x === 'number')) {
+            return arg.values;
+          }
+          return null;
+        };
+        const s0Vals = numValsOf(a0);
+        const s1Vals = numValsOf(a1);
+        if (s0Vals && s1Vals) {
+          if (s0Vals.length === 1 && s1Vals.length === 1) {
+            const s0 = s0Vals[0];
+            const s1 = s1Vals[0];
+            const resStr = s1 !== undefined ? tv.value[m](s0, s1) : (s0 !== undefined ? tv.value[m](s0) : tv.value[m]());
+            return { state, value: wrapConcStr(resStr, null, null, 'substring') };
+          }
+          const outVals = [];
+          const seenStr = new Set();
+          for (let i0 = 0; i0 < s0Vals.length; i0++) {
+            const s0 = s0Vals[i0];
+            for (let i1 = 0; i1 < s1Vals.length; i1++) {
+              const s1 = s1Vals[i1];
+              const resStr = s1 !== undefined ? tv.value[m](s0, s1) : (s0 !== undefined ? tv.value[m](s0) : tv.value[m]());
+              if (!seenStr.has(resStr)) {
+                seenStr.add(resStr);
+                outVals.push(wrapConcStr(resStr, null, null, 'substring'));
+              }
+            }
+          }
+          if (outVals.length > 0) {
+            return { state, value: D.joinMany(outVals, ctx.typeDB) };
+          }
         }
       }
       if (m === 'charAt' || m === 'charCodeAt' || m === 'codePointAt') {

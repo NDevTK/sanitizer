@@ -869,14 +869,20 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
   const formPart = (!ignoreFormulas && v.formula && v.formula.expr)
     ? (v.formula.witnessOnly ? ':WF[' : ':F[') + v.formula.expr + ']'
     : '';
+  const empPart = v.execMatchPrefix
+    ? ':EMP[' + (v.execMatchPrefix.prefix || '') + ':' + (v.execMatchPrefix.subjectReg || '') + ':' +
+      (v.execMatchPrefix.fnActKey || '') + ':' +
+      (v.execMatchPrefix.noMatchRe ? (v.execMatchPrefix.noMatchRe.source + '/' + (v.execMatchPrefix.noMatchRe.flags || '')) : '') + ':' +
+      (Array.isArray(v.execMatchPrefix.oneOfPairs) ? v.execMatchPrefix.oneOfPairs.map(p => p[0] + '\x01' + p[1]).join('\x00') : '') + ']'
+    : '';
   const metaPart = labelPart + sanPart;
   let out;
   switch (k) {
     case V.BOTTOM:   out = '_'; break;
     case V.TOP:      out = 'T' + metaPart + formPart; break;
-    case V.CONCRETE: out = 'c:' + canonKey(v.value) + metaPart; break;
-    case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart; break;
-    case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart; break;
+    case V.CONCRETE: out = 'c:' + canonKey(v.value) + empPart + metaPart; break;
+    case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + empPart + metaPart + formPart; break;
+    case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + empPart + metaPart + formPart; break;
     case V.STR_PATTERN: {
       const p = v.pattern || {};
       out = 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;

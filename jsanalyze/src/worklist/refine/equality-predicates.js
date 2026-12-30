@@ -544,6 +544,70 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
       return !!(ctx.alloc.singletonFnCells.has(v.fnCell) &&
         !ctx.alloc.multiAllocFnCells.has(v.fnCell));
     };
+    const isDomRealmSingleton = (v) => !!(
+      v && v.kind === D.V.OPAQUE && !v.typeNames &&
+      (v.domCell === 'dom:global:document' || v.domCell === 'dom:global:window')
+    );
+    const tryNarrowDomSingleton = (targetReg, targetVal, singVal) => {
+      if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
+      const wantEq = isEq ? taken : !taken;
+      const strict = (op === '===' || op === '!==');
+      const vars = D.disjunctVariants(targetVal);
+      if (!wantEq) {
+        if (targetVal.kind !== D.V.DISJUNCT) return state;
+        const kept = [];
+        for (let i = 0; i < vars.length; i++) {
+          const vv = vars[i];
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          if (vv.kind === D.V.OPAQUE && vv.domCell === singVal.domCell) continue;
+          kept.push(vv);
+        }
+        if (kept.length === vars.length) return state;
+        const narrowed = kept.length === 0 ? D.bottom() : D.disjunct(kept, targetVal.provenance);
+        const next = D.refineReg(state, targetReg, narrowed);
+        return refineClosureCellIfRead(next, defs, targetReg, narrowed);
+      }
+      if (!strict) return state;
+      // Strict equality against an immutable realm singleton (`x === document`
+      // or `x === window`): every surviving variant must be that exact object.
+      // Preserve labels and assumptionIds from any matching variants.
+      let anyMatch = false;
+      let mergedLabels = singVal.labels || D.EMPTY_LABELS;
+      let mergedIds = singVal.assumptionIds ? singVal.assumptionIds.slice() : [];
+      for (let i = 0; i < vars.length; i++) {
+        const vv = vars[i];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        if (strictEqVariantsDisjoint(vv, singVal, state, ctx)) continue;
+        anyMatch = true;
+        if (vv.labels && vv.labels.size > 0) {
+          mergedLabels = D.unionLabels(mergedLabels, vv.labels);
+        }
+        if (vv.assumptionIds && vv.assumptionIds.length > 0) {
+          for (let ai = 0; ai < vv.assumptionIds.length; ai++) {
+            if (!mergedIds.includes(vv.assumptionIds[ai])) mergedIds.push(vv.assumptionIds[ai]);
+          }
+        }
+      }
+      let narrowed;
+      if (!anyMatch) {
+        narrowed = D.bottom();
+      } else {
+        narrowed = singVal;
+        if (mergedLabels !== singVal.labels) narrowed = D.withLabels(narrowed, mergedLabels);
+        if (mergedIds.length > (singVal.assumptionIds ? singVal.assumptionIds.length : 0)) {
+          narrowed = D.withAssumptionIds(narrowed, mergedIds);
+        }
+      }
+      if (narrowed === targetVal) return state;
+      const next = D.refineReg(state, targetReg, narrowed);
+      return refineClosureCellIfRead(next, defs, targetReg, narrowed);
+    };
+    if (lv && isDomRealmSingleton(rv) && !isDomRealmSingleton(lv)) {
+      return tryNarrowDomSingleton(def.left, lv, rv);
+    }
+    if (rv && isDomRealmSingleton(lv) && !isDomRealmSingleton(rv)) {
+      return tryNarrowDomSingleton(def.right, rv, lv);
+    }
     const isSingletonIdentity = (v) => !!(
       v && (
         isVerifiedSingletonObj(v) ||

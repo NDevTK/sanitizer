@@ -1748,20 +1748,22 @@ function frameHasObjId(frame, id) {
 
 function callStackInOpaqueLoop(callStack, inLoopBlock) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
-  for (let i = callStack.length - 1; i >= 0; i--) {
+  const topIdx = callStack.length - 1;
+  for (let i = topIdx; i >= 0; i--) {
     const fr = callStack[i];
     if (!fr) continue;
-    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop || inLoopBlock)) return true;
+    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop || (i === topIdx && inLoopBlock))) return true;
   }
   return false;
 }
 
 function callStackAllowsDeepPeerSlots(callStack, inLoopBlock) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
-  for (let i = callStack.length - 1; i >= 0; i--) {
+  const topIdx = callStack.length - 1;
+  for (let i = topIdx; i >= 0; i--) {
     const fr = callStack[i];
     if (!fr) continue;
-    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop || inLoopBlock)) return false;
+    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop || (i === topIdx && inLoopBlock))) return false;
     if (fr.recFixpoint && (fr.recFixpoint.pass > 1 || fr.recFixpoint.cutoffHit)) return false;
   }
   return true;
@@ -2067,7 +2069,8 @@ function siteObjId(ctx, state, instr, tag) {
   const envTag = (effTag !== 'cc' && topStack) ? frameEnvTag(topStack) : null;
   const includeRoot = (effTag !== 'fn' && effTag !== 'args' && !envTag);
   let keySuffix = '';
-  if (effTag === 'a' || effTag === 'na' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
+  if (effTag === 'a' || effTag === 'na' || effTag === 'n' || effTag === 'spl' ||
+      effTag === 'rm' || effTag === 'rmo' || effTag === 'as' || effTag.startsWith('as_')) {
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && !envTag && topStack) {
       if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
@@ -2096,7 +2099,7 @@ function siteObjId(ctx, state, instr, tag) {
   // inside `this`'s backing storage. When 1-CFA reuse collides `id` with a live
   // stack or receiver-owned object, pick a bounded peer slot (`~1`..`~3`) so
   // concurrent allocations stay disjoint while keeping the abstract heap finite.
-  const isFreshCopyTag = effTag === 'rm' || effTag === 'spl' || effTag === 'as' ||
+  const isFreshCopyTag = effTag === 'rm' || effTag === 'rmo' || effTag === 'spl' || effTag === 'as' ||
     effTag.startsWith('as_') || effTag === 'ac' || effTag === 'am' || effTag === 'af' ||
     effTag === 'tr' || effTag === 'aw' || effTag === 'ts' || effTag === 'tsp' || effTag === 'sp';
   let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'na' || effTag === 'n' || id.indexOf('@t:') !== -1;

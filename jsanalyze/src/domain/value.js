@@ -2326,7 +2326,7 @@ function attachWidenKeyAndVia(val, a, b) {
   const mNsp = mJp && SEMANTIC_FACETS.noStringProto.merge(a, b);
   const mSe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.sliceExcl.merge(a, b);
   const mNmr = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.notMatchRe.merge(a, b);
-  const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
+  const mEmp = val && (val.kind === V.INTERVAL || val.kind === V.ONE_OF || val.kind === V.CONCRETE) && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
   const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
   const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
   const mDl = val && val.kind === V.OPAQUE ? SEMANTIC_FACETS.domExactLen.merge(a, b) : null;

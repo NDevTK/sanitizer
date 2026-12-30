@@ -170,11 +170,102 @@ const KNOWN_DOCUMENT_IDL_MEMBERS = new Set([
   'hasRedemptionRecord',
 ]);
 
+// WHATWG DOM §4.9 + HTML §3.2.6 + CSSOM-View + DOM Parsing + Fullscreen +
+// Pointer Events + Web Animations + Popover WebIDL surface shared by standard
+// HTML elements. Used only for concrete non-named-property HTMLElement subtypes
+// (excluding `HTMLFormElement`, `HTMLEmbedElement`, `HTMLObjectElement`,
+// `HTMLIFrameElement`, `HTMLSelectElement`, `HTMLDialogElement`, `HTMLInputElement`,
+// `HTMLMediaElement`, and generic `HTMLElement`/`Element`/`Node`).
+const KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS = [
+  ...KNOWN_NODE_BASE_IDL_MEMBERS,
+  // Element / ParentNode / ChildNode / NonDocumentTypeChildNode / Slottable
+  'namespaceURI', 'prefix', 'localName', 'tagName', 'id', 'className', 'classList',
+  'slot', 'part',
+  'hasAttributes', 'getAttributeNames', 'getAttribute', 'getAttributeNS',
+  'toggleAttribute', 'setAttribute', 'setAttributeNS', 'removeAttribute',
+  'removeAttributeNS', 'hasAttribute', 'hasAttributeNS',
+  'getAttributeNode', 'getAttributeNodeNS', 'setAttributeNode', 'setAttributeNodeNS',
+  'removeAttributeNode', 'attachShadow', 'shadowRoot', 'customElementRegistry',
+  'closest', 'matches', 'getElementsByTagName', 'getElementsByTagNameNS',
+  'getElementsByClassName', 'insertAdjacentElement', 'insertAdjacentText',
+  'insertAdjacentHTML',
+  'children', 'firstElementChild', 'lastElementChild', 'childElementCount',
+  'prepend', 'append', 'replaceChildren', 'moveBefore', 'querySelector', 'querySelectorAll',
+  'before', 'after', 'replaceWith', 'remove',
+  'previousElementSibling', 'nextElementSibling', 'assignedSlot',
+  // DOM Parsing / CSSOM-View / Fullscreen / Pointer / Animations / Style
+  'innerHTML', 'outerHTML', 'setHTMLUnsafe', 'getHTML', 'setHTML',
+  'getClientRects', 'getBoundingClientRect', 'checkVisibility',
+  'scrollIntoView', 'scrollIntoViewIfNeeded', 'scroll', 'scrollTo', 'scrollBy',
+  'scrollTop', 'scrollLeft', 'scrollWidth', 'scrollHeight',
+  'clientTop', 'clientLeft', 'clientWidth', 'clientHeight', 'currentCSSZoom',
+  'requestFullscreen', 'requestPointerLock', 'setPointerCapture',
+  'releasePointerCapture', 'hasPointerCapture',
+  'animate', 'getAnimations', 'computedStyleMap', 'attributeStyleMap', 'style',
+  'elementTiming', 'role',
+  // HTMLElement / HTMLOrSVGElement / ElementContentEditable / Popover
+  'title', 'lang', 'translate', 'dir', 'hidden', 'inert', 'click',
+  'accessKey', 'accessKeyLabel', 'draggable', 'spellcheck', 'writingSuggestions',
+  'autocapitalize', 'autocorrect', 'innerText', 'outerText',
+  'attachInternals', 'showPopover', 'hidePopover', 'togglePopover', 'popover',
+  'contentEditable', 'enterKeyHint', 'isContentEditable', 'inputMode',
+  'virtualKeyboardPolicy', 'dataset', 'nonce', 'autofocus', 'tabIndex',
+  'focus', 'blur',
+  'offsetParent', 'offsetTop', 'offsetLeft', 'offsetWidth', 'offsetHeight',
+  'editContext', 'anchorElement',
+];
+
+const KNOWN_HTMLELEMENT_BASE_SET = new Set(KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS);
+const KNOWN_HTML_SUBTYPE_IDL_MEMBERS = Object.freeze({
+  HTMLButtonElement: new Set([
+    ...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS,
+    'disabled', 'form', 'formAction', 'formEnctype', 'formMethod', 'formNoValidate',
+    'formTarget', 'labels', 'name', 'popoverTargetAction', 'popoverTargetElement',
+    'type', 'validationMessage', 'validity', 'value', 'willValidate',
+    'checkValidity', 'reportValidity', 'setCustomValidity',
+    'command', 'commandForElement',
+  ]),
+  HTMLDivElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'align']),
+  HTMLSpanElement: KNOWN_HTMLELEMENT_BASE_SET,
+  HTMLParagraphElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'align']),
+  HTMLHeadingElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'align']),
+  HTMLAnchorElement: new Set([
+    ...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS,
+    'target', 'download', 'ping', 'rel', 'relList', 'hreflang', 'type', 'text',
+    'referrerPolicy', 'attributionSourceId', 'href', 'origin', 'protocol',
+    'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search',
+    'hash', 'coords', 'charset', 'name', 'rev', 'shape',
+  ]),
+  HTMLLIElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'value', 'type']),
+  HTMLLabelElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'form', 'htmlFor', 'control']),
+  HTMLUListElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'compact', 'type']),
+  HTMLOListElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'reversed', 'start', 'type', 'compact']),
+  HTMLPreElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'width']),
+  HTMLBRElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'clear']),
+  HTMLHRElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'align', 'color', 'noShade', 'size', 'width']),
+  HTMLBodyElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'text', 'link', 'vLink', 'aLink', 'bgColor', 'background']),
+  HTMLHeadElement: KNOWN_HTMLELEMENT_BASE_SET,
+  HTMLHtmlElement: new Set([...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS, 'version']),
+});
+
+// WHATWG DOM §4.2.10 / §7.1: WebIDL collections without named property getters
+// (`HTMLCollection` and `NamedNodeMap` are excluded because they expose
+// `[LegacyUnenumerableNamedProperties]`).
+const KNOWN_NON_NAMED_COLLECTION_IDL_MEMBERS = Object.freeze({
+  NodeList: new Set([...D.OBJECT_PROTO_KEYS, '__proto__', 'length', 'item', 'entries', 'forEach', 'keys', 'values']),
+  DOMTokenList: new Set([
+    ...D.OBJECT_PROTO_KEYS, '__proto__', 'length', 'item', 'contains', 'add',
+    'remove', 'toggle', 'replace', 'supports', 'value', 'entries', 'forEach', 'keys', 'values',
+  ]),
+  FileList: new Set([...D.OBJECT_PROTO_KEYS, '__proto__', 'length', 'item']),
+  StyleSheetList: new Set([...D.OBJECT_PROTO_KEYS, '__proto__', 'length', 'item']),
+});
+
 function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
     domStateFallbackRead, flushDetachedAnchorSubtree, formulaForValue, hasOwn,
-    isTrackedDomSubtreeCell, iteratedElementTypeForValue, parentScopeFromSym,
+    isLiveEmptyDomCollection, isTrackedDomSubtreeCell, iteratedElementTypeForValue, parentScopeFromSym,
     readTrackedDomSubtreeHtml, readTypeToSort, recordSourceDelivery,
     sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
@@ -562,7 +653,7 @@ function createGetPropOpaque(deps, hooks) {
         if (!mayHaveUnknownOwn) return userDef;
         return D.join(opaqueOwnFallback(true), userDef, db);
       }
-      if (obj.domEmpty) {
+      if (isLiveEmptyDomCollection(state, obj)) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
       } else if (typeof obj.domExactLen === 'number') {
@@ -951,6 +1042,24 @@ function createGetPropOpaque(deps, hooks) {
           v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
         }
         if (resultFormula) v = D.withFormula(v, resultFormula);
+        if ((instr.propName === 'checked' || instr.propName === 'defaultChecked') &&
+            obj.typeName === 'HTMLInputElement' && typeof obj.domCell === 'string' &&
+            isTrackedDomSubtreeCell(obj.domCell) && state && state.heap) {
+          const ic = D.overlayGet(state.heap, obj.domCell);
+          if (ic && !ic.isSummary && ic.meta &&
+              !ic.meta.any && !ic.meta.widened && !ic.meta.computedWrite && !ic.meta.opaqueSource &&
+              (instr.propName === 'defaultChecked' || !ic.meta.attachedToDoc)) {
+            const attrCh = ic.fields && hasOwn(ic.fields, 'attr:checked') ? ic.fields['attr:checked'] : undefined;
+            if (attrCh !== undefined) {
+              if (attrCh.kind === D.V.CONCRETE) {
+                return D.concrete(attrCh.value !== null && attrCh.value !== undefined, 'boolean', loc);
+              }
+            } else if (ic.meta.domExactTag && ic.meta.domExactTag.kind === D.V.CONCRETE &&
+                ic.meta.domExactTag.value === 'input') {
+              return D.concrete(false, 'boolean', loc);
+            }
+          }
+        }
         const isDownwardChildProp =
           instr.propName === 'childNodes' || instr.propName === 'children' ||
           instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
@@ -958,11 +1067,43 @@ function createGetPropOpaque(deps, hooks) {
         const isSiblingProp =
           instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
           instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling';
+        if ((instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+             instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') &&
+            typeof obj.domCell === 'string' && isTrackedDomSubtreeCell(obj.domCell) &&
+            state && state.heap) {
+          D.noteAuxMetaRead(state.heap, obj.domCell, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
+          const tc = D.overlayGet(state.heap, obj.domCell);
+          const dec = tc && !tc.isSummary && tc.meta &&
+            !tc.meta.hasForeignChild && !tc.meta.domChildCleared
+            ? tc.meta.domExactChildren : null;
+          if (dec && dec.kind === D.V.CONCRETE && typeof dec.value === 'string') {
+            if (dec.value === '') {
+              return D.concrete(null, 'null', loc);
+            }
+            const parts = dec.value.split('\n');
+            if (parts.length > 0 && parts.every(p => p.startsWith('C:'))) {
+              const pickFirst = instr.propName === 'firstChild' || instr.propName === 'firstElementChild';
+              const targetCid = (pickFirst ? parts[0] : parts[parts.length - 1]).slice(2);
+              const cc = D.overlayGet(state.heap, targetCid);
+              const cTag = cc && cc.meta && cc.meta.domExactTag;
+              if (cTag && cTag.kind === D.V.CONCRETE && typeof cTag.value === 'string') {
+                const tagLower = cTag.value.toLowerCase();
+                const childType = (db && db.tagMap && db.tagMap[tagLower]) || 'HTMLElement';
+                const baseChild = D.withDomCell(D.opaque(chainIds, childType, loc, resultLabels), targetCid);
+                return Object.freeze(Object.assign({}, baseChild, { domSelfTag: tagLower }));
+              }
+            }
+          }
+        }
         if (isDownwardChildProp || isSiblingProp) {
           let subDh = null;
           let detachedChildCell = null;
+          let isExactEmptyCollection = false;
           if (isDownwardChildProp && (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment')) {
             subDh = D.EMPTY_DOM_HTML;
+            if (instr.propName === 'childNodes' || instr.propName === 'children') {
+              isExactEmptyCollection = true;
+            }
           } else if (obj.domCell) {
             if (isDownwardChildProp && obj.domCell.startsWith('cel:')) {
               if (isTrackedDomSubtreeCell(obj.domCell)) {
@@ -987,8 +1128,11 @@ function createGetPropOpaque(deps, hooks) {
           } else if (isDownwardChildProp && obj.domHtml) {
             subDh = obj.domHtml;
           }
-          if (subDh) {
-            v = Object.freeze(Object.assign({}, v, { domHtml: subDh }));
+          if (subDh || isExactEmptyCollection) {
+            const extra = {};
+            if (subDh) extra.domHtml = subDh;
+            if (isExactEmptyCollection) extra.domEmpty = true;
+            v = Object.freeze(Object.assign({}, v, extra));
           }
           if (detachedChildCell) {
             v = D.withDomCell(v, detachedChildCell);
@@ -1006,6 +1150,10 @@ function createGetPropOpaque(deps, hooks) {
         }
         if (obj.domCell === 'dom:global:document' && instr.propName === 'defaultView') {
           return D.withDomCell(D.opaque(chainIds, 'Window', loc, resultLabels), 'dom:global:window');
+        }
+        if (typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:') &&
+            instr.propName === 'defaultView') {
+          return D.concrete(null, 'null', loc);
         }
         if (obj.domCell === 'dom:global:window' && instr.propName === 'document' && resultType === 'Document') {
           return D.withDomCell(v, 'dom:global:document');
@@ -1051,8 +1199,11 @@ function createGetPropOpaque(deps, hooks) {
             return D.withDomCell(v, 'dom:global:document');
           }
           if (typeof obj.domCell === 'string' &&
-              (obj.domCell.startsWith('cel:ext:html:') || obj.domCell.startsWith('celchild:cel:ext:html:'))) {
-            const extRootCid = obj.domCell.startsWith('celchild:')
+              (obj.domCell.startsWith('cel:ext:html:') ||
+               obj.domCell.startsWith('celchild:cel:ext:html:') ||
+               obj.domCell === 'celchild:ext:detached' ||
+               obj.domCell === 'celchild:ext:clone')) {
+            const extRootCid = obj.domCell.startsWith('celchild:cel:')
               ? obj.domCell.slice('celchild:'.length) : obj.domCell;
             const extRc = state && state.heap ? D.overlayGet(state.heap, extRootCid) : null;
             if (!(extRc && extRc.meta && extRc.meta.attachedToDoc)) {
@@ -1204,7 +1355,7 @@ function createGetPropOpaque(deps, hooks) {
       if (obj.typeName === 'HTMLCollection' && instr.propName !== 'length' &&
           instr.propName !== 'constructor' && instr.propName !== 'toString' &&
           instr.propName !== '__proto__') {
-        if (obj.domEmpty) return D.concrete(undefined, undefined, loc);
+        if (isLiveEmptyDomCollection(state, obj)) return D.concrete(undefined, undefined, loc);
         const elemType = iteratedElementTypeForValue(ctx, obj);
         if (elemType) {
           let ev = D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
@@ -1247,6 +1398,20 @@ function createGetPropOpaque(deps, hooks) {
             D.concrete(instr.propName, 'string', loc), null
           );
           if (uwSelf && uwSelf.kind !== D.V.BOTTOM) return true;
+          if (obj.typeName !== 'HTMLElement' && D.typeChainIncludes(db, obj.typeName, 'HTMLElement')) {
+            const uwHtmlEl = readOpaqueWriteSummary(
+              ctx, state, 'dom:__untracked_writes__', 'HTMLElement',
+              D.concrete(instr.propName, 'string', loc), null
+            );
+            if (uwHtmlEl && uwHtmlEl.kind !== D.V.BOTTOM) return true;
+          }
+          if (obj.typeName !== 'Element' && D.typeChainIncludes(db, obj.typeName, 'Element')) {
+            const uwEl = readOpaqueWriteSummary(
+              ctx, state, 'dom:__untracked_writes__', 'Element',
+              D.concrete(instr.propName, 'string', loc), null
+            );
+            if (uwEl && uwEl.kind !== D.V.BOTTOM) return true;
+          }
           if (obj.typeName !== 'Node' && D.typeChainIncludes(db, obj.typeName, 'Node')) {
             const uwNode = readOpaqueWriteSummary(
               ctx, state, 'dom:__untracked_writes__', 'Node',
@@ -1288,6 +1453,27 @@ function createGetPropOpaque(deps, hooks) {
              instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe' ||
              (isClosedNonVendorProp && !KNOWN_CHARDATA_IDL_MEMBERS.has(instr.propName)))) {
           if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
+        }
+        const nonNamedColMembers = hasOwn(KNOWN_NON_NAMED_COLLECTION_IDL_MEMBERS, obj.typeName)
+          ? KNOWN_NON_NAMED_COLLECTION_IDL_MEMBERS[obj.typeName] : null;
+        if (!ownCellUnknown && nonNamedColMembers && isClosedNonVendorProp &&
+            !/^\d+$/.test(instr.propName) && !nonNamedColMembers.has(instr.propName)) {
+          if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
+        }
+        const htmlSubtypeMembers = hasOwn(KNOWN_HTML_SUBTYPE_IDL_MEMBERS, obj.typeName)
+          ? KNOWN_HTML_SUBTYPE_IDL_MEMBERS[obj.typeName] : null;
+        if (!ownCellUnknown && htmlSubtypeMembers && isClosedNonVendorProp &&
+            !(obj.labels && obj.labels.size > 0) &&
+            !(typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:customElement(')) &&
+            !htmlSubtypeMembers.has(instr.propName)) {
+          const hasCustomElDef = !!(ctx && ctx.events && Array.isArray(ctx.events.registeredCallbacks) &&
+            ctx.events.registeredCallbacks.some(cb =>
+              cb && cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
+              cb.handlerContext.event.startsWith('customElement:')
+            ));
+          if (!hasCustomElDef && !hasUntrackedDomWrite()) {
+            return D.concrete(undefined, undefined, loc);
+          }
         }
         // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):
         // Properties absent from the Document/Node/EventTarget/Object WebIDL

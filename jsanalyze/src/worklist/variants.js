@@ -136,18 +136,32 @@ function pathImplies(stronger, weaker) {
   return true;
 }
 
+function stringShrinkMaxLen(v) {
+  if (!v) return null;
+  if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return v.value.length;
+  if (v.kind === D.V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values) && v.values.length > 0) {
+    let maxLen = 0;
+    for (let i = 0; i < v.values.length; i++) {
+      const sv = v.values[i];
+      if (typeof sv !== 'string') return null;
+      if (sv.length > maxLen) maxLen = sv.length;
+    }
+    return maxLen;
+  }
+  return null;
+}
+
 function readShrinkMeasure(state, cand, trackRead) {
   if (!state || !cand) return null;
   if (cand.kind === 'reg') {
-    const v = D.getReg(state, cand.reg);
-    return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
+    return stringShrinkMaxLen(D.getReg(state, cand.reg));
   }
   if (cand.kind === 'field') {
     const c = state.heap
       ? (trackRead ? D.overlayGetField(state.heap, cand.objId, cand.prop) : D.overlayGetRaw(state.heap, cand.objId))
       : null;
     const v = c && c.fields ? c.fields[cand.prop] : null;
-    return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
+    return stringShrinkMaxLen(v);
   }
   return null;
 }
@@ -236,9 +250,15 @@ function computeNmTupleKey(st, nmRegs) {
   let k = '';
   for (let ri = 0; ri < nmRegs.length; ri++) {
     const v = D.getReg(st, nmRegs[ri]);
-    if (!v || v.kind !== D.V.CONCRETE || (v.labels && v.labels.size > 0)) return null;
+    if (!v || (v.labels && v.labels.size > 0)) return null;
     if (ri > 0) k += '\u0001';
-    k += D.canonKey(v.value);
+    if (v.kind === D.V.CONCRETE) {
+      k += D.canonKey(v.value);
+    } else if (v.kind === D.V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values) && v.values.length > 0) {
+      k += 'O:' + v.values.join('\u0002');
+    } else {
+      return null;
+    }
   }
   return k;
 }
@@ -327,6 +347,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     diagOut = null,
     inLoopBlock = false,
     inExactLoop = false,
+    allEnclosingExact = false,
+    outerShrinkReg = null,
     thresholdsByReg = null,
     exactConcreteStep = null,
     bodyConcreteStep = null,
@@ -999,18 +1021,19 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   if (noMergeRegs && noMergeRegs.size > 0) {
     let nmRegs;
     let sig;
-    if (list._nmNoMergeRef === noMergeRegs && list._nmLiveRef === liveRegs) {
+    if (list._nmNoMergeRef === noMergeRegs && list._nmLiveRef === liveRegs && list._nmOuterShrinkRef === outerShrinkReg) {
       nmRegs = list._nmCachedRegs;
       sig = list._nmCachedSig;
     } else {
       nmRegs = [];
       for (const r of noMergeRegs) {
-        if (!liveRegs || liveRegs.has(r)) nmRegs.push(r);
+        if (!liveRegs || liveRegs.has(r) || r === outerShrinkReg) nmRegs.push(r);
       }
       if (nmRegs.length > 1) nmRegs.sort();
       sig = nmRegs.length > 0 ? nmRegs.join('\0') : '';
       list._nmNoMergeRef = noMergeRegs;
       list._nmLiveRef = liveRegs;
+      list._nmOuterShrinkRef = outerShrinkReg;
       list._nmCachedRegs = nmRegs;
       list._nmCachedSig = sig;
     }
@@ -1430,7 +1453,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const existing = list[capTargetIdx];
       let coalesced;
       let mergedPath;
-      if (inLoopBlock) {
+      if (inLoopBlock && !(allEnclosingExact && !capCrossBucket)) {
         const widenOpts = (liveRegs || typeDB || thresholdsByReg)
           ? { liveRegs: liveRegs || null, liveRegsHashed, typeDB: typeDB || null, thresholdsByReg }
           : undefined;
@@ -1606,6 +1629,7 @@ function receiverMayBeNonOrdinary(state, recv) {
 }
 
 module.exports = {
+  stringShrinkMaxLen,
   readShrinkMeasure,
   mergeWidenGen,
   insertVariant,

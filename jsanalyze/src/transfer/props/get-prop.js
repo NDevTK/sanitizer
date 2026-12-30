@@ -2425,7 +2425,13 @@ function createGetProp(deps, hooks) {
     if (primType) {
       if (obj.kind === D.V.CONCRETE && typeof obj.value === 'string') {
         if (instr.propName === 'length') {
-          return D.concrete(obj.value.length, 'number', loc, obj.labels);
+          let lv = D.concrete(obj.value.length, 'number', loc, obj.labels);
+          if (obj.assumptionIds && obj.assumptionIds.length > 0) lv = D.withAssumptionIds(lv, obj.assumptionIds);
+          if (obj.execMatchPrefix && Array.isArray(obj.execMatchPrefix.oneOfPairs) &&
+              obj.execMatchPrefix.oneOfPairs.length > 0) {
+            lv = Object.freeze(Object.assign({}, lv, { execMatchPrefix: obj.execMatchPrefix }));
+          }
+          return lv;
         }
         const idx = Number(instr.propName);
         if (Number.isInteger(idx) && idx >= 0 && String(idx) === instr.propName) {
@@ -2444,7 +2450,15 @@ function createGetProp(deps, hooks) {
             if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
             parts.push(cv);
           }
-          if (parts.length > 0) return D.joinMany(parts, ctx.typeDB);
+          if (parts.length > 0) {
+            let lv = D.joinMany(parts, ctx.typeDB);
+            if (obj.execMatchPrefix && Array.isArray(obj.execMatchPrefix.oneOfPairs) &&
+                obj.execMatchPrefix.oneOfPairs.length > 0 &&
+                (lv.kind === D.V.CONCRETE || lv.kind === D.V.ONE_OF || lv.kind === D.V.INTERVAL)) {
+              lv = Object.freeze(Object.assign({}, lv, { execMatchPrefix: obj.execMatchPrefix }));
+            }
+            return lv;
+          }
         } else {
           const idx = Number(instr.propName);
           if (Number.isInteger(idx) && idx >= 0 && String(idx) === instr.propName) {

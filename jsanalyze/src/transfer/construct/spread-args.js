@@ -6,6 +6,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const { iteratedElementTypeForValue } = require('../primitives.js');
 
 // WeakMap metadata attached to expanded argument arrays produced by
 // `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
@@ -30,7 +31,7 @@ function createSpreadArgs(deps) {
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries, collectWebPairEntries, inspectArrayCell,
     allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow,
-    materializeCustomIterable, isDefinitelyNonIterablePrim,
+    materializeCustomIterable, isDefinitelyNonIterablePrim, isLiveEmptyDomCollection,
   } = deps;
 
   // expandSpreadArgs — expand SpreadElement positions in a call's
@@ -43,6 +44,35 @@ function createSpreadArgs(deps) {
   // TypedArray (or any plain non-Proxy array-like cell when `opts.arrayLike` is
   // set) without getters, keeping hot `Function.prototype.apply` and `fn(...a)`
   // calls on `worklist._driveSync` without allocating microtasks/Promises.
+  function expandOpaqueCollectionVariant(ctx, state, v, loc, arrayLike) {
+    if (!v || v.kind !== D.V.OPAQUE || !v.typeName || (v.typeNames && v.typeNames.size > 1)) return null;
+    if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+        v.typeName === 'BigInt' || v.typeName === 'Symbol' ||
+        v.typeName === 'URLSearchParams' || v.typeName === 'Headers' || v.typeName === 'FormData' ||
+        v.typeName === 'Map' || v.typeName === 'Set') {
+      return null;
+    }
+    if (!arrayLike && ctx && ctx.opaque && ctx.opaque.metaMutated) return null;
+    const elemType = iteratedElementTypeForValue(ctx, v);
+    if (!elemType) return null;
+    if (isLiveEmptyDomCollection(state, v)) {
+      return { kind: 'exact', items: [] };
+    }
+    let elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
+    if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') &&
+        typeof v.domCell === 'string' && v.domCell.startsWith('celchild:')) {
+      elem = D.withDomCell(elem, v.domCell);
+      if (v.domHtml) {
+        elem = Object.freeze(Object.assign({}, elem, { domHtml: v.domHtml }));
+      }
+    } else if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') && v.domMainDoc === true) {
+      elem = Object.freeze(Object.assign({}, elem, { domMainDoc: true }));
+    }
+    const via = (v._via && v._via.length > 0) ? v._via : null;
+    if (via) elem = D.attachViaIfFlowCarrier(elem, via);
+    return { kind: 'widened', prefix: [], tail: elem, minLen: 0, mayThrow: false };
+  }
+
   function expandSpreadArgs(ctx, state, instr, argValues, spreadAt, loc, opts) {
     if (!spreadAt || spreadAt.length === 0) return { state, args: argValues, threw: false };
     const arrayLike = !!(opts && opts.arrayLike);
@@ -81,7 +111,7 @@ function createSpreadArgs(deps) {
             ? Math.floor(cell.fields.length.lo) : 0;
           return { kind: 'widened', prefix: [], tail, minLen: loLen };
         }
-        return null;
+        return expandOpaqueCollectionVariant(ctx, v, loc, arrayLike);
       };
       if (src && src.kind !== D.V.DISJUNCT) {
         const res = trySyncVariant(src);
@@ -254,6 +284,8 @@ function createSpreadArgs(deps) {
             return { kind: 'widened', prefix: [], tail, minLen: loLen, mayThrow: false };
           }
         }
+        const opqAl = expandOpaqueCollectionVariant(ctx, state, v, loc, true);
+        if (opqAl) return opqAl;
         const reached = collectReachableHeapTaint(state, [v]);
         return {
           kind: 'widened',
@@ -415,6 +447,8 @@ function createSpreadArgs(deps) {
           }
         }
       }
+      const opqIt = expandOpaqueCollectionVariant(ctx, state, v, loc, false);
+      if (opqIt) return opqIt;
       const reached = collectReachableHeapTaint(state, [v]);
       return {
         kind: 'widened',

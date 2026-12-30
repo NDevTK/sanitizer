@@ -1345,16 +1345,18 @@ function createCallbackHelpers(deps, hooks) {
       const evCoalescing = !!(curEvVal && prev.eventTypeVal && !D.leq(curEvVal, prev.eventTypeVal, ctx.typeDB));
       if (evCoalescing) prev._eventCoalesced = true;
       const comb = (ctx.walk.callbackFixpointWidening || evCoalescing || prev._eventCoalesced) ? D.widen : D.join;
+      const evComb = ctx.walk.callbackFixpointWidening ? D.widen : D.join;
       let changed = false;
-      const mergeVal = (oldV, newV) => {
+      const mergeValWith = (oldV, newV, fn) => {
         if (!newV) return oldV;
         if (!oldV) { changed = true; return newV; }
         if (oldV === newV || D.leq(newV, oldV, ctx.typeDB)) return oldV;
-        const merged = comb(oldV, newV, ctx.typeDB);
+        const merged = fn(oldV, newV, ctx.typeDB);
         if (merged !== oldV && !D.leq(merged, oldV, ctx.typeDB)) changed = true;
         return merged;
       };
-      if (curEvVal) prev.eventTypeVal = mergeVal(prev.eventTypeVal, curEvVal);
+      const mergeVal = (oldV, newV) => mergeValWith(oldV, newV, comb);
+      if (curEvVal) prev.eventTypeVal = mergeValWith(prev.eventTypeVal, curEvVal, evComb);
       if (cbThis) prev.thisValue = mergeVal(prev.thisValue, cbThis);
       if (eventTarget) prev.eventTarget = mergeVal(prev.eventTarget, eventTarget);
       if (boundArgs && prev.boundArgs) {

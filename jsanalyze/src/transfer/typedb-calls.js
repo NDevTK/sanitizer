@@ -1566,15 +1566,26 @@ function createTypedbCalls(deps) {
         thisValue.domCell === 'celchild:ext:detached' ||
         thisValue.domCell === 'celchild:ext:clone'
       );
-      const cloneEx = isDocClone
-        ? {
-            domCell: (thisValue.domCell === 'dom:global:document' ||
-              (typeof thisValue.domCell === 'string' &&
-               (thisValue.domCell.startsWith('celdoc:html:') || thisValue.domCell.startsWith('celdoc:parsed-html:'))))
-              ? 'celdoc:html:clone'
-              : 'celdoc:clone',
+      let cloneDomCell = isDocClone
+        ? ((thisValue.domCell === 'dom:global:document' ||
+            (typeof thisValue.domCell === 'string' &&
+             (thisValue.domCell.startsWith('celdoc:html:') || thisValue.domCell.startsWith('celdoc:parsed-html:'))))
+            ? 'celdoc:html:clone'
+            : 'celdoc:clone')
+        : (isExtClone ? 'celchild:ext:clone' : 'celchild:clone');
+      if (!isDocClone && typeof thisValue.domCell === 'string' &&
+          isTrackedDomSubtreeCell(thisValue.domCell) && state && state.heap) {
+        const srcCell = D.overlayGet(state.heap, thisValue.domCell);
+        if (srcCell && !srcCell.isSummary && srcCell.meta &&
+            !srcCell.meta.hasForeignChild && !srcCell.meta.domChildCleared &&
+            !srcCell.meta.any && !srcCell.meta.widened && !srcCell.meta.computedWrite) {
+          const candCid = (isExtClone ? 'cel:ext:' : 'cel:') + siteObjId(ctx, state, instr, 'cel');
+          if (candCid !== thisValue.domCell && !D.overlayGetRaw(state.heap, candCid)) {
+            cloneDomCell = candCid;
           }
-        : { domCell: isExtClone ? 'celchild:ext:clone' : 'celchild:clone' };
+        }
+      }
+      const cloneEx = { domCell: cloneDomCell };
       if (!isDocClone && !isExtClone) {
         let isMainDocSource = thisValue.domMainDoc === true ||
           thisValue.domCell === 'dom:Document.body' ||
@@ -1890,6 +1901,79 @@ function createTypedbCalls(deps) {
           if (nsFieldVal) {
             state = writeHeapField(state, rv.domCell, 'namespaceURI', nsFieldVal);
           }
+        }
+      }
+    }
+    if (resultVal && callName === 'cloneNode' && thisValue && thisValue.kind === D.V.OPAQUE &&
+        typeof thisValue.domCell === 'string' && isTrackedDomSubtreeCell(thisValue.domCell) &&
+        resultVal.kind === D.V.OPAQUE && typeof resultVal.domCell === 'string' &&
+        isTrackedDomSubtreeCell(resultVal.domCell) && resultVal.domCell !== thisValue.domCell &&
+        state && state.heap) {
+      const deepArg = argValues && argValues.length >= 1 ? argValues[0] : null;
+      const deepTruth = !deepArg ? false : D.truthiness(deepArg);
+      const isShallow = deepTruth === false;
+      const isDeep = deepTruth === true;
+      const seenSrc = new Set();
+      const queue = [{ srcCid: thisValue.domCell, dstCid: resultVal.domCell, parentDst: null, tagHint: resultVal.domSelfTag || null }];
+      for (let qi = 0; qi < queue.length; qi++) {
+        const item = queue[qi];
+        if (seenSrc.has(item.srcCid)) continue;
+        seenSrc.add(item.srcCid);
+        const srcCell = D.overlayGet(state.heap, item.srcCid);
+        const tagMeta = srcCell && srcCell.meta ? srcCell.meta.domExactTag : null;
+        const tagStr = (tagMeta && tagMeta.kind === D.V.CONCRETE && typeof tagMeta.value === 'string')
+          ? tagMeta.value : item.tagHint;
+        state = domSubtreeInitCell(state, item.dstCid, loc, tagStr);
+        if (item.parentDst) {
+          state = domSubtreeLinkChild(state, item.parentDst, item.dstCid, loc);
+        }
+        if (!srcCell) continue;
+        if (srcCell.fields) {
+          const fKeys = Object.keys(srcCell.fields);
+          for (let fi = 0; fi < fKeys.length; fi++) {
+            const fk = fKeys[fi];
+            if (isShallow && (fk === 'innerHTML' || fk === 'outerHTML' || fk === 'textContent' || fk === 'innerText')) {
+              continue;
+            }
+            state = writeHeapField(state, item.dstCid, fk, srcCell.fields[fk]);
+          }
+        }
+        if (isShallow) continue;
+        if (srcCell.meta && srcCell.meta.domSubtreeHtml) {
+          state = writeHeapMeta(state, item.dstCid, 'domSubtreeHtml', srcCell.meta.domSubtreeHtml);
+        }
+        const dec = srcCell.meta && !srcCell.isSummary &&
+          !srcCell.meta.hasForeignChild && !srcCell.meta.domChildCleared
+          ? srcCell.meta.domExactChildren : null;
+        if (isDeep && dec && dec.kind === D.V.CONCRETE && typeof dec.value === 'string') {
+          if (dec.value === '') {
+            state = domExactSetChildren(state, item.dstCid, '', loc);
+          } else {
+            const parts = dec.value.split('\n');
+            const outParts = [];
+            let allOk = true;
+            for (let pi = 0; pi < parts.length; pi++) {
+              const p = parts[pi];
+              if (p === 'H') {
+                outParts.push('H');
+              } else if (p.startsWith('C:')) {
+                const cSrc = p.slice(2);
+                const cDst = item.dstCid + ':c' + pi;
+                outParts.push('C:' + cDst);
+                queue.push({ srcCid: cSrc, dstCid: cDst, parentDst: item.dstCid, tagHint: null });
+              } else {
+                allOk = false;
+                break;
+              }
+            }
+            if (allOk) {
+              state = domExactSetChildren(state, item.dstCid, outParts.join('\n'), loc);
+            } else {
+              state = domExactClearChildren(state, item.dstCid);
+            }
+          }
+        } else {
+          state = domExactClearChildren(state, item.dstCid);
         }
       }
     }
@@ -2377,7 +2461,7 @@ function createTypedbCalls(deps) {
         (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value : null);
       const field = domStateField(desc.domStateDelete, argStrings);
       const attrNameForDirty = field && field.startsWith('attr:') ? field.slice(5) : null;
-      state = markDomAttrsDirty(state, thisValue, attrNameForDirty, false, null, ctx);
+      state = markDomAttrsDirty(state, thisValue, attrNameForDirty, false, null, ctx, true);
       if (field && field.startsWith('attr:')) {
         const attrName = field.slice(5);
         const variants = D.disjunctVariants(thisValue);
@@ -2408,7 +2492,10 @@ function createTypedbCalls(deps) {
         ((callName === 'setNamedItem' || callName === 'setNamedItemNS' ||
           callName === 'removeNamedItem' || callName === 'removeNamedItemNS') && thisMayBeNamedNodeMap) ||
         ((callName === 'setProperty' || callName === 'removeProperty') && thisMayBeCssStyle)) {
-      state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
+      const isDeleteAttrCall = callName === 'removeAttributeNode' ||
+        callName === 'removeNamedItem' || callName === 'removeNamedItemNS' ||
+        callName === 'removeProperty';
+      state = markDomAttrsDirty(state, thisValue, null, false, null, ctx, isDeleteAttrCall);
       state = clearExactOnParentVal(state, thisValue);
     } else if ((callName === 'add' || callName === 'remove' || callName === 'toggle' || callName === 'replace') &&
         thisValue && D.disjunctVariants(thisValue).some(v => v && v.typeName === 'DOMTokenList')) {

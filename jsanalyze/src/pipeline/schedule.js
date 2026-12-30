@@ -1003,6 +1003,37 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         const topStepLimit = topBudget.stepLimit != null
           ? Math.max(1, Math.floor(topBudget.stepLimit * TOP_CALLBACK_RESERVE_FRACTION))
           : null;
+        const fileInstrCounts = new Map();
+        const srcMap = module && module.sourceMap;
+        const addFileInstrs = (fn) => {
+          if (!fn || !fn.cfg || !fn.cfg.blocks) return;
+          for (const b of fn.cfg.blocks.values()) {
+            if (!b || !b.instructions) continue;
+            for (let ii = 0; ii < b.instructions.length; ii++) {
+              const ins = b.instructions[ii];
+              const loc = srcMap && ins && ins._id != null ? srcMap.get(ins._id) : null;
+              const f = (loc && loc.file) || (fn.loc && fn.loc.file) || null;
+              if (f) fileInstrCounts.set(f, (fileInstrCounts.get(f) || 0) + 1);
+            }
+          }
+        };
+        addFileInstrs(module.top);
+        if (Array.isArray(module.functions)) {
+          for (let fi = 0; fi < module.functions.length; fi++) {
+            const fn = module.functions[fi];
+            if (fn && fn !== module.top) addFileInstrs(fn);
+          }
+        }
+        const fileRegionCounts = new Map();
+        for (let si = 0; si < scriptRegions.length; si++) {
+          const rf = scriptRegions[si].filename;
+          fileRegionCounts.set(rf, (fileRegionCounts.get(rf) || 0) + 1);
+        }
+        const scriptWeights = scriptRegions.map(r => {
+          const total = fileInstrCounts.get(r.filename) || 0;
+          const cnt = fileRegionCounts.get(r.filename) || 1;
+          return Math.max(1, Math.ceil(total / cnt));
+        });
         for (let si = 0; si < scriptRegions.length; si++) {
           if (ctx.budget && ctx.budget.exceeded) break;
           checkAborted(ctx.signal);
@@ -1013,12 +1044,17 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             const remMs = topDeadlineMs != null ? Math.max(0, topDeadlineMs - nowMs) : null;
             const curSteps = ctx.budget ? (ctx.budget.steps || 0) : 0;
             const remSteps = topStepLimit != null ? Math.max(0, topStepLimit - curSteps) : null;
+            let remWeight = 0;
+            for (let wi = si; wi < scriptWeights.length; wi++) remWeight += scriptWeights[wi];
+            const equalFrac = 1 / remScripts;
+            const weightFrac = remWeight > 0 ? (scriptWeights[si] / remWeight) : equalFrac;
+            const sliceFrac = (equalFrac + weightFrac) / 2;
             const scriptSlice = {
               deadlineMs: remMs != null
-                ? (nowMs + Math.max(1, Math.min(remMs, Math.max(50, Math.floor(remMs / remScripts)))))
+                ? (nowMs + Math.max(1, Math.min(remMs, Math.max(50, Math.floor(remMs * sliceFrac)))))
                 : null,
               totalStepLimit: remSteps != null
-                ? (curSteps + Math.max(1, Math.floor(remSteps / remScripts)))
+                ? (curSteps + Math.max(1, Math.floor(remSteps * sliceFrac)))
                 : null,
               stopAtBlockId: reg.afterBlockId,
             };

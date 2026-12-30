@@ -815,6 +815,7 @@ function createStringMatchBuiltins(deps, helpers) {
         let allFolded = true;
         let anyNull = false;
         const matchedList = [];
+        const matchedStrs = [];
         for (let vi = 0; vi < strVal.values.length; vi++) {
           const sv = strVal.values[vi];
           if (typeof sv !== 'string') { allFolded = false; break; }
@@ -823,7 +824,7 @@ function createStringMatchBuiltins(deps, helpers) {
           const rm = m === 'match' ? sv.match(reN) : reN.exec(sv);
           reN.lastIndex = 0;
           if (rm === null) anyNull = true;
-          else matchedList.push(rm);
+          else { matchedList.push(rm); matchedStrs.push(sv); }
         }
         if (allFolded) {
           const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
@@ -846,6 +847,47 @@ function createStringMatchBuiltins(deps, helpers) {
             const elems = new Array(len);
             for (let i = 0; i < len; i++) {
               elems[i] = D.joinMany(matchedList.map(rm => mkItemVal(rm[i])), ctx.typeDB);
+            }
+            const matchSubjRegO = (m === 'exec')
+              ? ((instr && Array.isArray(instr.args) && instr.args.length >= 1 &&
+                  !(instr.spreadIndices && instr.spreadIndices.length > 0)) ? instr.args[0] : null)
+              : (instr ? instr.thisArg : null);
+            let allZeroIdx = matchedList.length > 0 && matchSubjRegO != null &&
+              unwrapPromiseValue(D.getReg(state, matchSubjRegO)) === strVal;
+            if (allZeroIdx) {
+              for (let mi = 0; mi < matchedList.length; mi++) {
+                if (matchedList[mi].index !== 0 || typeof matchedList[mi][0] !== 'string') {
+                  allZeroIdx = false;
+                  break;
+                }
+              }
+            }
+            if (allZeroIdx && elems.length > 0 && elems[0] &&
+                (elems[0].kind === D.V.ONE_OF || elems[0].kind === D.V.CONCRETE)) {
+              const pairMap = new Map();
+              for (let mi = 0; mi < matchedList.length; mi++) {
+                pairMap.set(matchedStrs[mi], matchedStrs[mi].slice(matchedList[mi][0].length));
+              }
+              const oneOfPairs = Object.freeze(
+                Array.from(pairMap.entries())
+                  .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)))
+                  .map(([sv, rem]) => Object.freeze([sv, rem]))
+              );
+              const curFnE = ctx && ctx.walk && ctx.walk.fnStack && ctx.walk.fnStack.length > 0
+                ? ctx.walk.fnStack[ctx.walk.fnStack.length - 1] : null;
+              const curActE = ctx && ctx.walk && ctx.walk.actIdStack && ctx.walk.actIdStack.length > 0
+                ? ctx.walk.actIdStack[ctx.walk.actIdStack.length - 1] : null;
+              const fnActKey = (curFnE && curActE != null) ? (curFnE.id + '#' + curActE) : null;
+              elems[0] = Object.freeze(Object.assign({}, elems[0], {
+                execMatchPrefix: Object.freeze({
+                  prefix: '',
+                  noMatchRe: null,
+                  oneOfPairs,
+                  subjectReg: matchSubjRegO,
+                  subjectVal: strVal,
+                  fnActKey,
+                }),
+              }));
             }
             const arr = allocArrayFromValues(ctx, state, instr, 'rmo', elems, len, loc);
             state = arr.state;

@@ -16,7 +16,7 @@ function createArrayIterBuiltins(deps, helpers) {
     hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, collectReachableHeapTaint,
     extractValueFormula, formulaForValue, iteratedElementType, iteratedElementTypeForValue, propLookupForVariant,
     replaceHeapCell, invokeCalleeValue, markMayThrow, isArrayCell, inspectArrayCell,
-    allocArrayFromValues, isCallableValue, resolveOwnKeyRefToken, valueStaysInJsonClosure,
+    allocArrayFromValues, isCallableValue, isLiveEmptyDomCollection, resolveOwnKeyRefToken, valueStaysInJsonClosure,
   } = deps;
   const {
     PROXY_ARRAY_MUTATE_METHODS, TYPED_ARRAY_BPE, toIntOrZero, nonCallableKind, materializeProxyArray,
@@ -1071,6 +1071,12 @@ function createArrayIterBuiltins(deps, helpers) {
             return true;
           })();
           if (speciesClean) {
+            if (isLiveEmptyDomCollection(state, tv)) {
+              const emptyRes = allocArrayFromValues(
+                ctx, state, instr, weak ? 'as' : 'as_opq', [], 0, loc
+              );
+              return { state: speciesMayThrow ? markMayThrow(emptyRes.state) : emptyRes.state, value: emptyRes.ref };
+            }
             let elemVal;
             if (tv.formula && tv.formula.symName && tv.labels && tv.labels.size > 0) {
               elemVal = propLookupForVariant(ctx, state, tv, {
@@ -1080,6 +1086,15 @@ function createArrayIterBuiltins(deps, helpers) {
               elemVal = D.opaque(tv.assumptionIds || [], elemType, loc, tv.labels);
               if (tv.labels && tv.labels.size > 0) {
                 elemVal = D.withSanitizedFor(elemVal, TF.propagate('substring', TF.factsOfValue(tv)));
+              }
+              if ((tv.typeName === 'NodeList' || tv.typeName === 'HTMLCollection') &&
+                  typeof tv.domCell === 'string' && tv.domCell.startsWith('celchild:')) {
+                elemVal = D.withDomCell(elemVal, tv.domCell);
+                if (tv.domHtml) {
+                  elemVal = Object.freeze(Object.assign({}, elemVal, { domHtml: tv.domHtml }));
+                }
+              } else if ((tv.typeName === 'NodeList' || tv.typeName === 'HTMLCollection') && tv.domMainDoc === true) {
+                elemVal = Object.freeze(Object.assign({}, elemVal, { domMainDoc: true }));
               }
               if (tv.jsonDecoded && !(ctx && (ctx.opaque.jsonPropMutated || ctx.opaque.arraySparseMutated))) {
                 elemVal = Object.freeze(Object.assign({}, elemVal, { jsonDecoded: true }));

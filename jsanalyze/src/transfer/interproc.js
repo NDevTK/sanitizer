@@ -104,23 +104,50 @@ function isScalarWideningCandidate(v) {
   return isScalarAtom(v);
 }
 
+const PROTO_KEY_EXCLUSION_TOKENS = D.freezeSet([
+  '!__proto__', '!constructor', '!prototype',
+  '!str:__proto__', '!str:constructor', '!str:prototype',
+]);
+
+function stripUnstableUntaintedSanFacts(v) {
+  if (!v || v.kind === D.V.BOTTOM) return v;
+  const stripAtom = (u) => {
+    if (!u || u.kind !== D.V.OPAQUE || !u.sanitizedFor || u.sanitizedFor.size === 0) return u;
+    if (u.labels && u.labels.size > 0) return u;
+    let kept = null;
+    for (const tok of u.sanitizedFor) {
+      if (PROTO_KEY_EXCLUSION_TOKENS.has(tok)) {
+        if (!kept) kept = new Set();
+        kept.add(tok);
+      }
+    }
+    if (kept && kept.size === u.sanitizedFor.size) return u;
+    return D.withSanitizedFor(u, kept ? D.freezeSet(kept) : null);
+  };
+  if (v.kind === D.V.DISJUNCT) return D.disjunctMap(v, stripAtom);
+  return stripAtom(v);
+}
+
 function widenScalarPair(ctx, loc, pa, ca) {
   if (D.leq(ca, pa, ctx.typeDB)) return pa;
+  let wv;
   if (isStringScalar(pa) && isStringScalar(ca)) {
     const j = D.join(pa, ca, ctx.typeDB);
-    let wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
+    wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
     const sp = D.commonStringPatternOfValues(D.disjunctVariants(pa).concat(D.disjunctVariants(ca)));
     if (sp) wv = Object.freeze(Object.assign({}, wv, { strPattern: sp }));
     if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
-    return wv;
-  }
-  if (isBoolScalar(pa) && isBoolScalar(ca)) {
+  } else if (isBoolScalar(pa) && isBoolScalar(ca)) {
     const j = D.join(pa, ca, ctx.typeDB);
-    let wv = D.opaque(j.assumptionIds || [], 'Boolean', loc, j.labels);
+    wv = D.opaque(j.assumptionIds || [], 'Boolean', loc, j.labels);
     if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
-    return wv;
+  } else {
+    wv = D.widen(pa, ca, ctx.typeDB);
   }
-  return D.widen(pa, ca, ctx.typeDB);
+  if (D.disjunctVariants(pa).some(v => v && v.kind === D.V.OPAQUE)) {
+    wv = stripUnstableUntaintedSanFacts(wv);
+  }
+  return wv;
 }
 
 function createInterproc(deps) {

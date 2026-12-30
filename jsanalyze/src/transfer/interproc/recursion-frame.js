@@ -202,11 +202,15 @@ function buildRecursionFrame(args) {
   const concParts = [];
   const isKnownSymbolVal = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Symbol' &&
     typeof v.symbolName === 'string' && v.symbolName.length > 0 && v.symbolName !== 'any');
-  // ECMA-262 §6.1.2: pure Opaque('Boolean') is the canonical finite 2-element
-  // Boolean domain {false, true} (former OneOf([false, true])), NOT unbounded.
+  // ECMA-262 §6.1.2 / WHATWG HTML §7.1: pure Opaque('Boolean') has cardinality 2
+  // ({false, true}) and realm-global DOM singletons (`dom:global:document`,
+  // `dom:global:window`, etc.) have cardinality 1 — neither is unbounded.
   const isFiniteBoolTop = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
     !(v.typeNames && v.typeNames.size > 1));
-  const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && !isFiniteBoolTop(v) && (
+  const isDomRealmSingleton = (v) => !!(v && v.kind === D.V.OPAQUE &&
+    typeof v.domCell === 'string' && v.domCell.startsWith('dom:global:') &&
+    !(v.typeNames && v.typeNames.size > 1));
+  const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && !isFiniteBoolTop(v) && !isDomRealmSingleton(v) && (
     v.kind === D.V.OPAQUE || v.kind === D.V.TOP || v.kind === D.V.STR_PATTERN ||
     (v.kind === D.V.INTERVAL && (!Number.isFinite(v.lo) || !Number.isFinite(v.hi)))
   ));

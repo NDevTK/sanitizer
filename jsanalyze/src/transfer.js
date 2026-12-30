@@ -1858,7 +1858,7 @@ const {
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'domSubtreeClearChild',
   'domExactClearChildren', 'domExactSetChildren',
-  'readTrackedDomSubtreeHtml', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
+  'readTrackedDomSubtreeHtml', 'isLiveEmptyDomCollection', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
   'staticDomAttrsForDomCell', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
@@ -1908,7 +1908,7 @@ const {
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
   'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow', 'replayCachedTaintFlows',
-  'allocSourceSym', 'allocChildSym', 'parentScopeFromSym', 'invalidateAllCelDomSubtreeHtml',
+  'allocSourceSym', 'allocChildSym', 'parentScopeFromSym', 'invalidateAllCelDomSubtreeHtml', 'isLiveEmptyDomCollection',
 ])));
 
 const {
@@ -1927,7 +1927,7 @@ const {
   'sourceLabelToReason', 'materializeCustomIterable', 'propLookupForVariant',
   'highestNumericKey', 'collectSetElements', 'collectMapEntries',
   'allocArrayFromValues',
-  'resolveProxyChain', 'isArrayCell', 'inspectArrayCell', 'invokeCalleeValue',
+  'resolveProxyChain', 'isArrayCell', 'inspectArrayCell', 'invokeCalleeValue', 'isLiveEmptyDomCollection',
 ])));
 
 const {
@@ -1963,7 +1963,7 @@ const {
   'enumerableOwnEntries', 'evalObjectHasKey', 'expandSpreadArgs',
   'extractStringCandidates', 'extractValueFormula', 'formulaForValue',
   'getSpreadTail', 'hasOwn', 'inspectArrayCell', 'invokeCalleeValue',
-  'invokeUserFunction', 'isArrayCell', 'isCallableValue', 'isDefinitelyNotCallable', 'isGeneratorCell',
+  'invokeUserFunction', 'isArrayCell', 'isCallableValue', 'isDefinitelyNotCallable', 'isGeneratorCell', 'isLiveEmptyDomCollection',
   'isMapCell', 'isSetCell', 'isWeakSetCell', 'isStringLikeValue', 'iteratedElementType',
   'iteratedElementTypeForValue', 'linkPromisePassThrough', 'mapKeyForValue', 'weakKeyForValue',
   'isConcretePrim', 'sameValueZero', 'dedupPushSetItem', 'computeSetSize', 'computeMapSize',
@@ -2022,7 +2022,7 @@ const {
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData',
   'tryCompileDynamicFunction', 'coerceObjectToPrimitive', 'materializeCustomIterable',
   'applyOpaqueCallArgEffects', 'constructEsBuiltin', 'constructWebBuiltin',
-  'isDefinitelyNonIterablePrim', 'resolveCallableTargets', 'walkCallback',
+  'isDefinitelyNonIterablePrim', 'isLiveEmptyDomCollection', 'resolveCallableTargets', 'walkCallback',
 ])));
 
 const {

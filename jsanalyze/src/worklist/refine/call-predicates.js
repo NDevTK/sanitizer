@@ -164,6 +164,88 @@ function excludeDefiniteOwnKeys(curState, defs, objVal, keyReg, includeInherited
     return nextState;
 }
 
+function narrowOneOfByRegex(state, defs, targetReg, parsed, wantMatch, allowGlobal) {
+  if (!parsed || !parsed.ok || targetReg == null) return state;
+  if (parsed.flags && (parsed.flags.sticky || (!allowGlobal && parsed.flags.global))) return state;
+  const targetVal = D.getReg(state, targetReg);
+  if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
+  const hasCandidateStr = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.CONCRETE) return typeof v.value === 'string';
+    if (v.kind === D.V.ONE_OF) return v.typeName === 'string' && Array.isArray(v.values) && v.values.length > 0;
+    return false;
+  };
+  if (targetVal.kind === D.V.DISJUNCT) {
+    if (!Array.isArray(targetVal.variants) || !targetVal.variants.some(hasCandidateStr)) return state;
+  } else if (!hasCandidateStr(targetVal)) {
+    return state;
+  }
+  if (!parsed.profile) parsed.profile = RX.executionProfile(parsed);
+  const evalSafeMatch = (s) => {
+    const needsVm = !parsed.profile.safe ||
+      RX.estimatedSteps(parsed.profile, s.length) > RX.NATIVE_REGEX_STEP_BUDGET;
+    if (needsVm) {
+      const bm = RX.createBoundedMatcher(parsed, s, RX.REGEX_VM_STEP_BUDGET);
+      if (!bm || !bm.ok) return null;
+      bm.matcher.lastIndex = 0;
+      const hit = bm.matcher.test(s);
+      bm.matcher.lastIndex = 0;
+      return hit;
+    }
+    if (!parsed.hostRe) {
+      parsed.hostRe = parsed.source.host || new RegExp(parsed.source.pattern, parsed.source.flags);
+    }
+    parsed.hostRe.lastIndex = 0;
+    const hit = parsed.hostRe.test(s);
+    parsed.hostRe.lastIndex = 0;
+    return hit;
+  };
+  const filterStrVariant = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return v;
+    if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+      const hit = evalSafeMatch(v.value);
+      return (hit !== null && hit !== wantMatch) ? D.bottom() : v;
+    }
+    if (v.kind === D.V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values) && v.values.length > 0) {
+      const kept = [];
+      for (let i = 0; i < v.values.length; i++) {
+        const sv = v.values[i];
+        if (typeof sv !== 'string') { kept.push(sv); continue; }
+        const hit = evalSafeMatch(sv);
+        if (hit === null || hit === wantMatch) kept.push(sv);
+      }
+      if (kept.length === v.values.length) return v;
+      if (kept.length === 0) return D.bottom();
+      let nv = kept.length === 1
+        ? D.concrete(kept[0], 'string', v.provenance, v.labels)
+        : D.oneOf(kept, 'string', v.provenance, v.labels);
+      if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+      if (v.sanitizedFor && v.labels && v.labels.size > 0) nv = D.withSanitizedFor(nv, v.sanitizedFor);
+      return nv;
+    }
+    return v;
+  };
+  let nextVal;
+  if (targetVal.kind === D.V.DISJUNCT) {
+    const kept = [];
+    let ch = false;
+    for (let i = 0; i < targetVal.variants.length; i++) {
+      const orig = targetVal.variants[i];
+      const nv = filterStrVariant(orig);
+      if (nv !== orig) ch = true;
+      if (nv && nv.kind !== D.V.BOTTOM) kept.push(nv);
+    }
+    if (!ch) return state;
+    nextVal = kept.length === 0 ? D.bottom() : (kept.length === 1 ? kept[0] : D.disjunct(kept, targetVal.provenance));
+  } else {
+    nextVal = filterStrVariant(targetVal);
+    if (nextVal === targetVal) return state;
+  }
+  let nextState = D.refineReg(state, targetReg, nextVal);
+  nextState = refineClosureCellIfRead(nextState, defs, targetReg, nextVal);
+  return nextState;
+}
+
 function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
   // --- Guards expressed as method calls -------------------------------
   //
@@ -189,7 +271,11 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         reVal = D.getReg(state, def.args[0]);
         targetReg = def.thisArg;
       }
-      if (reVal && targetReg != null && parsedRegexOf(reVal, state)) {
+      const parsedRe = reVal && targetReg != null ? parsedRegexOf(reVal, state) : null;
+      if (parsedRe) {
+        state = narrowOneOfByRegex(state, defs, targetReg, parsedRe, true, def.methodName === 'match');
+        const narrowedTv = D.getReg(state, targetReg);
+        if (narrowedTv && narrowedTv.kind === D.V.BOTTOM) return state;
         const tDef = defs.get(targetReg);
         if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
             isSafeUrlProtocolRegex(reVal, state)) {
@@ -1425,6 +1511,9 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       state = resetStatefulRegExpLastIndexOnNoMatch(state, ctx, defs, def.dest, def.methodName);
       const parsed = parsedRegexOf(D.getReg(state, def.thisArg), state);
       if (parsed) {
+        state = narrowOneOfByRegex(state, defs, def.args[0], parsed, false, false);
+        const narrowedTv = D.getReg(state, def.args[0]);
+        if (narrowedTv && narrowedTv.kind === D.V.BOTTOM) return state;
         const negFacts = TF.factsFromNegatedRegexTest(parsed);
         if (negFacts && negFacts.size > 0) {
           state = addGuardFacts(state, defs, def.args[0], negFacts);
@@ -1452,6 +1541,13 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         return state;
       }
       return state;
+    } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1 &&
+               isStringReceiver(D.getReg(state, def.thisArg))) {
+      const parsed = parsedRegexOf(D.getReg(state, def.args[0]), state);
+      if (parsed) {
+        state = narrowOneOfByRegex(state, defs, def.thisArg, parsed, false, true);
+        return state;
+      }
     }
   }
 

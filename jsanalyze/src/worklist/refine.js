@@ -401,6 +401,16 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                   break;
                 }
               }
+              if (curReg !== condReg) {
+                const cv = D.getReg(state, curReg);
+                if (cv) {
+                  const nv = narrowValByTruthiness(cv, curTaken);
+                  if (nv !== cv && !(sub && nv.kind === D.V.BOTTOM)) {
+                    state = D.refineReg(state, curReg, nv);
+                    state = refineClosureCellIfRead(state, defs, curReg, nv);
+                  }
+                }
+              }
               return refineSplit(curTaken ? 'join' : 'seq', state, curTaken,
                 lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred,
                 curTaken ? null : { phiBlockId, predId: rhsInc.pred, skipDest: d.dest });
@@ -437,6 +447,16 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                   break;
                 }
               }
+              if (curReg !== condReg) {
+                const cv = D.getReg(state, curReg);
+                if (cv) {
+                  const nv = narrowValByTruthiness(cv, curTaken);
+                  if (nv !== cv && !(sub && nv.kind === D.V.BOTTOM)) {
+                    state = D.refineReg(state, curReg, nv);
+                    state = refineClosureCellIfRead(state, defs, curReg, nv);
+                  }
+                }
+              }
               return refineSplit(curTaken ? 'seq' : 'join', state, curTaken,
                 lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred,
                 curTaken ? { phiBlockId, predId: rhsInc.pred, skipDest: d.dest } : null);
@@ -445,7 +465,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           if (stepped) continue;
         }
       }
-      return state;
+      break;
     }
     if (d.op === OP.UN_OP && d.operator === '!') {
       curReg = d.operand;

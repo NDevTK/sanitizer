@@ -225,7 +225,7 @@ function createAlloc(deps) {
     sourceLabelToReason, materializeCustomIterable, propLookupForVariant,
     highestNumericKey, collectSetElements, collectMapEntries,
     allocArrayFromValues,
-    resolveProxyChain, isArrayCell, inspectArrayCell, invokeCalleeValue,
+    resolveProxyChain, isArrayCell, inspectArrayCell, invokeCalleeValue, isLiveEmptyDomCollection,
   } = deps;
 
   function mergeOpaqueSourceIntoFields(ctx, state, fields, meta, opaqueVal, loc, srcOmitVal) {
@@ -1122,9 +1122,20 @@ function createAlloc(deps) {
             restExact = false;
           }
         } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
+          if (isLiveEmptyDomCollection(state, sv)) {
+            sawObject = true;
+            continue;
+          }
           restExact = false;
           const elemType = iteratedElementTypeForValue(ctx, sv);
-          const elemVal = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
+          let elemVal = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
+          if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') &&
+              typeof sv.domCell === 'string' && sv.domCell.startsWith('celchild:')) {
+            elemVal = D.withDomCell(elemVal, sv.domCell);
+            if (sv.domHtml) elemVal = Object.freeze(Object.assign({}, elemVal, { domHtml: sv.domHtml }));
+          } else if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') && sv.domMainDoc === true) {
+            elemVal = Object.freeze(Object.assign({}, elemVal, { domMainDoc: true }));
+          }
           fields['0'] = fields['0'] !== undefined ? D.join(fields['0'], elemVal) : elemVal;
           restAny = restAny ? D.join(restAny, elemVal) : elemVal;
           if (outIdx < 1) outIdx = 1;
@@ -1277,6 +1288,8 @@ function createAlloc(deps) {
           } else {
             spreadExact = false;
           }
+        } else if (srcVariants.length === 1 && isLiveEmptyDomCollection(state, srcVariants[0])) {
+          // Empty DOM collection spread appends 0 items while preserving exact length.
         } else {
           // Multi-variant Disjunct or Opaque/Top spread source: join
           // all reachable elements / labels so taint is never dropped.
@@ -1347,8 +1360,16 @@ function createAlloc(deps) {
                 }
               }
             } else if (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP) {
+              if (isLiveEmptyDomCollection(state, sv)) continue;
               const elemType = iteratedElementTypeForValue(ctx, sv);
-              const e = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
+              let e = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
+              if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') &&
+                  typeof sv.domCell === 'string' && sv.domCell.startsWith('celchild:')) {
+                e = D.withDomCell(e, sv.domCell);
+                if (sv.domHtml) e = Object.freeze(Object.assign({}, e, { domHtml: sv.domHtml }));
+              } else if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') && sv.domMainDoc === true) {
+                e = Object.freeze(Object.assign({}, e, { domMainDoc: true }));
+              }
               addMv(e);
             } else if (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') {
               for (const chStr of Array.from(sv.value)) {

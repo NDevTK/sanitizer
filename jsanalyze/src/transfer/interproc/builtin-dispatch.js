@@ -24,7 +24,7 @@ function createBuiltinDispatch(deps, hooks) {
     dbType, unwrapPromiseValue, iteratedElementTypeForValue, evalObjectHasKey,
     markMayThrow, isArrayCell, allocArrayFromValues, applyBuiltinMethodCall,
     resolveProxyChain, propLookupForVariant, cellHasCustomProtoForMeta,
-    writeHeapCell, materializeJsonValue, emitTaintFlow, isNonCallableValue,
+    writeHeapCell, materializeJsonValue, emitTaintFlow, isNonCallableValue, isLiveEmptyDomCollection,
   } = deps;
   const { invokeCalleeValue } = hooks;
 
@@ -960,7 +960,20 @@ function createBuiltinDispatch(deps, hooks) {
     if (v && v.kind === D.V.OPAQUE && v.typeName && v.typeName !== 'Array') {
       const elemType = iteratedElementTypeForValue(ctx, v);
       if (!elemType) return null;
-      const elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
+      if (isLiveEmptyDomCollection(state, v)) {
+        const emptyRes = allocArrayFromValues(ctx, state, instr, 'alv', [], 0, loc);
+        return { state: emptyRes.state, value: emptyRes.ref };
+      }
+      let elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
+      if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') &&
+          typeof v.domCell === 'string' && v.domCell.startsWith('celchild:')) {
+        elem = D.withDomCell(elem, v.domCell);
+        if (v.domHtml) {
+          elem = Object.freeze(Object.assign({}, elem, { domHtml: v.domHtml }));
+        }
+      } else if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') && v.domMainDoc === true) {
+        elem = Object.freeze(Object.assign({}, elem, { domMainDoc: true }));
+      }
       const hostRes = allocArrayFromValues(ctx, state, instr, 'alv', [elem], null, loc);
       return { state: hostRes.state, value: hostRes.ref };
     }

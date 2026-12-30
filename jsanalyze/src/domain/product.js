@@ -2801,46 +2801,59 @@ const SEMANTIC_FACETS = Object.freeze({
   })(),
 
   // Contravariant match-index prefix facet (ECMA-262 §22.2.5.2.2): attached to
-  // `m.index` of a `RegExp.prototype.exec(s)` / `String.prototype.match(re)`
-  // result when the pattern has a mandatory literal prefix `P`, so `s.slice(m.index)`
-  // provably starts with `P`.
-  execMatchPrefix: Object.freeze({
-    name: 'execMatchPrefix',
-    kind: 'custom',
-    scope: 'opaque',
-    merge(a, b) {
-      const ea = a && a.execMatchPrefix;
-      const eb = b && b.execMatchPrefix;
-      if (!ea || !eb) return null;
-      if (ea === eb) return ea;
-      const nmSame = (ea.noMatchRe === eb.noMatchRe) ||
-        (ea.noMatchRe && eb.noMatchRe && ea.noMatchRe.source === eb.noMatchRe.source && ea.noMatchRe.flags === eb.noMatchRe.flags);
-      if (ea.prefix === eb.prefix && ea.subjectReg === eb.subjectReg && ea.subjectVal === eb.subjectVal && nmSame) return ea;
-      return null;
-    },
-    leq(a, b) {
-      const eb = b && b.execMatchPrefix;
-      if (!eb) return true;
-      const ea = a && a.execMatchPrefix;
-      if (!ea) return false;
+  // `m.index` (prefix / noMatchRe) or `m[0]` / `m[0].length` (oneOfPairs)
+  // of a `RegExp.prototype.exec(s)` / `String.prototype.match(re)` result.
+  execMatchPrefix: (() => {
+    const sameOneOfPairs = (ra, rb) => {
+      if (ra === rb) return true;
+      if (!Array.isArray(ra) || !Array.isArray(rb) || ra.length !== rb.length) return false;
+      for (let i = 0; i < ra.length; i++) {
+        if (ra[i][0] !== rb[i][0] || ra[i][1] !== rb[i][1]) return false;
+      }
+      return true;
+    };
+    const sameEmp = (ea, eb) => {
       if (ea === eb) return true;
       const nmSame = (ea.noMatchRe === eb.noMatchRe) ||
         (ea.noMatchRe && eb.noMatchRe && ea.noMatchRe.source === eb.noMatchRe.source && ea.noMatchRe.flags === eb.noMatchRe.flags);
-      return ea.prefix === eb.prefix && ea.subjectReg === eb.subjectReg && ea.subjectVal === eb.subjectVal && nmSame;
-    },
-    attach(out, val) {
-      if (val && (val.prefix || val.noMatchRe)) {
-        if (out.execMatchPrefix === val) return false;
-        out.execMatchPrefix = val;
-        return true;
-      }
-      if (Object.prototype.hasOwnProperty.call(out, 'execMatchPrefix')) {
-        delete out.execMatchPrefix;
-        return true;
-      }
-      return false;
-    },
-  }),
+      return ea.prefix === eb.prefix &&
+        ea.subjectReg === eb.subjectReg &&
+        ea.subjectVal === eb.subjectVal &&
+        (ea.fnActKey || null) === (eb.fnActKey || null) &&
+        nmSame &&
+        sameOneOfPairs(ea.oneOfPairs || null, eb.oneOfPairs || null);
+    };
+    return Object.freeze({
+      name: 'execMatchPrefix',
+      kind: 'custom',
+      scope: 'opaque',
+      merge(a, b) {
+        const ea = a && a.execMatchPrefix;
+        const eb = b && b.execMatchPrefix;
+        if (!ea || !eb) return null;
+        return sameEmp(ea, eb) ? ea : null;
+      },
+      leq(a, b) {
+        const eb = b && b.execMatchPrefix;
+        if (!eb) return true;
+        const ea = a && a.execMatchPrefix;
+        if (!ea) return false;
+        return sameEmp(ea, eb);
+      },
+      attach(out, val) {
+        if (val && (val.prefix || val.noMatchRe || (Array.isArray(val.oneOfPairs) && val.oneOfPairs.length > 0))) {
+          if (out.execMatchPrefix === val) return false;
+          out.execMatchPrefix = val;
+          return true;
+        }
+        if (Object.prototype.hasOwnProperty.call(out, 'execMatchPrefix')) {
+          delete out.execMatchPrefix;
+          return true;
+        }
+        return false;
+      },
+    });
+  })(),
 
   // Contravariant non-matching regex facet (ECMA-262 §22.2.5.2): records a
   // stateless, anchor-free, lookahead-free `{ source, flags }` regex that

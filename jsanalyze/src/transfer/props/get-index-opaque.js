@@ -41,7 +41,7 @@ const { tagProtoPollutionRead } = require('./proto-provenance.js');
 
 function createGetIndexOpaque(deps, hooks) {
   const {
-    allocArrayFromValues, dbType, hasOwn, invokeAccessor, iteratedElementType,
+    allocArrayFromValues, dbType, hasOwn, invokeAccessor, isLiveEmptyDomCollection, iteratedElementType,
     mergeLabelSets, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
   const {
@@ -213,7 +213,7 @@ function createGetIndexOpaque(deps, hooks) {
     };
     if (exactKStr !== null) {
       const keyStr = exactKStr;
-      if (obj.domEmpty && /^\d+$/.test(keyStr)) {
+      if (isLiveEmptyDomCollection(state, obj) && /^\d+$/.test(keyStr)) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
       if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
@@ -292,7 +292,7 @@ function createGetIndexOpaque(deps, hooks) {
           (oneOfForIn && forInKeyProvesOwnOnJson(keyStr)) ||
           !!(oneOfInBounds && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < 4294967295);
         let v;
-        if (obj.domEmpty && /^\d+$/.test(keyStr)) {
+        if (isLiveEmptyDomCollection(state, obj) && /^\d+$/.test(keyStr)) {
           v = D.concrete(undefined, undefined, loc);
         } else if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
           v = D.concrete(undefined, undefined, loc);
@@ -320,7 +320,7 @@ function createGetIndexOpaque(deps, hooks) {
       }
       if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
     }
-    if (obj.domEmpty && isDefinitelyNumberVal(key)) {
+    if (isLiveEmptyDomCollection(state, obj) && isDefinitelyNumberVal(key)) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
     if (typeof obj.domExactLen === 'number' && key && key.kind === D.V.INTERVAL && key.lo >= obj.domExactLen) {

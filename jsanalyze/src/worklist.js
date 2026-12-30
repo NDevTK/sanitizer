@@ -135,6 +135,7 @@ const {
   refinementContradicts,
 } = require('./worklist/refine.js');
 const {
+  stringShrinkMaxLen,
   readShrinkMeasure,
   mergeWidenGen,
   insertVariant,
@@ -1466,6 +1467,8 @@ class WorklistSession {
       diagOut: null,
       inLoopBlock: false,
       inExactLoop: false,
+      allEnclosingExact: false,
+      outerShrinkReg: null,
       thresholdsByReg: null,
       exactConcreteStep: null,
       bodyConcreteStep: null,
@@ -2107,9 +2110,10 @@ class WorklistSession {
           const ins = target.instructions[ii];
           if (!ins || ins.op !== OP.PHI || ins.dest == null) continue;
           const v = D.getReg(baked, ins.dest);
-          if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string' && v.value.length > 0 && !seenReg.has(ins.dest)) {
+          const vLen = stringShrinkMaxLen(v);
+          if (vLen !== null && vLen > 0 && !seenReg.has(ins.dest)) {
             seenReg.add(ins.dest);
-            cands.push({ kind: 'reg', reg: ins.dest, objId: null, prop: null, initLen: v.value.length, dead: false });
+            cands.push({ kind: 'reg', reg: ins.dest, objId: null, prop: null, initLen: vLen, dead: false });
           }
         }
         const liveSet = blkLiveRegs;
@@ -2123,11 +2127,12 @@ class WorklistSession {
             for (const prop in c.fields) {
               if (prop === 'length') continue;
               const fv = c.fields[prop];
-              if (fv && fv.kind === D.V.CONCRETE && typeof fv.value === 'string' && fv.value.length > 0) {
+              const fLen = stringShrinkMaxLen(fv);
+              if (fLen !== null && fLen > 0) {
                 const fk = v.objId + '\0' + prop;
                 if (!seenField.has(fk)) {
                   seenField.add(fk);
-                  cands.push({ kind: 'field', reg: null, objId: v.objId, prop, initLen: fv.value.length, dead: false });
+                  cands.push({ kind: 'field', reg: null, objId: v.objId, prop, initLen: fLen, dead: false });
                 }
               }
             }
@@ -2550,6 +2555,7 @@ class WorklistSession {
     const blockKeepDead = bm ? bm.blockKeepDead : this.keepDeadRegs;
     const isWideningJoin = isBackEdge && widenAllowed;
     let outerShrinkCand = null;
+    let outerShrinkReg = null;
     let inExactShrinkBody = false;
     if (this.shrinkLoopStates) {
       const encHdr = bm ? bm.shrinkLoopHdr : null;
@@ -2563,6 +2569,7 @@ class WorklistSession {
                 inExactShrinkBody = true;
                 if (!latchJoin && !isWideningJoin && !exactLatchShrinkSpec && encSls.locked.kind === 'reg') {
                   const er = encSls.locked.reg;
+                  outerShrinkReg = er;
                   if (!noMergeRegs || !noMergeRegs.has(er)) {
                     if (nmExtra1 === null) nmExtra1 = er;
                     else if (nmExtra1 !== er) {
@@ -2626,6 +2633,54 @@ class WorklistSession {
       : null;
     const inExactLoop = !!((bm && (bm.exactForInLoop || bm.exactArrOfBlock)) ||
       inExactShrinkBody || (bodyConcreteStep != null) || (exactConcreteStep != null));
+    let allEnclosingExact = false;
+    if (inExactLoop && !isBackEdge && !isWideningJoin && !latchJoin && bm && bm.enclosingHdrs && bm.enclosingHdrs.length > 0) {
+      allEnclosingExact = true;
+      for (let ehi = 0; ehi < bm.enclosingHdrs.length; ehi++) {
+        const eh = bm.enclosingHdrs[ehi];
+        const ehBm = blockMeta.get(eh);
+        let ehExact = false;
+        if (ehBm && ehBm.exactForInIdx) {
+          const iv = D.getReg(baked, ehBm.exactForInIdx.idxReg);
+          const lv = ehBm.exactForInIdx.lenReg ? D.getReg(baked, ehBm.exactForInIdx.lenReg) : null;
+          if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+              (!ehBm.exactForInIdx.lenReg || isBoundedLoopLen(lv))) {
+            ehExact = true;
+          }
+        }
+        if (!ehExact && ehBm && ehBm.exactArrLoop) {
+          const iv = D.getReg(baked, ehBm.exactArrLoop.idxReg);
+          const lv = D.getReg(baked, ehBm.exactArrLoop.lenReg);
+          if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' && isBoundedLoopLen(lv)) {
+            ehExact = true;
+          }
+        }
+        if (!ehExact && this.shrinkLoopStates && this.shrinkLoopStates.has(eh)) {
+          const sls = this.shrinkLoopStates.get(eh);
+          if (sls.locked) {
+            if (!sls.locked.dead && sls.locked.initLen <= MAX_EXACT_ITERS) {
+              const cl = readShrinkMeasure(baked, sls.locked);
+              if (cl !== null && cl >= 0 && cl <= sls.locked.initLen) ehExact = true;
+            }
+          } else if (sls.cands) {
+            for (let ci = 0; ci < sls.cands.length; ci++) {
+              const c = sls.cands[ci];
+              if (!c.dead && c.initLen <= MAX_EXACT_ITERS) {
+                const cl = readShrinkMeasure(baked, c);
+                if (cl !== null && cl >= 0 && cl <= c.initLen) { ehExact = true; break; }
+              }
+            }
+          }
+        }
+        if (!ehExact && this.concreteLoopStates && this.concreteLoopStates.has(eh)) {
+          const cls = this.concreteLoopStates.get(eh);
+          if (cls && !cls.disabled && baked.path === cls.entryPath && cls.steps < MAX_EXACT_ITERS) {
+            ehExact = true;
+          }
+        }
+        if (!ehExact) { allEnclosingExact = false; break; }
+      }
+    }
     const isJoinOrHeader = isBackEdge || !!(bm && bm.isMultiPred);
     let nextRegs = baked.regs;
     if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && indexOfReplaceLoops.size === 0 && baked.regs &&
@@ -2763,6 +2818,8 @@ class WorklistSession {
     insertOpts.diagOut = mergeDiag;
     insertOpts.inLoopBlock = inLoopBlock;
     insertOpts.inExactLoop = inExactLoop;
+    insertOpts.allEnclosingExact = allEnclosingExact;
+    insertOpts.outerShrinkReg = outerShrinkReg;
     insertOpts.thresholdsByReg = thresholdsByReg;
     insertOpts.exactConcreteStep = exactConcreteStep;
     insertOpts.bodyConcreteStep = bodyConcreteStep;
@@ -3297,7 +3354,17 @@ class WorklistSession {
             iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
             Number.isInteger(iv.value) && iv.value >= 0 && iv.value < kv.keys.length &&
             typeof kv.keys[iv.value] === 'string') {
-          return kv.keys[iv.value];
+          const baseFk = kv.keys[iv.value];
+          if (this.shrinkLoopStates && bm.shrinkLoopHdr != null) {
+            const sls = this.shrinkLoopStates.get(bm.shrinkLoopHdr);
+            if (sls && sls.locked && !sls.locked.dead && sls.locked.initLen <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+              const cl = readShrinkMeasure(state, sls.locked);
+              if (cl !== null && cl >= 0 && cl < sls.locked.initLen) {
+                return baseFk + ':sl:' + bm.shrinkLoopHdr + ':' + cl;
+              }
+            }
+          }
+          return baseFk;
         }
       }
       const arrLoopInfo = bm.exactArrOfBlock;
