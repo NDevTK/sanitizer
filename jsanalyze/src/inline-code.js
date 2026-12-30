@@ -794,7 +794,7 @@ function hoistVarsFromEval(stmts, varHost, at) {
 
 // The value of `eval(lit)`: an arrow called on the spot, its last
 // expression statement turned into the return value.
-function evalValue(stmts, at, hoistTarget) {
+function evalValue(stmts, at, hoistTarget, nonInheritingStrict) {
   const { body, origLastIsExpr } = hoistTarget
     ? hoistVarsFromEval(stmts, hoistTarget, at)
     : {
@@ -815,6 +815,7 @@ function evalValue(stmts, at, hoistTarget) {
     expression: false,
   }, at);
   arrow._evalWrapper = true;
+  if (nonInheritingStrict) arrow._nonInheritingStrict = true;
   return located({ type: 'CallExpression', callee: arrow, arguments: [], optional: false }, at);
 }
 
@@ -1283,7 +1284,7 @@ function inlineSite(node, ctx, sites) {
     const shouldHoist = !evalStrict && (info.indirect ? (!inFunction && !isModule) : !inStrict);
     node.codeInlined = true;
     sites.add(siteKey(file, node));
-    return sequence([node, evalValue(relocate(stmts, node), node, shouldHoist ? varHost : null)], node);
+    return sequence([node, evalValue(relocate(stmts, node), node, shouldHoist ? varHost : null, !!info.indirect)], node);
   }
   if (node.type === 'CallExpression' && TIMER_NAMES.has(name) && args.length >= 1) {
     const src = stringLiteral(args[0]);
@@ -1311,10 +1312,12 @@ function inlineSite(node, ctx, sites) {
     node.codeInlined = true;
     sites.add(siteKey(file, node));
     const literal = args[0];
+    const timerFn = functionFromBody([], relocate(stmts, node), node);
+    timerFn._nonInheritingStrict = true;
     const schedule = located({
       type: 'CallExpression',
       callee: qmCallee,
-      arguments: [functionFromBody([], relocate(stmts, node), node)],
+      arguments: [timerFn],
       optional: false,
     }, node);
     args[0] = sequence([schedule, literal], literal);
@@ -1338,6 +1341,7 @@ function inlineSite(node, ctx, sites) {
     }
     node.codeInlined = true;
     sites.add(siteKey(file, node));
+    fnExpr._nonInheritingStrict = true;
     relocate([fnExpr], node);
     return sequence([node, fnExpr], node);
   }

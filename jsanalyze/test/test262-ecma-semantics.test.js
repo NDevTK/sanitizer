@@ -426,6 +426,24 @@ const tests = [
       assertEqual(trace.taintFlows.length, 0, 'Arrow restricted props, derived ctor null return, Proxy invariants/proto-has, TDZ closures, and custom RegExp.prototype.exec must match ECMA-262');
     },
   },
+  {
+    name: 'ECMA-262 §11.2.2 / §20.2.1.1.1: Function() and new Function() do not inherit caller strict mode',
+    async fn() {
+      const code = `
+        'use strict';
+        var g = (new Function('return this'))();
+        var s = (new Function('"use strict"; return this'))();
+        var ok1 = !!(g && typeof g === 'object' && g.Promise);
+        var ok2 = (s === undefined);
+        if (!ok1 || !ok2) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'dynamic Function strictness test must converge full');
+      assertEqual(trace.taintFlows.length, 0, 'new Function("return this")() inside strict code must bind this to globalThis while explicit "use strict" binds undefined');
+    },
+  },
 ];
 
 module.exports = { tests };

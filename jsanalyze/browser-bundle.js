@@ -13194,7 +13194,7 @@ function hoistVarsFromEval(stmts, varHost, at) {
 
 // The value of `eval(lit)`: an arrow called on the spot, its last
 // expression statement turned into the return value.
-function evalValue(stmts, at, hoistTarget) {
+function evalValue(stmts, at, hoistTarget, nonInheritingStrict) {
   const { body, origLastIsExpr } = hoistTarget
     ? hoistVarsFromEval(stmts, hoistTarget, at)
     : {
@@ -13215,6 +13215,7 @@ function evalValue(stmts, at, hoistTarget) {
     expression: false,
   }, at);
   arrow._evalWrapper = true;
+  if (nonInheritingStrict) arrow._nonInheritingStrict = true;
   return located({ type: 'CallExpression', callee: arrow, arguments: [], optional: false }, at);
 }
 
@@ -13683,7 +13684,7 @@ function inlineSite(node, ctx, sites) {
     const shouldHoist = !evalStrict && (info.indirect ? (!inFunction && !isModule) : !inStrict);
     node.codeInlined = true;
     sites.add(siteKey(file, node));
-    return sequence([node, evalValue(relocate(stmts, node), node, shouldHoist ? varHost : null)], node);
+    return sequence([node, evalValue(relocate(stmts, node), node, shouldHoist ? varHost : null, !!info.indirect)], node);
   }
   if (node.type === 'CallExpression' && TIMER_NAMES.has(name) && args.length >= 1) {
     const src = stringLiteral(args[0]);
@@ -13711,10 +13712,12 @@ function inlineSite(node, ctx, sites) {
     node.codeInlined = true;
     sites.add(siteKey(file, node));
     const literal = args[0];
+    const timerFn = functionFromBody([], relocate(stmts, node), node);
+    timerFn._nonInheritingStrict = true;
     const schedule = located({
       type: 'CallExpression',
       callee: qmCallee,
-      arguments: [functionFromBody([], relocate(stmts, node), node)],
+      arguments: [timerFn],
       optional: false,
     }, node);
     args[0] = sequence([schedule, literal], literal);
@@ -13738,6 +13741,7 @@ function inlineSite(node, ctx, sites) {
     }
     node.codeInlined = true;
     sites.add(siteKey(file, node));
+    fnExpr._nonInheritingStrict = true;
     relocate([fnExpr], node);
     return sequence([node, fnExpr], node);
   }
@@ -68605,9 +68609,10 @@ function createHoistedFunctionShell(ctx, node, loc) {
       !(ctx._fnsWithInnerFn && ctx._fnsWithInnerFn.has(node))) {
     fn._noInnerFn = true;
   }
-  // Strictness is lexical: inherited from where the function is written,
-  // or switched on by its own directive prologue.
-  fn._strict = !!ctx._strict ||
+  // Strictness is lexical, except for dynamically compiled code (`new Function`,
+  // string timers, indirect eval) which per ECMA-262 §11.2.2 / §20.2.1.1.1
+  // never inherits caller strictness and is strict only via its own prologue.
+  fn._strict = (!node._nonInheritingStrict && !!ctx._strict) ||
     !!(node.body && node.body.type === 'BlockStatement' && hasUseStrictDirective(node.body.body));
   const fnEntry = createBlock(ctx.module);
   fn.cfg = { entry: fnEntry.id, exit: null, blocks: new Map([[fnEntry.id, fnEntry]]) };
@@ -69666,6 +69671,7 @@ function createClassesModules(hooks) {
           },
       async: !!node.async,
       generator: !!node.generator,
+      _nonInheritingStrict: !!node._nonInheritingStrict,
       loc: node.loc,
       start: node.start,
       end: node.end,
@@ -76376,7 +76382,7 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
         analyzedFnNodes.add(n);
         const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
         const hasBlockBody = !!(n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body));
-        const strict = curStrict() || (hasBlockBody && hasUseStrictDirective(n.body.body));
+        const strict = (!n._nonInheritingStrict && curStrict()) || (hasBlockBody && hasUseStrictDirective(n.body.body));
         const fnFrame = { node: n, isFn: true, fnDepth: nextDepth, bindings: new Map(), strict };
         if (n.type === 'FunctionExpression' && n.id && n.id.name) {
           declareInFrame(fnFrame, n.id.name, BIND.CONST, true);

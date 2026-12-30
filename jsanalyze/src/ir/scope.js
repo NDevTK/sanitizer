@@ -726,7 +726,7 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
         analyzedFnNodes.add(n);
         const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
         const hasBlockBody = !!(n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body));
-        const strict = curStrict() || (hasBlockBody && hasUseStrictDirective(n.body.body));
+        const strict = (!n._nonInheritingStrict && curStrict()) || (hasBlockBody && hasUseStrictDirective(n.body.body));
         const fnFrame = { node: n, isFn: true, fnDepth: nextDepth, bindings: new Map(), strict };
         if (n.type === 'FunctionExpression' && n.id && n.id.name) {
           declareInFrame(fnFrame, n.id.name, BIND.CONST, true);

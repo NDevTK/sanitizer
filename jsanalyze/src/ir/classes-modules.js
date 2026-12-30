@@ -655,9 +655,10 @@ function createHoistedFunctionShell(ctx, node, loc) {
       !(ctx._fnsWithInnerFn && ctx._fnsWithInnerFn.has(node))) {
     fn._noInnerFn = true;
   }
-  // Strictness is lexical: inherited from where the function is written,
-  // or switched on by its own directive prologue.
-  fn._strict = !!ctx._strict ||
+  // Strictness is lexical, except for dynamically compiled code (`new Function`,
+  // string timers, indirect eval) which per ECMA-262 §11.2.2 / §20.2.1.1.1
+  // never inherits caller strictness and is strict only via its own prologue.
+  fn._strict = (!node._nonInheritingStrict && !!ctx._strict) ||
     !!(node.body && node.body.type === 'BlockStatement' && hasUseStrictDirective(node.body.body));
   const fnEntry = createBlock(ctx.module);
   fn.cfg = { entry: fnEntry.id, exit: null, blocks: new Map([[fnEntry.id, fnEntry]]) };
@@ -1716,6 +1717,7 @@ function createClassesModules(hooks) {
           },
       async: !!node.async,
       generator: !!node.generator,
+      _nonInheritingStrict: !!node._nonInheritingStrict,
       loc: node.loc,
       start: node.start,
       end: node.end,
