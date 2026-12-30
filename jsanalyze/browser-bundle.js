@@ -83921,26 +83921,29 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
     for (let i = 0; i < callbacks.length; i++) {
       const cb = callbacks[i];
       if (!cb) continue;
-      if (cb.resolvedCaptures) {
-        for (let j = 0; j < cb.resolvedCaptures.length; j++) {
-          const rc = cb.resolvedCaptures[j];
-          if (!rc) continue;
-          pushVal(rc.value);
-          if (rc.envCellId && !reachable.has(rc.envCellId)) {
-            reachable.add(rc.envCellId);
-            const ecell = D.overlayGet(heap, rc.envCellId);
-            if (ecell) D.forEachCellValue(ecell, pushVal);
-          }
-          if (rc.envCellIds && rc.envCellIds.size > 0) {
-            for (const eid of rc.envCellIds) {
-              if (eid && !reachable.has(eid)) {
-                reachable.add(eid);
-                const ecell = D.overlayGet(heap, eid);
-                if (ecell) D.forEachCellValue(ecell, pushVal);
-              }
+      const scanCbCapture = (rc) => {
+        if (!rc) return;
+        pushVal(rc.value);
+        if (rc.envCellId && !reachable.has(rc.envCellId)) {
+          reachable.add(rc.envCellId);
+          const ecell = D.overlayGet(heap, rc.envCellId);
+          if (ecell) D.forEachCellValue(ecell, pushVal);
+        }
+        if (rc.envCellIds && rc.envCellIds.size > 0) {
+          for (const eid of rc.envCellIds) {
+            if (eid && !reachable.has(eid)) {
+              reachable.add(eid);
+              const ecell = D.overlayGet(heap, eid);
+              if (ecell) D.forEachCellValue(ecell, pushVal);
             }
           }
         }
+      };
+      if (cb.resolvedCaptures) {
+        for (let j = 0; j < cb.resolvedCaptures.length; j++) scanCbCapture(cb.resolvedCaptures[j]);
+      }
+      if (cb.rawCaptures) {
+        for (let j = 0; j < cb.rawCaptures.length; j++) scanCbCapture(cb.rawCaptures[j]);
       }
       if (cb.firstParamValue) pushVal(cb.firstParamValue);
       if (cb.extraArgs) {
@@ -84025,10 +84028,15 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
     if (v.rejectionValue) pushVal(v.rejectionValue);
     // A bound function keeps its target, `this` and leading arguments alive.
     if (v.boundCall) {
+      pushVal(v.boundCall.callee);
       pushVal(v.boundCall.target);
       pushVal(v.boundCall.thisArg);
+      pushVal(v.boundCall.boundThis);
       if (v.boundCall.args) {
         for (let i = 0; i < v.boundCall.args.length; i++) pushVal(v.boundCall.args[i]);
+      }
+      if (v.boundCall.boundArgs) {
+        for (let i = 0; i < v.boundCall.boundArgs.length; i++) pushVal(v.boundCall.boundArgs[i]);
       }
     }
     if (v.refinedProps) {
@@ -100526,11 +100534,13 @@ const { REASONS } = require('../assumptions.js');
 const {
   getFunctionById, markEscapedArgsValue, noteObjectAllocation,
   stateRegsMentionObjId, valueMentionsObjId, cellMentionsObjId, isObjIdDeadGarbage,
+  frameMatchesAllocObjId,
 } = require('./primitives.js');
 const { checkBudget, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 const { protoCellStaysInJsonClosure, valueStaysInJsonClosure } = require('./props/json-closure.js');
 const { createSpreadArgs, withSpreadTail, getSpreadTail } = require('./construct/spread-args.js');
 const { createCtorChain } = require('./construct/ctor-chain.js');
+const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 
 function createConstruct(deps) {
   const {
@@ -100999,7 +101009,8 @@ function createConstruct(deps) {
     if (existingCtorCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId &&
+            frameMatchesAllocObjId(state.callStack[ci], objId)) {
           seenCur++;
           if (seenCur > 1) { inRecCtor = true; break; }
         }
@@ -101368,23 +101379,79 @@ function createConstruct(deps) {
 
     if (useFreshInit) {
       if (!didWorkObjEscape(newState, anyThrownVal, resultVal)) {
-        const builtCell = D.overlayGet(newState.heap, workObjId);
-        const curOrigCell = D.overlayGet(newState.heap, objId);
+        const builtCell = D.overlayGetRaw(newState.heap, workObjId);
         const foldedHeap = D.overlayDelete(newState.heap, workObjId);
         const foldedDyn = newState.dynIdx ? D.invalidateDynIdxForObj(newState.dynIdx, workObjId) : null;
-        newState = D.deriveState(newState, { heap: foldedHeap, dynIdx: foldedDyn });
+        const foldedDense = newState.denseRel
+          ? D.invalidateDenseRelForHeap(newState.denseRel, newState.heap, foldedHeap)
+          : null;
+        newState = D.deriveState(newState, { heap: foldedHeap, dynIdx: foldedDyn, denseRel: foldedDense });
+        let resultHasWorkObj = false;
+        if (resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === workObjId) {
+          resultHasWorkObj = true;
+        } else if (resultVal && resultVal.kind === D.V.DISJUNCT && Array.isArray(resultVal.variants)) {
+          for (let vi = 0; vi < resultVal.variants.length; vi++) {
+            const v = resultVal.variants[vi];
+            if (v && v.kind === D.V.OBJECT && v.objId === workObjId) {
+              resultHasWorkObj = true;
+              break;
+            }
+          }
+        }
+        let targetObjId = objId;
+        let promotedToRecency = false;
+        // Balakrishnan & Reps (2006) function-scoped recency promotion for `new`:
+        // when the constructed `#init` instance did not escape during construction
+        // and is returned directly, promote it to a singleton `objId + '#r'` cell
+        // registered in `ctx.frame.recencyAllocs` (matching `alloc.js` / `cells.js`)
+        // so post-construction mutations in the caller (or enclosing caller via
+        // `foldRecencyAllocs` return-hoisting) remain strong updates until exit.
+        if (builtCell && !builtCell.isSummary && resultHasWorkObj &&
+            ctx && ctx.frame && ctx.frame.recencyPreHeap &&
+            !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:') &&
+            objId.indexOf('#r') === -1 && objId.indexOf('#init') === -1) {
+          const recentId = objId + '#r';
+          const rawCurHeap = D.overlayWithoutReadLog(newState.heap);
+          if (!(ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId))) {
+            if (!D.overlayGetRaw(ctx.frame.recencyPreHeap, recentId) &&
+                !D.overlayGetRaw(rawCurHeap, recentId)) {
+              targetObjId = recentId;
+              promotedToRecency = true;
+              if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+              ctx.frame.recencyAllocs.set(recentId, objId);
+              if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+              ctx.frame.recencyCleanHeaps.set(recentId, D.overlayFreeze(rawCurHeap));
+            } else if (D.overlayGetRaw(rawCurHeap, recentId) &&
+                !valueMentionsObjId(resultVal, recentId) &&
+                (!anyThrownVal || !valueMentionsObjId(anyThrownVal, recentId))) {
+              const rolled = tryRolloverRecencyId(ctx, newState, recentId, objId, excludeReg, instr);
+              if (rolled) {
+                newState = rolled;
+                targetObjId = recentId;
+                promotedToRecency = true;
+                if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+                ctx.frame.recencyAllocs.set(recentId, objId);
+              }
+            }
+          }
+        }
         if (builtCell) {
-          const summaryBuilt = builtCell.isSummary
-            ? builtCell
-            : Object.freeze(Object.assign({}, builtCell, { isSummary: true }));
-          const foldedCell = curOrigCell
-            ? D.joinObject(curOrigCell, summaryBuilt, null, null, { typeDB: ctx.typeDB }, D.join)
-            : summaryBuilt;
-          newState = replaceHeapCell(newState, objId, foldedCell, false);
+          if (promotedToRecency) {
+            newState = replaceHeapCell(newState, targetObjId, builtCell, false);
+          } else {
+            const curOrigCell = D.overlayGet(newState.heap, objId);
+            const summaryBuilt = builtCell.isSummary
+              ? builtCell
+              : Object.freeze(Object.assign({}, builtCell, { isSummary: true }));
+            const foldedCell = curOrigCell
+              ? D.joinObject(curOrigCell, summaryBuilt, null, null, { typeDB: ctx.typeDB }, D.join)
+              : summaryBuilt;
+            newState = replaceHeapCell(newState, objId, foldedCell, false);
+          }
         }
         const rewriteFreshRef = (v) => {
           if (!v || v.kind !== D.V.OBJECT || v.objId !== workObjId) return v;
-          let r = D.objectRef(objId, v.typeName || typeName, v.provenance || loc, v.labels);
+          let r = D.objectRef(targetObjId, v.typeName || typeName, v.provenance || loc, v.labels);
           if (v.assumptionIds && v.assumptionIds.length > 0) r = D.withAssumptionIds(r, v.assumptionIds);
           if (v.refinedProps) r = Object.freeze(Object.assign({}, r, { refinedProps: v.refinedProps }));
           return r;
@@ -111253,11 +111320,18 @@ function extractObjIdTag(oid, marker) {
   return end === -1 ? clean.slice(start) : clean.slice(start, end);
 }
 
-// Returns false when `objId` carries a 1-object-sensitivity (`@t:`) or
-// 1-closure-env-sensitivity (`@e:`) owner tag that proves `frame` is a
-// disjoint instance and cannot allocate `objId` directly.
+// Returns false when `objId` carries a call-site (`@c`), 1-object-sensitivity
+// (`@t:`), or 1-closure-env-sensitivity (`@e:`) tag that proves `frame` is a
+// disjoint activation and cannot allocate `objId` directly.
 function frameMatchesAllocObjId(frame, objId) {
   if (!frame || typeof objId !== 'string') return true;
+  const bidCs = extractObjIdTag(objId, '@c');
+  if (bidCs !== null) {
+    const fCs = (frame.callSiteId != null && !String(frame.callSiteId).startsWith('cb:'))
+      ? String(frame.callSiteId)
+      : null;
+    if (fCs !== bidCs) return false;
+  }
   const bidOwner = extractObjIdTag(objId, '@t:');
   if (bidOwner !== null && frameOwnerTag(frame) !== bidOwner) return false;
   const bidEnv = extractObjIdTag(objId, '@e:');
@@ -156445,29 +156519,44 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     return true;
   };
   if (freshEnvSnapshot &&
-      cbsAfter === cbsBefore &&
-      !calleeFn.isGenerator && !calleeFn.isAsync &&
-      (ctx.epochs.promise || 0) === preEp.promiseEpoch &&
+      !calleeFn.isGenerator && !calleeFn.isAsync && !calleeFn.hasDirectEval &&
       !D.overlayGetRaw(rawPreCallHeap, calleeEnvCellId)) {
-    const envSeenVals = new Set();
+    const envSeenValsByHeap = new Map();
     const envSeenCellObjs = new Set();
-    let envEscapes = false;
+    let allEnvSlotsEscape = false;
+    let escapedEnvSlots = null;
+    const noteEscapedCapture = (cap) => {
+      if (allEnvSlotsEscape || !cap) return;
+      if (cap.envCellId === calleeEnvCellId ||
+          (cap.envCellIds && cap.envCellIds.has(calleeEnvCellId))) {
+        if (typeof cap.slotKey === 'string') {
+          if (!escapedEnvSlots) escapedEnvSlots = new Set();
+          escapedEnvSlots.add(cap.slotKey);
+        } else {
+          allEnvSlotsEscape = true;
+        }
+      }
+    };
     const scanForEnvEscape = (rootVal, heapForScan) => {
-      if (envEscapes || !rootVal) return;
+      if (allEnvSlotsEscape || !rootVal) return;
+      const hKey = heapForScan || null;
+      let envSeenVals = envSeenValsByHeap.get(hKey);
+      if (!envSeenVals) {
+        envSeenVals = new Set();
+        envSeenValsByHeap.set(hKey, envSeenVals);
+      }
       const st = [rootVal];
       while (st.length > 0) {
+        if (allEnvSlotsEscape) return;
         const v = st.pop();
-        if (!v || envSeenVals.has(v)) continue;
+        if (!v || typeof v !== 'object' || envSeenVals.has(v)) continue;
         envSeenVals.add(v);
         if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
           for (let ci = 0; ci < v.captures.length; ci++) {
             const cap = v.captures[ci];
             if (!cap) continue;
-            if (cap.envCellId === calleeEnvCellId ||
-                (cap.envCellIds && cap.envCellIds.has(calleeEnvCellId))) {
-              envEscapes = true;
-              return;
-            }
+            noteEscapedCapture(cap);
+            if (allEnvSlotsEscape) return;
             if (cap.value) st.push(cap.value);
           }
         }
@@ -156494,25 +156583,30 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
           if (v.resolutionValue) st.push(v.resolutionValue);
           if (v.rejectionValue) st.push(v.rejectionValue);
         }
-        const oid = (v.kind === D.V.OBJECT && v.objId) ? v.objId : (v.fnCell || v.domCell || (v._promiseBox && v._promiseBox.objId) || null);
-        if (oid && oid !== calleeEnvCellId && heapForScan) {
-          const c = D.overlayGetRaw(heapForScan, oid);
+        const scanCellById = (cid) => {
+          if (!cid || cid === calleeEnvCellId || !heapForScan) return;
+          const c = D.overlayGetRaw(heapForScan, cid);
           if (c && !envSeenCellObjs.has(c)) {
             // Any cell identical to its frozen `rawPreCallHeap` snapshot cannot
             // hold `calleeEnvCellId` (absent from `rawPreCallHeap`), and every
             // mutated pre-call cell is scanned by `scanHeapDeltaForEnv`.
-            const preC = D.overlayGetRaw(rawPreCallHeap, oid);
+            const preC = D.overlayGetRaw(rawPreCallHeap, cid);
             if (c !== preC) {
               envSeenCellObjs.add(c);
               forEachCellDiffValue(c, preC, (fv) => { st.push(fv); });
             }
           }
+        };
+        const oid = (v.kind === D.V.OBJECT && v.objId) ? v.objId : (v.fnCell || v.domCell || (v._promiseBox && v._promiseBox.objId) || null);
+        if (oid) scanCellById(oid);
+        if (v._promiseBox && v._promiseBox.objId && v._promiseBox.objId !== oid) {
+          scanCellById(v._promiseBox.objId);
         }
       }
     };
     const scannedDeltaHeaps = new Set();
     const scanHeapDeltaForEnv = (h) => {
-      if (envEscapes || !h || h === rawPreCallHeap || scannedDeltaHeaps.has(h)) return;
+      if (allEnvSlotsEscape || !h || h === rawPreCallHeap || scannedDeltaHeaps.has(h)) return;
       scannedDeltaHeaps.add(h);
       const dKeys = getDeltaKeys(h);
       if (!dKeys || dKeys.size === 0) return;
@@ -156530,33 +156624,207 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
         envSeenCellObjs.add(c);
         forEachCellDiffValue(c, preC, (fv) => {
           scanForEnvEscape(fv, h);
-          return !envEscapes;
+          return !allEnvSlotsEscape;
         });
-        if (envEscapes) return;
+        if (allEnvSlotsEscape) return;
+      }
+    };
+    const scanPendingJobsForEnv = (st, h) => {
+      if (allEnvSlotsEscape || !st || !Array.isArray(st.pendingJobs) || st.pendingJobs.length === 0) return;
+      for (let ji = 0; ji < st.pendingJobs.length; ji++) {
+        const job = st.pendingJobs[ji];
+        if (!job) continue;
+        if (job.fn) scanForEnvEscape(job.fn, h);
+        if (job.thisVal) scanForEnvEscape(job.thisVal, h);
+        if (Array.isArray(job.args)) {
+          for (let ai = 0; ai < job.args.length; ai++) scanForEnvEscape(job.args[ai], h);
+        }
+        if (allEnvSlotsEscape) return;
       }
     };
     scanForEnvEscape(calleeResult.returnValue, rawExitHeap);
     scanForEnvEscape(calleeResult.thrownValue, rawThrownHeap || rawExitHeap);
-    if (!envEscapes && calleeResult.exitState && calleeResult.exitState.dynIdx) {
+    if (!allEnvSlotsEscape && calleeResult.exitState && calleeResult.exitState.dynIdx) {
       for (const dk in calleeResult.exitState.dynIdx) {
         const de = calleeResult.exitState.dynIdx[dk];
         if (!isExportableExitDynEntry(dk, de)) continue;
         if (de.val) scanForEnvEscape(de.val, rawExitHeap);
-        if (envEscapes) break;
+        if (allEnvSlotsEscape) break;
       }
     }
     scanHeapDeltaForEnv(rawExitHeap);
     scanHeapDeltaForEnv(rawThrownHeap);
-    if (!envEscapes && Array.isArray(calleeResult.exitVariantReturns)) {
+    scanPendingJobsForEnv(calleeResult.exitState, rawExitHeap);
+    scanPendingJobsForEnv(calleeResult.thrownState, rawThrownHeap || rawExitHeap);
+    if (!allEnvSlotsEscape && Array.isArray(calleeResult.thrownStates)) {
+      for (let ti = 0; ti < calleeResult.thrownStates.length; ti++) {
+        const ts = calleeResult.thrownStates[ti];
+        if (!ts) continue;
+        const tsH = ts.heap ? D.overlayWithoutReadLog(ts.heap) : (rawThrownHeap || rawExitHeap);
+        if (ts.throws && ts.throws.value) scanForEnvEscape(ts.throws.value, tsH);
+        if (ts.throws && ts.throws.pending) scanForEnvEscape(ts.throws.pending, tsH);
+        scanHeapDeltaForEnv(tsH);
+        scanPendingJobsForEnv(ts, tsH);
+        if (allEnvSlotsEscape) break;
+      }
+    }
+    if (!allEnvSlotsEscape && Array.isArray(calleeResult.exitVariantReturns)) {
       for (let vi = 0; vi < calleeResult.exitVariantReturns.length; vi++) {
         const ev = calleeResult.exitVariants && calleeResult.exitVariants[vi];
         const evH = (ev && ev.heap) ? D.overlayWithoutReadLog(ev.heap) : rawExitHeap;
         scanForEnvEscape(calleeResult.exitVariantReturns[vi], evH);
         scanHeapDeltaForEnv(evH);
-        if (envEscapes) break;
+        scanPendingJobsForEnv(ev, evH);
+        if (allEnvSlotsEscape) break;
       }
     }
-    if (!envEscapes) freshEnvSnapshot = null;
+    if (!allEnvSlotsEscape && ctx.events) {
+      const scanSideVal = (val) => {
+        if (!val) return;
+        scanForEnvEscape(val, rawExitHeap);
+        if (rawThrownHeap && rawThrownHeap !== rawExitHeap) scanForEnvEscape(val, rawThrownHeap);
+      };
+      const cbs = ctx.events.registeredCallbacks;
+      if (Array.isArray(cbs) && cbs.length > 0) {
+        for (let ci = 0; ci < cbs.length; ci++) {
+          const cb = cbs[ci];
+          if (!cb) continue;
+          if (Array.isArray(cb.rawCaptures)) {
+            for (let ri = 0; ri < cb.rawCaptures.length; ri++) {
+              const cap = cb.rawCaptures[ri];
+              if (!cap) continue;
+              noteEscapedCapture(cap);
+              if (allEnvSlotsEscape) break;
+              if (cap.value) scanSideVal(cap.value);
+            }
+          }
+          if (allEnvSlotsEscape) break;
+          if (Array.isArray(cb.resolvedCaptures)) {
+            for (let ri = 0; ri < cb.resolvedCaptures.length; ri++) {
+              const rc = cb.resolvedCaptures[ri];
+              if (rc && rc.value) scanSideVal(rc.value);
+            }
+          }
+          if (cb.thisValue) scanSideVal(cb.thisValue);
+          if (cb.firstParamValue) scanSideVal(cb.firstParamValue);
+          if (cb.eventTarget) scanSideVal(cb.eventTarget);
+          if (Array.isArray(cb.boundArgs)) {
+            for (let bi = 0; bi < cb.boundArgs.length; bi++) scanSideVal(cb.boundArgs[bi]);
+          }
+          if (Array.isArray(cb.extraArgs)) {
+            for (let ei = 0; ei < cb.extraArgs.length; ei++) scanSideVal(cb.extraArgs[ei]);
+          }
+          if (allEnvSlotsEscape) break;
+        }
+      }
+      if (!allEnvSlotsEscape && ctx.events.promiseResolveBoxes && ctx.events.promiseResolveBoxes.size > 0) {
+        for (const box of ctx.events.promiseResolveBoxes.values()) {
+          if (!box) continue;
+          if (box.value) scanSideVal(box.value);
+          if (box.rejected) scanSideVal(box.rejected);
+          if (box.objId && rawExitHeap) {
+            const bc = D.overlayGetRaw(rawExitHeap, box.objId);
+            if (bc && !envSeenCellObjs.has(bc)) {
+              const preBc = D.overlayGetRaw(rawPreCallHeap, box.objId);
+              if (bc !== preBc) {
+                envSeenCellObjs.add(bc);
+                forEachCellDiffValue(bc, preBc, (fv) => { scanForEnvEscape(fv, rawExitHeap); return !allEnvSlotsEscape; });
+              }
+            }
+          }
+          if (allEnvSlotsEscape) break;
+        }
+      }
+      if (!allEnvSlotsEscape && ctx.events.channelListeners && ctx.events.channelListeners.size > 0) {
+        for (const list of ctx.events.channelListeners.values()) {
+          if (!Array.isArray(list)) continue;
+          for (let li = 0; li < list.length; li++) {
+            const item = list[li];
+            if (!item) continue;
+            if (item.cb) scanSideVal(item.cb);
+            if (item.thisValue) scanSideVal(item.thisValue);
+            if (item.eventTarget) scanSideVal(item.eventTarget);
+          }
+          if (allEnvSlotsEscape) break;
+        }
+      }
+      if (!allEnvSlotsEscape && ctx.events.customEventListeners && ctx.events.customEventListeners.size > 0) {
+        for (const list of ctx.events.customEventListeners.values()) {
+          if (!Array.isArray(list)) continue;
+          for (let li = 0; li < list.length; li++) {
+            const item = list[li];
+            if (!item) continue;
+            if (item.cb) scanSideVal(item.cb);
+            if (item.thisValue) scanSideVal(item.thisValue);
+          }
+          if (allEnvSlotsEscape) break;
+        }
+      }
+      if (!allEnvSlotsEscape && ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
+        for (const evVal of ctx.events.dispatchedEvents.values()) {
+          scanSideVal(evVal);
+          if (allEnvSlotsEscape) break;
+        }
+      }
+      if (!allEnvSlotsEscape && ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+        for (const em of ctx.events.emittedEventArgs.values()) {
+          if (!em) continue;
+          if (em.thisValue) scanSideVal(em.thisValue);
+          if (Array.isArray(em.args)) {
+            for (let ei = 0; ei < em.args.length; ei++) scanSideVal(em.args[ei]);
+          }
+          if (allEnvSlotsEscape) break;
+        }
+      }
+      if (!allEnvSlotsEscape && ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
+        for (const msgList of ctx.events.channelMessages.values()) {
+          if (!Array.isArray(msgList)) continue;
+          for (let mi = 0; mi < msgList.length; mi++) {
+            const msg = msgList[mi];
+            if (!msg) continue;
+            scanSideVal(msg.evRef || msg);
+          }
+          if (allEnvSlotsEscape) break;
+        }
+      }
+    }
+    if (!allEnvSlotsEscape && ctx.tamper && ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
+      for (const arr of ctx.tamper.protoWrites.values()) {
+        if (!Array.isArray(arr)) continue;
+        for (let pi = 0; pi < arr.length; pi++) {
+          const pw = arr[pi];
+          if (!pw) continue;
+          if (pw.value) scanForEnvEscape(pw.value, rawExitHeap);
+          if (pw.target) scanForEnvEscape(pw.target, rawExitHeap);
+        }
+        if (allEnvSlotsEscape) break;
+      }
+    }
+    if (!allEnvSlotsEscape && ctx.frame && Array.isArray(ctx.frame.generatorYields)) {
+      for (let yi = 0; yi < ctx.frame.generatorYields.length; yi++) {
+        scanForEnvEscape(ctx.frame.generatorYields[yi], rawExitHeap);
+        if (allEnvSlotsEscape) break;
+      }
+    }
+    if (!allEnvSlotsEscape) {
+      if (!escapedEnvSlots || escapedEnvSlots.size === 0) {
+        freshEnvSnapshot = null;
+      } else {
+        let filtered = null;
+        let keptCount = 0;
+        let totalCount = 0;
+        for (const sk in freshEnvSnapshot) {
+          totalCount++;
+          if (escapedEnvSlots.has(sk)) {
+            if (!filtered) filtered = Object.create(null);
+            filtered[sk] = freshEnvSnapshot[sk];
+            keptCount++;
+          }
+        }
+        if (keptCount === 0) freshEnvSnapshot = null;
+        else if (keptCount < totalCount) freshEnvSnapshot = Object.freeze(filtered);
+      }
+    }
   }
   // ECMA-262 §10.4.4 & garbage-collectible local temporaries: any
   // activation-local `Arguments` cell (`!isActive && !isEscaped`) or freshly

@@ -11,11 +11,13 @@ const { REASONS } = require('../assumptions.js');
 const {
   getFunctionById, markEscapedArgsValue, noteObjectAllocation,
   stateRegsMentionObjId, valueMentionsObjId, cellMentionsObjId, isObjIdDeadGarbage,
+  frameMatchesAllocObjId,
 } = require('./primitives.js');
 const { checkBudget, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 const { protoCellStaysInJsonClosure, valueStaysInJsonClosure } = require('./props/json-closure.js');
 const { createSpreadArgs, withSpreadTail, getSpreadTail } = require('./construct/spread-args.js');
 const { createCtorChain } = require('./construct/ctor-chain.js');
+const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 
 function createConstruct(deps) {
   const {
@@ -484,7 +486,8 @@ function createConstruct(deps) {
     if (existingCtorCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId &&
+            frameMatchesAllocObjId(state.callStack[ci], objId)) {
           seenCur++;
           if (seenCur > 1) { inRecCtor = true; break; }
         }
@@ -853,23 +856,79 @@ function createConstruct(deps) {
 
     if (useFreshInit) {
       if (!didWorkObjEscape(newState, anyThrownVal, resultVal)) {
-        const builtCell = D.overlayGet(newState.heap, workObjId);
-        const curOrigCell = D.overlayGet(newState.heap, objId);
+        const builtCell = D.overlayGetRaw(newState.heap, workObjId);
         const foldedHeap = D.overlayDelete(newState.heap, workObjId);
         const foldedDyn = newState.dynIdx ? D.invalidateDynIdxForObj(newState.dynIdx, workObjId) : null;
-        newState = D.deriveState(newState, { heap: foldedHeap, dynIdx: foldedDyn });
+        const foldedDense = newState.denseRel
+          ? D.invalidateDenseRelForHeap(newState.denseRel, newState.heap, foldedHeap)
+          : null;
+        newState = D.deriveState(newState, { heap: foldedHeap, dynIdx: foldedDyn, denseRel: foldedDense });
+        let resultHasWorkObj = false;
+        if (resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === workObjId) {
+          resultHasWorkObj = true;
+        } else if (resultVal && resultVal.kind === D.V.DISJUNCT && Array.isArray(resultVal.variants)) {
+          for (let vi = 0; vi < resultVal.variants.length; vi++) {
+            const v = resultVal.variants[vi];
+            if (v && v.kind === D.V.OBJECT && v.objId === workObjId) {
+              resultHasWorkObj = true;
+              break;
+            }
+          }
+        }
+        let targetObjId = objId;
+        let promotedToRecency = false;
+        // Balakrishnan & Reps (2006) function-scoped recency promotion for `new`:
+        // when the constructed `#init` instance did not escape during construction
+        // and is returned directly, promote it to a singleton `objId + '#r'` cell
+        // registered in `ctx.frame.recencyAllocs` (matching `alloc.js` / `cells.js`)
+        // so post-construction mutations in the caller (or enclosing caller via
+        // `foldRecencyAllocs` return-hoisting) remain strong updates until exit.
+        if (builtCell && !builtCell.isSummary && resultHasWorkObj &&
+            ctx && ctx.frame && ctx.frame.recencyPreHeap &&
+            !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:') &&
+            objId.indexOf('#r') === -1 && objId.indexOf('#init') === -1) {
+          const recentId = objId + '#r';
+          const rawCurHeap = D.overlayWithoutReadLog(newState.heap);
+          if (!(ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId))) {
+            if (!D.overlayGetRaw(ctx.frame.recencyPreHeap, recentId) &&
+                !D.overlayGetRaw(rawCurHeap, recentId)) {
+              targetObjId = recentId;
+              promotedToRecency = true;
+              if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+              ctx.frame.recencyAllocs.set(recentId, objId);
+              if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+              ctx.frame.recencyCleanHeaps.set(recentId, D.overlayFreeze(rawCurHeap));
+            } else if (D.overlayGetRaw(rawCurHeap, recentId) &&
+                !valueMentionsObjId(resultVal, recentId) &&
+                (!anyThrownVal || !valueMentionsObjId(anyThrownVal, recentId))) {
+              const rolled = tryRolloverRecencyId(ctx, newState, recentId, objId, excludeReg, instr);
+              if (rolled) {
+                newState = rolled;
+                targetObjId = recentId;
+                promotedToRecency = true;
+                if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+                ctx.frame.recencyAllocs.set(recentId, objId);
+              }
+            }
+          }
+        }
         if (builtCell) {
-          const summaryBuilt = builtCell.isSummary
-            ? builtCell
-            : Object.freeze(Object.assign({}, builtCell, { isSummary: true }));
-          const foldedCell = curOrigCell
-            ? D.joinObject(curOrigCell, summaryBuilt, null, null, { typeDB: ctx.typeDB }, D.join)
-            : summaryBuilt;
-          newState = replaceHeapCell(newState, objId, foldedCell, false);
+          if (promotedToRecency) {
+            newState = replaceHeapCell(newState, targetObjId, builtCell, false);
+          } else {
+            const curOrigCell = D.overlayGet(newState.heap, objId);
+            const summaryBuilt = builtCell.isSummary
+              ? builtCell
+              : Object.freeze(Object.assign({}, builtCell, { isSummary: true }));
+            const foldedCell = curOrigCell
+              ? D.joinObject(curOrigCell, summaryBuilt, null, null, { typeDB: ctx.typeDB }, D.join)
+              : summaryBuilt;
+            newState = replaceHeapCell(newState, objId, foldedCell, false);
+          }
         }
         const rewriteFreshRef = (v) => {
           if (!v || v.kind !== D.V.OBJECT || v.objId !== workObjId) return v;
-          let r = D.objectRef(objId, v.typeName || typeName, v.provenance || loc, v.labels);
+          let r = D.objectRef(targetObjId, v.typeName || typeName, v.provenance || loc, v.labels);
           if (v.assumptionIds && v.assumptionIds.length > 0) r = D.withAssumptionIds(r, v.assumptionIds);
           if (v.refinedProps) r = Object.freeze(Object.assign({}, r, { refinedProps: v.refinedProps }));
           return r;

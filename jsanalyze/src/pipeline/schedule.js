@@ -154,26 +154,29 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
     for (let i = 0; i < callbacks.length; i++) {
       const cb = callbacks[i];
       if (!cb) continue;
-      if (cb.resolvedCaptures) {
-        for (let j = 0; j < cb.resolvedCaptures.length; j++) {
-          const rc = cb.resolvedCaptures[j];
-          if (!rc) continue;
-          pushVal(rc.value);
-          if (rc.envCellId && !reachable.has(rc.envCellId)) {
-            reachable.add(rc.envCellId);
-            const ecell = D.overlayGet(heap, rc.envCellId);
-            if (ecell) D.forEachCellValue(ecell, pushVal);
-          }
-          if (rc.envCellIds && rc.envCellIds.size > 0) {
-            for (const eid of rc.envCellIds) {
-              if (eid && !reachable.has(eid)) {
-                reachable.add(eid);
-                const ecell = D.overlayGet(heap, eid);
-                if (ecell) D.forEachCellValue(ecell, pushVal);
-              }
+      const scanCbCapture = (rc) => {
+        if (!rc) return;
+        pushVal(rc.value);
+        if (rc.envCellId && !reachable.has(rc.envCellId)) {
+          reachable.add(rc.envCellId);
+          const ecell = D.overlayGet(heap, rc.envCellId);
+          if (ecell) D.forEachCellValue(ecell, pushVal);
+        }
+        if (rc.envCellIds && rc.envCellIds.size > 0) {
+          for (const eid of rc.envCellIds) {
+            if (eid && !reachable.has(eid)) {
+              reachable.add(eid);
+              const ecell = D.overlayGet(heap, eid);
+              if (ecell) D.forEachCellValue(ecell, pushVal);
             }
           }
         }
+      };
+      if (cb.resolvedCaptures) {
+        for (let j = 0; j < cb.resolvedCaptures.length; j++) scanCbCapture(cb.resolvedCaptures[j]);
+      }
+      if (cb.rawCaptures) {
+        for (let j = 0; j < cb.rawCaptures.length; j++) scanCbCapture(cb.rawCaptures[j]);
       }
       if (cb.firstParamValue) pushVal(cb.firstParamValue);
       if (cb.extraArgs) {
@@ -258,10 +261,15 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
     if (v.rejectionValue) pushVal(v.rejectionValue);
     // A bound function keeps its target, `this` and leading arguments alive.
     if (v.boundCall) {
+      pushVal(v.boundCall.callee);
       pushVal(v.boundCall.target);
       pushVal(v.boundCall.thisArg);
+      pushVal(v.boundCall.boundThis);
       if (v.boundCall.args) {
         for (let i = 0; i < v.boundCall.args.length; i++) pushVal(v.boundCall.args[i]);
+      }
+      if (v.boundCall.boundArgs) {
+        for (let i = 0; i < v.boundCall.boundArgs.length; i++) pushVal(v.boundCall.boundArgs[i]);
       }
     }
     if (v.refinedProps) {

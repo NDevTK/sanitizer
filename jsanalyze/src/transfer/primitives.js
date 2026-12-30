@@ -1520,11 +1520,18 @@ function extractObjIdTag(oid, marker) {
   return end === -1 ? clean.slice(start) : clean.slice(start, end);
 }
 
-// Returns false when `objId` carries a 1-object-sensitivity (`@t:`) or
-// 1-closure-env-sensitivity (`@e:`) owner tag that proves `frame` is a
-// disjoint instance and cannot allocate `objId` directly.
+// Returns false when `objId` carries a call-site (`@c`), 1-object-sensitivity
+// (`@t:`), or 1-closure-env-sensitivity (`@e:`) tag that proves `frame` is a
+// disjoint activation and cannot allocate `objId` directly.
 function frameMatchesAllocObjId(frame, objId) {
   if (!frame || typeof objId !== 'string') return true;
+  const bidCs = extractObjIdTag(objId, '@c');
+  if (bidCs !== null) {
+    const fCs = (frame.callSiteId != null && !String(frame.callSiteId).startsWith('cb:'))
+      ? String(frame.callSiteId)
+      : null;
+    if (fCs !== bidCs) return false;
+  }
   const bidOwner = extractObjIdTag(objId, '@t:');
   if (bidOwner !== null && frameOwnerTag(frame) !== bidOwner) return false;
   const bidEnv = extractObjIdTag(objId, '@e:');

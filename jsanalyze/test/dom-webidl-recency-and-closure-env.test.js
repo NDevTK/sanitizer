@@ -340,6 +340,119 @@ const tests = [
         'walk(c2) should structurally reuse walk(c1) despite recursive taintReachChecks, got ' + JSON.stringify(walkHot && walkHot.hitKinds));
     },
   },
+  {
+    name: 'Constructor #r recency promotion, @c reentry disambiguation, and per-slot envSnapshot pruning preserve exact headers across multi-pass callback fixpoints',
+    async fn() {
+      const html = `<!doctype html><html><body>
+        <button id="send">Send</button>
+        <div id="out"></div>
+        <script>
+          function isPlain(v) {
+            return v && typeof v === 'object' && !Array.isArray(v);
+          }
+          function forEachObj(obj, fn) {
+            var ks = Object.keys(obj);
+            for (var i = 0; i < ks.length; i++) fn(obj[ks[i]], ks[i]);
+          }
+          function deepMerge() {
+            var out = {};
+            function assign(val, key) {
+              if (isPlain(out[key]) && isPlain(val)) out[key] = deepMerge(out[key], val);
+              else if (isPlain(val)) out[key] = deepMerge({}, val);
+              else out[key] = val;
+            }
+            for (var i = 0; i < arguments.length; i++) {
+              if (arguments[i]) forEachObj(arguments[i], assign);
+            }
+            return out;
+          }
+          function Bag(init) {
+            if (init) this.set(init);
+          }
+          Bag.prototype.set = function (k, v, rewrite) {
+            var self = this;
+            function setOne(val, name, rw) {
+              if (self[name] === undefined || rw === true) self[name] = val;
+            }
+            if (isPlain(k)) {
+              forEachObj(k, function (val, name) { setOne(val, name, v); });
+            } else {
+              setOne(v, k, rewrite);
+            }
+            return this;
+          };
+          Bag.from = function (a, b) {
+            var inst = new Bag(a);
+            if (b) inst.set(b);
+            return inst;
+          };
+          var defaults = { headers: { common: { Accept: 'application/json' }, post: { 'Content-Type': undefined } } };
+          function dispatch(cfg) {
+            var h = cfg.headers;
+            var merged = deepMerge(h.common, h.post);
+            ['common', 'post'].forEach(function (k) { delete h[k]; });
+            cfg.headers = Bag.from(merged, h);
+            cfg.headers.set('Content-Type', 'application/json', false);
+            cfg.headers.set('Content-Type', 'application/x-www-form-urlencoded', false);
+            var xhr = new XMLHttpRequest();
+            xhr.open('POST', 'https://api.example.com/item');
+            forEachObj(cfg.headers, function (val, k) {
+              xhr.setRequestHeader(k, val);
+            });
+            xhr.send(JSON.stringify(cfg.data));
+            return Promise.resolve({ cfg: cfg, html: location.hash });
+          }
+          document.getElementById('send').addEventListener('click', function () {
+            var cfg = {
+              headers: deepMerge(defaults.headers, { 'X-Client': 'demo' }),
+              data: { ok: true },
+            };
+            dispatch(cfg).then(function (res) {
+              document.getElementById('out').innerHTML = res.html;
+            });
+          });
+        </script>
+      </body></html>`;
+      const trace = await api.analyze({ 'index.html': html });
+      assert(trace.partial === false, 'multi-pass constructor + merge + promise callback must converge full');
+      assert(trace.taintFlows.length === 1, 'expected 1 taint flow from location.hash via Promise.then, got ' + trace.taintFlows.length);
+      const reqs = api.security.fetchTrace.fromTrace(trace);
+      assert(reqs.length === 1, 'expected 1 XHR request, got ' + reqs.length);
+      assert(reqs[0].headers['Content-Type'] === 'application/json',
+        'Content-Type must stay exact application/json without fallback leak, got ' + JSON.stringify(reqs[0].headers));
+      assert(reqs[0].headers['Accept'] === 'application/json',
+        'Accept header must stay exact, got ' + JSON.stringify(reqs[0].headers));
+      assert(reqs[0].headers['X-Client'] === 'demo',
+        'X-Client header must stay exact, got ' + JSON.stringify(reqs[0].headers));
+      assert(reqs[0].body === '{"ok":true}',
+        'body must stay exact JSON, got ' + JSON.stringify(reqs[0].body));
+    },
+  },
+  {
+    name: 'Per-slot dead envSnapshot pruning and schedule.js rawCaptures root retention preserve post-registration mutations for escaping Promise and DOM callbacks',
+    async fn() {
+      const code = `
+        function run() {
+          var tmp = { a: 1 };
+          ['a'].forEach(function (k) { delete tmp[k]; });
+          var payload = 'safe';
+          var p = Promise.resolve().then(function () {
+            document.getElementById('out1').innerHTML = payload;
+          });
+          document.getElementById('btn').addEventListener('click', function () {
+            document.getElementById('out2').innerHTML = payload;
+          });
+          payload = location.hash;
+          return p;
+        }
+        run();
+      `;
+      const trace = await api.analyze(code, { platform: 'browser' });
+      assert(trace.partial === false, 'per-slot envSnapshot soundness test must converge full');
+      assert(trace.taintFlows.length === 2,
+        'both escaping .then and click callbacks must observe post-registration mutation to payload, got ' + trace.taintFlows.length);
+    },
+  },
 ];
 
 module.exports = { tests };
