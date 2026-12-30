@@ -78,11 +78,29 @@ function createEvalOps(deps) {
       }
       if (!instr.isPrivateIn && right && right.kind === D.V.OBJECT && right.objId) {
         const rCell = D.overlayGetStruct(state.heap, right.objId);
-        if (rCell && rCell.kind === 'Proxy') {
-          D.overlayGet(state.heap, right.objId);
+        let proxyObj = (rCell && rCell.kind === 'Proxy') ? right : null;
+        if (!proxyObj && rCell) {
+          const ownRes = evalObjectHasKey(state, right, left, false, loc, ctx.typeDB, ctx, instr.left);
+          if (!(ownRes && ownRes.kind === D.V.CONCRETE && ownRes.value === true)) {
+            const pSeen = new Set([right.objId]);
+            let curP = rCell;
+            for (let hop = 0; hop < 8 && curP; hop++) {
+              const pList = D.cellProtos(curP);
+              if (pList.length !== 1 || !pList[0] || pSeen.has(pList[0])) break;
+              const pid = pList[0];
+              pSeen.add(pid);
+              const pc = D.overlayGetStruct(state.heap, pid);
+              if (!pc) break;
+              if (pc.kind === 'Proxy') { proxyObj = D.objectRef(pid, 'Object', loc); break; }
+              curP = pc;
+            }
+          }
+        }
+        if (proxyObj) {
+          D.overlayGet(state.heap, proxyObj.objId);
           return (async () => {
             let curSt = state;
-            let curRight = right;
+            let curRight = proxyObj;
             const chain = resolveProxyChain(curSt, curRight, 'has');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
               curSt = markDefiniteThrow(ctx, curSt, D.opaque([], 'TypeError', loc), loc);

@@ -379,6 +379,11 @@ const ES_CORE_TYPEDB = {
         find:    {},
       },
     },
+    ArrayIterator:        { extends: 'Iterator', methods: { next: { returnType: 'Object' } } },
+    MapIterator:          { extends: 'Iterator', methods: { next: { returnType: 'Object' } } },
+    SetIterator:          { extends: 'Iterator', methods: { next: { returnType: 'Object' } } },
+    StringIterator:       { extends: 'Iterator', methods: { next: { returnType: 'Object' } } },
+    RegExpStringIterator: { extends: 'Iterator', methods: { next: { returnType: 'Object' } } },
     AsyncIterator: { extends: 'Object' },
     Generator: {
       extends: 'Iterator',

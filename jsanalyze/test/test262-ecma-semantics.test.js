@@ -342,6 +342,90 @@ const tests = [
       assertEqual(trace.taintFlows.length, 0, 'TypedArray, ArrayBuffer, WeakSet, FinalizationRegistry, and Reflect.construct checks must throw per ECMA-262');
     },
   },
+  {
+    name: 'ECMA-262 §10.4.4 / §27.1 / §27.5 / §27.6: Arguments[Symbol.iterator] configurability, concrete Iterator prototypes & .next brand/length, RegExp[Symbol.matchAll], AsyncIteratorPrototype[Symbol.asyncIterator], Generator/AsyncGenerator prototype chains',
+    async fn() {
+      const code = `
+        var ok = true;
+        (function () {
+          var d = Object.getOwnPropertyDescriptor(arguments, Symbol.iterator);
+          if (!d || d.value !== [][Symbol.iterator] || d.writable !== true ||
+              d.enumerable !== false || d.configurable !== true) ok = false;
+          if (!delete arguments[Symbol.iterator] || arguments.hasOwnProperty(Symbol.iterator)) ok = false;
+        })();
+        var siProto = Object.getPrototypeOf(new String()[Symbol.iterator]());
+        var siNextLen = Object.getOwnPropertyDescriptor(siProto.next, "length");
+        if (siProto[Symbol.toStringTag] !== "String Iterator" || !siNextLen || siNextLen.value !== 0 || siNextLen.writable !== false) ok = false;
+        var riProto = Object.getPrototypeOf(/./[Symbol.matchAll](""));
+        if (riProto[Symbol.toStringTag] !== "RegExp String Iterator") ok = false;
+        var map = new Map();
+        var mapIter = map.values();
+        var badBrand = false;
+        try { mapIter.next.call(map); } catch (e) { badBrand = e instanceof TypeError; }
+        if (!badBrand) ok = false;
+        var gProto = Object.getPrototypeOf(Object.getPrototypeOf(function* () {}()));
+        var agProto = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}()));
+        async function* agen() {}
+        var aiProto = Object.getPrototypeOf(Object.getPrototypeOf(agen.prototype));
+        var getAI = aiProto[Symbol.asyncIterator];
+        var box = {};
+        var tpDesc = Object.getOwnPropertyDescriptor(Symbol.prototype[Symbol.toPrimitive], "length");
+        if (gProto[Symbol.toStringTag] !== "Generator" ||
+            agProto[Symbol.toStringTag] !== "AsyncGenerator" ||
+            getAI.length !== 0 || getAI.call(box) !== box ||
+            !tpDesc || tpDesc.value !== 1 || tpDesc.writable !== false) ok = false;
+        var gen = (function* () {})();
+        var genThrew = false;
+        try { gen.throw(new RangeError("boom")); } catch (e) { genThrew = e instanceof RangeError; }
+        if (!genThrew) ok = false;
+        if (!ok) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'Arguments, Iterator, AsyncIterator, Generator, RegExp[Symbol.matchAll], and Symbol[Symbol.toPrimitive] semantics must match ECMA-262');
+    },
+  },
+  {
+    name: 'ECMA-262 §10.2.4 / §10.5.8 / §13.3 / §15.7: restricted arrow .caller/.arguments, derived ctor returning null, Proxy [[Get]] invariant & proto-chain has trap, and block-local let/const TDZ closure',
+    async fn() {
+      const code = `
+        var t1 = false, t2 = false, t3 = false, t4 = false, t5 = false, t6 = false, t7 = false;
+        var arrowFn = () => {};
+        try { arrowFn.caller; } catch (e) { t1 = e instanceof TypeError; }
+        try { arrowFn.arguments = {}; } catch (e) { t2 = e instanceof TypeError; }
+        class Base {}
+        class Derived extends Base { constructor() { super(); return null; } }
+        try { new Derived(); } catch (e) { t3 = e instanceof TypeError; }
+        var target = {};
+        Object.defineProperty(target, "x", { value: 1, writable: false, configurable: false });
+        var p = new Proxy(target, { get: function () { return 2; } });
+        try { p.x; } catch (e) { t4 = e instanceof TypeError; }
+        var hasCalled = false;
+        var hp = new Proxy({}, { has: function () { hasCalled = true; return true; } });
+        var child = Object.create(hp);
+        t5 = ("k" in child) && hasCalled;
+        try {
+          {
+            let f = () => v;
+            f();
+            let v = 1;
+          }
+        } catch (e) {
+          t6 = e instanceof ReferenceError;
+        }
+        function CustomErr() {}
+        var reIter = /./[Symbol.matchAll]("");
+        RegExp.prototype.exec = function () { throw new CustomErr(); };
+        try { reIter.next(); } catch (e) { t7 = e instanceof CustomErr; }
+        if (!t1 || !t2 || !t3 || !t4 || !t5 || !t6 || !t7) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'Arrow restricted props, derived ctor null return, Proxy invariants/proto-has, TDZ closures, and custom RegExp.prototype.exec must match ECMA-262');
+    },
+  },
 ];
 
 module.exports = { tests };

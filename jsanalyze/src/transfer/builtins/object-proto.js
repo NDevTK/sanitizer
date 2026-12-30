@@ -331,6 +331,20 @@ function createObjectProtoMeta(deps, descHelpers) {
                 const tn = c.typeName || v.typeName || 'Uint8Array';
                 return D.objectRef('builtin:' + tn + '.prototype', tn, loc);
               }
+              if (c && c.kind === 'Iterator') {
+                const tn = c.typeName || v.typeName || 'Iterator';
+                return D.objectRef('builtin:' + tn + '.prototype', tn, loc);
+              }
+              if (c && c.kind === 'Generator') {
+                const gt = c.typeName === 'AsyncGenerator' ? 'AsyncGenerator' : 'Generator';
+                return D.objectRef('builtin:' + gt + '.prototype', gt, loc);
+              }
+              if (v.typeName === 'GeneratorProto' || (c && c.typeName === 'GeneratorProto')) {
+                return D.objectRef('builtin:Generator.prototype', 'Generator', loc);
+              }
+              if (v.typeName === 'AsyncGeneratorProto' || (c && c.typeName === 'AsyncGeneratorProto')) {
+                return D.objectRef('builtin:AsyncGenerator.prototype', 'AsyncGenerator', loc);
+              }
               if (c && (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'WeakMap' || c.kind === 'WeakSet' ||
                   c.kind === 'Date' || c.kind === 'RegExp' || c.kind === 'ArrayBuffer' ||
                   c.kind === 'SharedArrayBuffer' || c.kind === 'DataView' || c.kind === 'Promise')) {
@@ -1108,6 +1122,31 @@ function createObjectProtoMeta(deps, descHelpers) {
               }
             }
           }
+          if (arg && arg.kind === D.V.BOUND_METHOD && !isSymKey && keyCands.length === 1 && keyCands[0] === 'length') {
+            let exactBmLen = null;
+            if ((arg.methodName === 'next' && typeof arg.ownerType === 'string' && arg.ownerType.endsWith('Iterator')) ||
+                (arg.ownerType === 'AsyncIterator' && arg.methodName === '@@asyncIterator') ||
+                (arg.ownerType === 'Iterator' && arg.methodName === '@@iterator')) {
+              exactBmLen = 0;
+            } else if ((arg.ownerType === 'Generator' && arg.methodName === 'next') ||
+                (arg.ownerType === 'Symbol' && arg.methodName === '@@toPrimitive') ||
+                (arg.ownerType === 'RegExp' && arg.methodName === '@@matchAll')) {
+              exactBmLen = 1;
+            }
+            if (exactBmLen !== null) {
+              const dId = siteObjId(ctx, state, instr, 'gopdbml');
+              const df = Object.create(null);
+              df.value = D.withFormula(D.concrete(exactBmLen, 'number', loc), SMT.mkConst(exactBmLen));
+              df.writable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              df.enumerable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              df.configurable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              const dCell = Object.freeze({
+                kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+              });
+              state = replaceHeapCell(state, dId, dCell, false);
+              return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
+            }
+          }
           // ECMA-262 §20.1.2.8 & §B.2.2.1: own properties written onto materialized
           // `dom:global:<Name>` cells and built-in descriptors on built-in prototypes
           // (`Function.prototype.call`, `Array.prototype.slice`,
@@ -1248,6 +1287,15 @@ function createObjectProtoMeta(deps, descHelpers) {
                   if (itSpec) {
                     return mkDataDesc(D.boundMethod(itSpec.ownerType, itSpec.methodName, loc), true, false, true, 'gopdsi');
                   }
+                }
+                if (ks === 'toPrimitive' && ptName === 'Symbol') {
+                  return mkDataDesc(D.boundMethod('Symbol', '@@toPrimitive', loc), false, false, true, 'gopdtp');
+                }
+                if (ks === 'asyncIterator' && ptName === 'AsyncIterator') {
+                  return mkDataDesc(D.boundMethod('AsyncIterator', '@@asyncIterator', loc), true, false, true, 'gopdai');
+                }
+                if (ks === 'matchAll' && ptName === 'RegExp') {
+                  return mkDataDesc(D.boundMethod('RegExp', '@@matchAll', loc), true, false, true, 'gopdma');
                 }
               } else {
                 if (ks === 'toStringTag' && hasOwn(GLOBAL_TO_STRING_TAG, arg.typeName)) {

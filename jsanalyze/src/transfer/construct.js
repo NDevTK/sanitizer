@@ -816,6 +816,20 @@ function createConstruct(deps) {
     newState = chainRes.state;
     const { lastExitState, lastExitVariants, lastShapeSplitCells, effCtorReturn, anyThrownVal } = chainRes;
 
+    // ECMA-262 §10.2.2 Step 13: a derived class constructor returning a
+    // non-object, non-undefined value (e.g. `return null;`) throws TypeError.
+    const isDerivedClassCtor = !!(ctorClassInfo && (
+      ctorClassInfo.cells.length > 1 || builtinBaseCtor ||
+      (ctorClassInfo.baseTail && ctorClassInfo.baseTail.kind !== D.V.BOTTOM &&
+        !(ctorClassInfo.baseTail.kind === D.V.CONCRETE && ctorClassInfo.baseTail.value == null))
+    ));
+    if (isDerivedClassCtor && effCtorReturn && effCtorReturn.hasNonUndefPrimRet) {
+      if (!effCtorReturn.nonPrimRet && !effCtorReturn.hasUndefRet) {
+        newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+        return { state: newState, value: D.bottom() };
+      }
+      newState = markMayThrow(newState);
+    }
     // JS `new` semantics: if the constructor explicitly returns a
     // non-primitive object / closure, that return value replaces `this`.
     let resultVal = thisRef;

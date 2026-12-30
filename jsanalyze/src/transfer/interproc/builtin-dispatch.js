@@ -96,10 +96,19 @@ function createBuiltinDispatch(deps, hooks) {
       if (c.kind === 'ArrayBuffer') return c.typeName === 'SharedArrayBuffer' ? 'SharedArrayBuffer' : 'ArrayBuffer';
       if (c.kind === 'DataView') return 'DataView';
       if (c.kind === 'Arguments') return 'Arguments';
+      if (c.kind === 'Iterator') {
+        const itName = c.typeName || target.typeName || 'Iterator';
+        if (itName === 'ArrayIterator') return 'Array Iterator';
+        if (itName === 'MapIterator') return 'Map Iterator';
+        if (itName === 'SetIterator') return 'Set Iterator';
+        if (itName === 'StringIterator') return 'String Iterator';
+        if (itName === 'RegExpStringIterator') return 'RegExp String Iterator';
+        return 'Iterator';
+      }
       if (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error' ||
           c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean' ||
           c.kind === 'WeakMap' || c.kind === 'WeakSet' || c.kind === 'WeakRef' ||
-          c.kind === 'Generator' || c.kind === 'Iterator' || c.kind === 'URL' || c.kind === 'URLSearchParams' ||
+          c.kind === 'Generator' || c.kind === 'URL' || c.kind === 'URLSearchParams' ||
           c.kind === 'Headers' || c.kind === 'FormData' || c.kind === 'Request' ||
           c.kind === 'Response' || c.kind === 'AbortController' || c.kind === 'AbortSignal' ||
           c.kind === 'MessagePort' || c.kind === 'BroadcastChannel' || c.kind === 'TrustedTypePolicy') {
@@ -369,6 +378,23 @@ function createBuiltinDispatch(deps, hooks) {
       const res = applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
       if (res && typeof res.then === 'function') return res.then(r => r || null);
       return res || null;
+    }
+    if ((effCallee.ownerType === 'AsyncIterator' && effCallee.methodName === '@@asyncIterator') ||
+        (effCallee.ownerType === 'Iterator' && effCallee.methodName === '@@iterator')) {
+      return { state, value: effThis || D.concrete(undefined, undefined, loc) };
+    }
+    if (effCallee.ownerType === 'RegExp' && effCallee.methodName === '@@matchAll') {
+      const maInstr = {
+        _id: instr._id,
+        calleeName: null,
+        methodName: '@@matchAll',
+        thisArg: null,
+        args: [],
+        spreadAt: null,
+      };
+      const maRes = applyBuiltinMethodCall(ctx, state, maInstr, effThis, effArgs, loc, effCallee);
+      if (maRes && typeof maRes.then === 'function') return maRes.then(r => r || null);
+      return maRes || null;
     }
     if (effCallee.ownerType === 'Function' && effCallee.methodName === 'toString') {
       const target = unwrapPromiseValue(effThis);
@@ -885,6 +911,33 @@ function createBuiltinDispatch(deps, hooks) {
             });
           }
           if (vRes) return attachMayThrow(vRes);
+        }
+      }
+      if (effCallee.methodName === 'next' && (
+          effCallee.ownerType === 'MapIterator' || effCallee.ownerType === 'SetIterator' ||
+          effCallee.ownerType === 'ArrayIterator' || effCallee.ownerType === 'StringIterator' ||
+          effCallee.ownerType === 'RegExpStringIterator' || effCallee.ownerType === 'Generator')) {
+        const expBrand = effCallee.ownerType;
+        const recvVars = D.disjunctVariants(dispatchThis);
+        const isBadIterBrand = (rv) => {
+          if (!rv || rv.kind === D.V.BOTTOM) return true;
+          if (rv.kind === D.V.CONCRETE || rv.kind === D.V.INTERVAL || rv.kind === D.V.STR_PATTERN ||
+              rv.kind === D.V.CLOSURE || rv.kind === D.V.BOUND_METHOD) return true;
+          if (rv.kind === D.V.OBJECT && rv.objId) {
+            const rc = D.overlayGetStruct(state.heap, rv.objId);
+            if (!rc) return false;
+            if (expBrand === 'Generator') return rc.kind !== 'Generator';
+            if (rc.kind !== 'Iterator') return true;
+            if (rc.typeName && rc.typeName !== 'Iterator' && rc.typeName !== expBrand) return true;
+            return false;
+          }
+          if (rv.kind === D.V.OPAQUE && rv.typeName && rv.typeName !== 'Object' && rv.typeName !== 'Iterator' && rv.typeName !== expBrand) {
+            return true;
+          }
+          return false;
+        };
+        if (recvVars.length > 0 && recvVars.every(isBadIterBrand)) {
+          return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
       }
       const bmRes = applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);

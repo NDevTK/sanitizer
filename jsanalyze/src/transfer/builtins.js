@@ -50,7 +50,7 @@ const ARRAY_ITER_METHODS = D.freezeSet([
 ]);
 
 const STRING_REGEXP_METHODS = D.freezeSet([
-  'at', 'charAt', 'charCodeAt', 'codePointAt', 'concat', 'endsWith',
+  '@@matchAll', 'at', 'charAt', 'charCodeAt', 'codePointAt', 'concat', 'endsWith',
   'exec', 'includes', 'indexOf', 'lastIndexOf', 'match', 'matchAll',
   'normalize', 'padEnd', 'padStart', 'raw', 'repeat', 'replace',
   'replaceAll', 'search', 'slice', 'split', 'startsWith', 'substr',

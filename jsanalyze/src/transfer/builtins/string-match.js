@@ -388,7 +388,26 @@ function createStringMatchBuiltins(deps, helpers) {
       return { pattern: src.pattern, flags: src.flags, value: tgt.value, objId: tgt.objId, cell: tgt.cell };
     };
 
-    const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
+    const tvReInfo = (m === 'exec' || m === '@@matchAll') ? regexInfoOf(tv) : null;
+
+    if (m === '@@matchAll' && !tvReInfo) {
+      if ((tv.kind === D.V.CONCRETE && !(tv.value && typeof tv.value === 'object')) ||
+          tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN ||
+          (tv.kind === D.V.OPAQUE && (tv.typeName === 'String' || tv.typeName === 'Number' ||
+            tv.typeName === 'Boolean' || tv.typeName === 'BigInt' || tv.typeName === 'Symbol'))) {
+        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      const strLabels = (strArg && strArg.labels) || D.EMPTY_LABELS;
+      const chainIds = (strArg && strArg.assumptionIds) ? strArg.assumptionIds.slice() : [];
+      let fullVal = D.opaque(chainIds, 'String', loc, strLabels);
+      if (strLabels.size > 0) fullVal = D.withSanitizedFor(fullVal, TF.propagate('substring', TF.factsOfValue(strArg)));
+      const arr = allocArrayFromValues(ctx, state, instr, 'hrma', [fullVal], null, loc);
+      state = arr.state;
+      state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+      state = writeHeapField(state, arr.ref.objId, 'input', strArg || D.opaque([], 'String', loc));
+      return allocRegExpIterator(ctx, state, instr, 'rmallu', [arr.ref], false, loc);
+    }
 
     if (m === 'exec' && !tvReInfo &&
         (collectRegExpHeapCells(state, tv) || (tv.kind === D.V.OPAQUE && tv.typeName === 'RegExp'))) {
@@ -549,14 +568,14 @@ function createStringMatchBuiltins(deps, helpers) {
     }
 
     if (((m === 'match' || m === 'matchAll') && isMatchStringRecv) ||
-        (m === 'exec' && tvReInfo !== null)) {
+        ((m === 'exec' || m === '@@matchAll') && tvReInfo !== null)) {
       const strVal = (m === 'match' || m === 'matchAll') ? tv : unwrapPromiseValue(effectiveArgs[0]);
       const reTargetVal = (m === 'match' || m === 'matchAll') ? unwrapPromiseValue(effectiveArgs[0]) : tv;
       const reInfo = (m === 'match' || m === 'matchAll') ? regexInfoOf(reTargetVal) : tvReInfo;
       const rePattern = reInfo ? reInfo.pattern : null;
       const reFlags = reInfo ? reInfo.flags : '';
-      const isMatchAll = m === 'matchAll';
-      if (isMatchAll && reInfo && reFlags.indexOf('g') === -1) {
+      const isMatchAll = m === 'matchAll' || m === '@@matchAll';
+      if (m === 'matchAll' && reInfo && reFlags.indexOf('g') === -1) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
       if (m === 'exec' && tvReInfo !== null && !tvReInfo.objId &&
@@ -674,7 +693,7 @@ function createStringMatchBuiltins(deps, helpers) {
         return { state, value: arr.ref };
       };
       // (b) Concrete folding when string & RegExp are both concrete.
-      if (isMatchAll && reNative && reNative.global) {
+      if (isMatchAll && reNative && (reNative.global || m === '@@matchAll')) {
         let matchAllStartIdx = 0;
         let matchAllWidened = reLastIndexMutated;
         if (!matchAllWidened && reInfo && reInfo.objId && reInfo.cell) {
@@ -702,7 +721,13 @@ function createStringMatchBuiltins(deps, helpers) {
         // ECMA-262 §22.2.5.8: matchAll clones the RegExp starting at current
         // `lastIndex` and does not mutate the original RegExp's `lastIndex`.
         reNative.lastIndex = matchAllStartIdx;
-        const matches = Array.from(strVal.value.matchAll(reNative));
+        let matches;
+        if (reNative.global) {
+          matches = Array.from(strVal.value.matchAll(reNative));
+        } else {
+          const one = reNative.exec(strVal.value);
+          matches = one ? [one] : [];
+        }
         reNative.lastIndex = 0;
         const matchRefs = [];
         for (let mi = 0; mi < matches.length; mi++) {

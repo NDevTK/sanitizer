@@ -1505,6 +1505,18 @@ function createSetProp(deps, hooks) {
         }
       } else if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
         const cell = D.overlayGetField(newState.heap, variant.fnCell, propName);
+        if (!defineOwnOnly && (propName === 'caller' || propName === 'arguments') &&
+            !(cell && cell.fields && hasOwn(cell.fields, propName))) {
+          const rFn = (variant.kind === D.V.CLOSURE && variant.functionId && ctx && ctx.module)
+            ? getFunctionById(ctx.module, variant.functionId) : null;
+          if (variant.boundCall || (rFn && (rFn.isArrow || rFn._strict || rFn.isAsync || rFn.isGenerator || rFn.isMethod))) {
+            if (variants.length === 1 && !useWeak) {
+              return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+            }
+            newState = markMayThrow(newState);
+            continue;
+          }
+        }
         if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
           if (cell && (cell.frozen || cell.nonExtensible)) {
             newState = markMayThrow(newState);

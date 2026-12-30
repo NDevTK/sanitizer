@@ -46,6 +46,11 @@ function createObjectDescriptors(deps) {
       case 'builtin:AsyncGeneratorFunction.prototype':
         return 'builtin:Function.prototype';
       case 'builtin:Generator.prototype':
+      case 'builtin:ArrayIterator.prototype':
+      case 'builtin:MapIterator.prototype':
+      case 'builtin:SetIterator.prototype':
+      case 'builtin:StringIterator.prototype':
+      case 'builtin:RegExpStringIterator.prototype':
         return 'builtin:Iterator.prototype';
       case 'builtin:AsyncGenerator.prototype':
         return 'builtin:AsyncIterator.prototype';

@@ -1391,7 +1391,7 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
     if (m === 'replace' || m === 'replaceAll') {
       return stringReplace.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
     }
-    if (m === 'exec' || m === 'test' || m === 'match' || m === 'matchAll' || m === 'search' || m === 'raw') {
+    if (m === 'exec' || m === 'test' || m === 'match' || m === 'matchAll' || m === '@@matchAll' || m === 'search' || m === 'raw') {
       return stringMatch.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
     }
     return null;

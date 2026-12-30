@@ -602,12 +602,12 @@ function createStringRegexpHelpers(deps) {
       kind: 'Iterator',
       fields: Object.freeze(Object.create(null)),
       meta: Object.freeze(itMeta),
-      typeName: 'Iterator',
+      typeName: 'RegExpStringIterator',
       origin: loc,
     };
     if (items.length > 0) cellObj.entries = Object.freeze(itEntries);
     state = writeHeapCell(state, itId, Object.freeze(cellObj));
-    return { state, value: D.objectRef(itId, 'Iterator', loc) };
+    return { state, value: D.objectRef(itId, 'RegExpStringIterator', loc) };
   }
 
   function attachMatchMetadata(ctx, state, instr, tag, arrRef, resMatch, strVal, loc) {

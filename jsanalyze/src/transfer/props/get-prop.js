@@ -336,6 +336,26 @@ function createGetProp(deps, hooks) {
     // Single-variant fast path: bypass `disjunctVariants` 1-element array
     // allocation on the common non-disjunct receiver case.
     if (!obj || obj.kind !== D.V.DISJUNCT) {
+      if (!instr.propKind && (instr.propName === 'caller' || instr.propName === 'arguments') && obj && obj.kind !== D.V.BOTTOM) {
+        let singleRestricted = false;
+        if (obj.kind === D.V.OBJECT && obj.objId === 'builtin:Function.prototype') {
+          singleRestricted = true;
+        } else if (obj.kind === D.V.CLOSURE || obj.boundCall) {
+          const fc = obj.fnCell ? D.overlayGetField(state.heap, obj.fnCell, instr.propName) : null;
+          if (!(fc && fc.fields && hasOwn(fc.fields, instr.propName))) {
+            if (obj.boundCall) {
+              singleRestricted = true;
+            } else {
+              const rFn = (obj.functionId && ctx && ctx.module) ? getFunctionById(ctx.module, obj.functionId) : null;
+              singleRestricted = !!(rFn && (rFn.isArrow || rFn._strict || rFn.isAsync || rFn.isGenerator || rFn.isMethod));
+            }
+          }
+        }
+        if (singleRestricted) {
+          const nextSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(nextSt, instr.dest, D.bottom());
+        }
+      }
       let singleSpecial = false;
       if (obj && obj.kind !== D.V.BOTTOM && (mayHaveAccessor || mayHaveProxy)) {
         if (mayHaveAccessor && accessorClosures(state, obj, 'get', instr.propName, propNs).length > 0) {
@@ -437,7 +457,39 @@ function createGetProp(deps, hooks) {
                   ctx, newState, instr, tr.trap, tr.handler,
                   [tr.target, trapKey, tr.proxy], loc
                 );
-                consumeSpecialCall(r, null);
+                let invViolated = false;
+                if (propNs !== 'symbol' && tr.target && tr.target.kind === D.V.OBJECT && tr.target.objId &&
+                    r && r.value && r.value.kind !== D.V.BOTTOM && !ctx.step.instrThrew && !D.isDefiniteThrow(r.state)) {
+                  const tCell = D.overlayGet(r.state.heap, tr.target.objId);
+                  if (tCell && tCell.nonConfig && tCell.nonConfig.has(instr.propName)) {
+                    const hasGetter = !!(tCell.getters && hasOwn(tCell.getters, instr.propName));
+                    const isNonWData = !!(tCell.nonWritable && tCell.nonWritable.has(instr.propName) &&
+                      tCell.fields && hasOwn(tCell.fields, instr.propName));
+                    const isSetterOnly = !hasGetter && !!(tCell.setters && hasOwn(tCell.setters, instr.propName));
+                    if (isSetterOnly) {
+                      const rvVars = D.disjunctVariants(r.value);
+                      if (rvVars.length > 0 && rvVars.every(v => v && v.kind !== D.V.BOTTOM && !(v.kind === D.V.CONCRETE && v.value === undefined) && v.kind !== D.V.OPAQUE && v.kind !== D.V.TOP)) {
+                        invViolated = true;
+                      }
+                    } else if (isNonWData) {
+                      const tv0 = tCell.fields[instr.propName];
+                      if (tv0 && tv0.kind === D.V.CONCRETE) {
+                        const rvVars = D.disjunctVariants(r.value);
+                        if (rvVars.length > 0 && rvVars.every(v => v && v.kind === D.V.CONCRETE && !Object.is(v.value, tv0.value))) {
+                          invViolated = true;
+                        }
+                      }
+                    }
+                  }
+                }
+                if (invViolated) {
+                  anyVariantThrew = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  variantThrownErr = variantThrownErr ? D.join(variantThrownErr, te, ctx.typeDB) : te;
+                  newState = markMayThrow(r.state);
+                } else {
+                  consumeSpecialCall(r, null);
+                }
               }
               for (const tv of chain.targets) {
                 const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
@@ -510,6 +562,27 @@ function createGetProp(deps, hooks) {
           if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
       })();
+    }
+    if (!instr.propKind && (instr.propName === 'caller' || instr.propName === 'arguments') && variants.length > 0) {
+      const isRestrictedFnProp = (vv) => {
+        if (!vv || vv.kind === D.V.BOTTOM) return false;
+        if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Function.prototype') return true;
+        if (vv.kind === D.V.CLOSURE || vv.boundCall) {
+          const fc = vv.fnCell ? D.overlayGetField(state.heap, vv.fnCell, instr.propName) : null;
+          if (fc && fc.fields && hasOwn(fc.fields, instr.propName)) return false;
+          if (vv.boundCall) return true;
+          const rFn = (vv.functionId && ctx && ctx.module) ? getFunctionById(ctx.module, vv.functionId) : null;
+          return !!(rFn && (rFn.isArrow || rFn._strict || rFn.isAsync || rFn.isGenerator || rFn.isMethod));
+        }
+        return false;
+      };
+      if (variants.every(isRestrictedFnProp)) {
+        const nextSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return D.setReg(nextSt, instr.dest, D.bottom());
+      }
+      if (variants.some(isRestrictedFnProp)) {
+        state = markMayThrow(state);
+      }
     }
     let result;
     if (variants.length === 0) {
@@ -1148,12 +1221,12 @@ function createGetProp(deps, hooks) {
         const symMayDeleted = !symDefDeleted && !!(protoTargetCell && D.cellMeta(protoTargetCell, 'hasDeletedProp'));
         if (instr.propName === 'iterator' && !endsAtNullProto && !symDefDeleted) {
           const iterKey = protoOwnerName ||
-            (cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray' ||
+            (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray' ||
               cell.kind === 'Map' || cell.kind === 'Set' || cell.kind === 'Generator' ||
               cell.kind === 'Iterator' || cell.kind === 'URLSearchParams' ||
               cell.kind === 'Headers' || cell.kind === 'FormData')
               ? cell.kind
-              : (builtinType === 'Array' ? 'Array' : null));
+              : ((builtinType === 'Array' || builtinType === 'String') ? builtinType : null));
           const itSpec = iterKey ? builtinIteratorSpec(iterKey, DEFAULT_ITERATOR_METHOD) : null;
           if (itSpec) {
             const it = D.boundMethod(itSpec.ownerType, itSpec.methodName,
@@ -1162,14 +1235,35 @@ function createGetProp(deps, hooks) {
             return symAcc ? D.join(symAcc, res, db) : res;
           }
         }
+        if (instr.propName === 'asyncIterator' && !endsAtNullProto && !symDefDeleted &&
+            (obj.objId === 'builtin:AsyncIterator.prototype' ||
+             obj.objId === 'builtin:AsyncGenerator.prototype' ||
+             (cell && cell.kind === 'Generator' && cell.typeName === 'AsyncGenerator'))) {
+          const ai = D.boundMethod('AsyncIterator', '@@asyncIterator', loc, obj.labels, obj.assumptionIds);
+          const res = symMayDeleted ? D.join(ai, D.concrete(undefined, undefined, loc), db) : ai;
+          return symAcc ? D.join(symAcc, res, db) : res;
+        }
+        if (instr.propName === 'matchAll' && !endsAtNullProto && !symDefDeleted &&
+            (obj.objId === 'builtin:RegExp.prototype' || (cell && cell.kind === 'RegExp') || builtinType === 'RegExp')) {
+          const ma = D.boundMethod('RegExp', '@@matchAll', loc, obj.labels, obj.assumptionIds);
+          const res = symMayDeleted ? D.join(ma, D.concrete(undefined, undefined, loc), db) : ma;
+          return symAcc ? D.join(symAcc, res, db) : res;
+        }
         if (instr.propName === 'toStringTag' && !endsAtNullProto && !symDefDeleted) {
           const tagKey = protoOwnerName ||
-            (cell && cell.kind && hasOwn(BUILTIN_TO_STRING_TAG, cell.kind) ? cell.kind : builtinType);
+            (cell && cell.typeName && hasOwn(BUILTIN_TO_STRING_TAG, cell.typeName) ? cell.typeName :
+              (cell && cell.kind && hasOwn(BUILTIN_TO_STRING_TAG, cell.kind) ? cell.kind : builtinType));
           if (tagKey && hasOwn(BUILTIN_TO_STRING_TAG, tagKey)) {
             const tagV = D.concrete(BUILTIN_TO_STRING_TAG[tagKey], 'string', loc);
             const res = symMayDeleted ? D.join(tagV, D.concrete(undefined, undefined, loc), db) : tagV;
             return symAcc ? D.join(symAcc, res, db) : res;
           }
+        }
+        if (instr.propName === 'toPrimitive' && !endsAtNullProto && !symDefDeleted &&
+            obj.objId === 'builtin:Symbol.prototype') {
+          const tp = D.boundMethod('Symbol', '@@toPrimitive', loc, obj.labels, obj.assumptionIds);
+          const res = symMayDeleted ? D.join(tp, D.concrete(undefined, undefined, loc), db) : tp;
+          return symAcc ? D.join(symAcc, res, db) : res;
         }
         if (instr.propName === 'hasInstance' && !endsAtNullProto && !symDefDeleted &&
             obj.objId === 'builtin:Function.prototype') {
@@ -1406,6 +1500,9 @@ function createGetProp(deps, hooks) {
         if (instr.propName === 'iterator' && primType === 'String') {
           return D.boundMethod('String', DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds);
         }
+        if (instr.propName === 'matchAll' && primType === 'RegExp') {
+          return D.boundMethod('RegExp', '@@matchAll', loc, obj.labels, obj.assumptionIds);
+        }
         if (instr.propName === 'toStringTag' && hasOwn(BUILTIN_TO_STRING_TAG, primType)) {
           const bpCell = state.heap ? D.overlayGetStruct(state.heap, 'builtin:' + primType + '.prototype') : null;
           if (!(bpCell && bpCell.absentOwn && bpCell.absentOwn.has('\x01sym:toStringTag'))) {
@@ -1445,6 +1542,25 @@ function createGetProp(deps, hooks) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (instr.propName === 'name') return D.concrete('', 'string', loc);
         return D.concrete(undefined, undefined, loc);
+      }
+      if (instr.propName === 'length' && !bmDefDeleted) {
+        let exactBmLen = null;
+        if ((obj.methodName === 'next' && typeof obj.ownerType === 'string' && obj.ownerType.endsWith('Iterator')) ||
+            (obj.ownerType === 'AsyncIterator' && obj.methodName === '@@asyncIterator') ||
+            (obj.ownerType === 'Iterator' && obj.methodName === '@@iterator')) {
+          exactBmLen = 0;
+        } else if ((obj.ownerType === 'Generator' && obj.methodName === 'next') ||
+            (obj.ownerType === 'Symbol' && obj.methodName === '@@toPrimitive') ||
+            (obj.ownerType === 'RegExp' && obj.methodName === '@@matchAll')) {
+          exactBmLen = 1;
+        }
+        if (exactBmLen !== null) {
+          const lv = D.withFormula(D.concrete(exactBmLen, 'number', loc), SMT.mkConst(exactBmLen));
+          if (bmCell && D.cellMeta(bmCell, 'hasDeletedProp')) {
+            return D.join(lv, D.concrete(0, 'number', loc), db);
+          }
+          return lv;
+        }
       }
       const fb = functionMemberFallback(ctx, obj, instr.propName, loc);
       if (bmCell && D.cellMeta(bmCell, 'hasDeletedProp') && (instr.propName === 'length' || instr.propName === 'name')) {
@@ -2416,7 +2532,10 @@ function createGetProp(deps, hooks) {
         }
         // Every constructible / generator JS function has an own `.prototype` object.
         const protoId = obj.fnCell + ':proto';
-        return D.objectRef(protoId, 'Object', loc);
+        const protoType = (fn && fn.isGenerator)
+          ? (fn.isAsync ? 'AsyncGeneratorProto' : 'GeneratorProto')
+          : 'Object';
+        return D.objectRef(protoId, protoType, loc);
       }
       if (instr.propName === 'length') {
         const deleted = fnHeapCell && fnHeapCell.meta && fnHeapCell.meta.restOmit &&

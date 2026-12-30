@@ -2258,6 +2258,7 @@ function runCaptureFixup(module, ctx) {
             outerReg: creationReg,
             finalOuterReg: finalSlotReg || creationReg,
             isTopSlot: !!(originFn && module.top && originFn.id === module.top.id),
+            tdzAtCapture: !!c.tdzAtCapture,
             innerReg: c.innerReg,
           };
         });

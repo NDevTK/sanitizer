@@ -48,6 +48,8 @@ function computeCtorReturn(ctorFn, exitSt) {
   if (!ctorFn || !exitSt || !ctorFn.returns || ctorFn.returns.length === 0) return null;
   let nonPrimRet = null;
   let hasPrimRet = false;
+  let hasUndefRet = false;
+  let hasNonUndefPrimRet = false;
   for (const retReg of ctorFn.returns) {
     const v = D.getReg(exitSt, retReg);
     if (!v || v.kind === D.V.BOTTOM) continue;
@@ -57,10 +59,20 @@ function computeCtorReturn(ctorFn, exitSt) {
         nonPrimRet = nonPrimRet ? D.join(nonPrimRet, variant) : variant;
       } else {
         hasPrimRet = true;
+        if (variant.kind === D.V.CONCRETE && variant.value === undefined) {
+          hasUndefRet = true;
+        } else if (variant.kind === D.V.CONCRETE || variant.kind === D.V.INTERVAL || variant.kind === D.V.STR_PATTERN ||
+            (variant.kind === D.V.OPAQUE && (variant.typeName === 'Number' || variant.typeName === 'String' ||
+              variant.typeName === 'Boolean' || variant.typeName === 'BigInt' || variant.typeName === 'Symbol'))) {
+          hasNonUndefPrimRet = true;
+        } else {
+          hasUndefRet = true;
+          hasNonUndefPrimRet = true;
+        }
       }
     }
   }
-  return nonPrimRet ? { nonPrimRet, hasPrimRet } : null;
+  return (nonPrimRet || hasNonUndefPrimRet) ? { nonPrimRet, hasPrimRet, hasUndefRet, hasNonUndefPrimRet } : null;
 }
 
 function applyFieldDeltaMapToHeap(baseHeap, fPatch, typeDB) {

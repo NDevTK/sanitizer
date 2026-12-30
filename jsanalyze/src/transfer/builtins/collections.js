@@ -99,7 +99,8 @@ function createCollectionBuiltins(deps) {
       return { state, items, exact };
   }
 
-  function allocIteratorCell(ctx, state, instr, tag, items, exact, loc) {
+  function allocIteratorCell(ctx, state, instr, tag, items, exact, loc, iterTypeName) {
+      const itType = iterTypeName || 'Iterator';
       const itId = siteObjId(ctx, state, instr, tag);
       const itEntries = Object.create(null);
       for (let i = 0; i < items.length; i++) itEntries[String(i)] = items[i];
@@ -110,12 +111,12 @@ function createCollectionBuiltins(deps) {
         kind: 'Iterator',
         fields: Object.freeze(Object.create(null)),
         meta: Object.freeze(itMeta),
-        typeName: 'Iterator',
+        typeName: itType,
         origin: loc,
       };
       if (items.length > 0) cellObj.entries = Object.freeze(itEntries);
       state = writeHeapCell(state, itId, Object.freeze(cellObj));
-      return { state, value: D.objectRef(itId, 'Iterator', loc) };
+      return { state, value: D.objectRef(itId, itType, loc) };
   }
 
   // --- 4a1. Default iterators ---
@@ -138,6 +139,19 @@ function createCollectionBuiltins(deps) {
         })());
     }
     if (!isDefault && !isArr) return null;
+    const isStr = !isArr && (
+      (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+      tv.kind === D.V.STR_PATTERN ||
+      tv.typeName === 'String' ||
+      (cell && (cell.kind === 'String' || cell.typeName === 'String' ||
+        (D.cellMeta(cell, 'primitiveValue') && D.cellMeta(cell, 'primitiveValue').kind === D.V.CONCRETE &&
+          typeof D.cellMeta(cell, 'primitiveValue').value === 'string')))
+    );
+    const iterBrand = isArr ? 'ArrayIterator'
+      : isStr ? 'StringIterator'
+      : (cell && cell.kind === 'Map') ? 'MapIterator'
+      : (cell && cell.kind === 'Set') ? 'SetIterator'
+      : 'Iterator';
     const col = await collectIterableItems(ctx, state, instr, tv, loc);
     state = col.state;
     let items = col.items;
@@ -152,7 +166,7 @@ function createCollectionBuiltins(deps) {
       }
       items = out;
     }
-    return allocIteratorCell(ctx, state, instr, 'dit', items, col.exact, loc);
+    return allocIteratorCell(ctx, state, instr, 'dit', items, col.exact, loc, iterBrand);
   }
 
   async function handleGroupBy(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
@@ -821,7 +835,7 @@ function createCollectionBuiltins(deps) {
               }
             }
             const hasDyn = info.hasDynamic || !!(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0);
-            return allocIteratorCell(ctx, state, instr, 'mv', out, !hasDyn, loc);
+            return allocIteratorCell(ctx, state, instr, 'mv', out, !hasDyn, loc, 'MapIterator');
           }
           case 'forEach': {
             const cb = effectiveArgs[0];
@@ -1079,7 +1093,7 @@ function createCollectionBuiltins(deps) {
                 out.push(se.items[i]);
               }
             }
-            return allocIteratorCell(ctx, state, instr, 'sv', out, se.exact, loc);
+            return allocIteratorCell(ctx, state, instr, 'sv', out, se.exact, loc, 'SetIterator');
           }
           case 'forEach': {
             const cb = effectiveArgs[0];
@@ -1243,6 +1257,26 @@ function createCollectionBuiltins(deps) {
 
       // --- 4d2. Generator instance methods (`next(arg)`, `return(val)`, `throw(err)`) ---
       if (isGeneratorCell(tv, mCell) && (m === 'next' || m === 'return' || m === 'throw')) {
+        if (m === 'next' && mCell.kind === 'Iterator' && mCell.typeName === 'RegExpStringIterator') {
+          const rp = D.overlayGet(state.heap, 'builtin:RegExp.prototype');
+          if (rp && rp.fields && hasOwn(rp.fields, 'exec') && rp.fields.exec) {
+            return (async () => {
+              const er = await invokeCalleeValue(ctx, state, instr, rp.fields.exec, D.opaque([], 'RegExp', loc), [D.opaque([], 'String', loc)], loc);
+              state = er.state;
+              if (D.isDefiniteThrow(state)) {
+                return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+              }
+              const resId = siteObjId(ctx, state, instr, 'rgn');
+              const resCell = Object.freeze({
+                kind: 'object',
+                fields: Object.freeze({ value: er.value || D.opaque([], 'Object', loc), done: D.opaque([], 'Boolean', loc) }),
+                typeName: null, origin: loc,
+              });
+              state = writeHeapCell(state, resId, resCell);
+              return { state, value: D.objectRef(resId, null, loc) };
+            })();
+          }
+        }
         const origCursor = D.cellMeta(mCell, 'genCursor');
         const meta = ctx.walk.generatorMeta && tv.objId ? ctx.walk.generatorMeta.get(tv.objId) : null;
         const mergeReRunGen = (updatedGen) => {
@@ -1276,7 +1310,7 @@ function createCollectionBuiltins(deps) {
           // A step may run the part of the body that throws — any step up
           // to the one that finishes the generator (where in the body the
           // throw sits relative to the yields is not tracked).
-          if (m === 'next' && genThrown &&
+          if ((m === 'next' || m === 'throw') && genThrown &&
               !(se.exact && cursorVal && cursorVal.kind === D.V.CONCRETE &&
                 typeof cursorVal.value === 'number' && cursorVal.value > se.items.length)) {
             curSt = raiseGeneratorThrow(curSt, curCell);
@@ -1312,6 +1346,17 @@ function createCollectionBuiltins(deps) {
           curSt = writeHeapCell(curSt, resId, resCell);
           return { state: curSt, value: D.objectRef(resId, null, loc) };
         };
+        if (m === 'throw') {
+          const errArg = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
+          const sePre = collectSetElements(mCell);
+          if (sePre.exact && origCursor && origCursor.kind === D.V.CONCRETE &&
+              typeof origCursor.value === 'number' &&
+              (origCursor.value === 0 || origCursor.value > sePre.items.length)) {
+            state = replaceHeapCell(state, tv.objId,
+              D.cellWithMeta(mCell, 'genCursor', D.concrete(sePre.items.length + 1, 'number', loc)), weak);
+            return { state, value: D.bottom(), threw: true, thrownValue: errArg };
+          }
+        }
         if (m === 'next' && effectiveArgs.length > 0 && meta) {
           const passedArg = effectiveArgs[0];
           const isRealArg = !!(passedArg && passedArg.kind !== D.V.BOTTOM &&

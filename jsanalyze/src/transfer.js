@@ -504,6 +504,8 @@ function applyGetArgs(ctx, state, instr) {
     const cellObj = {
       kind: 'Arguments',
       nonEnum: D.freezeSet(['length']),
+      symbols: Object.freeze({ iterator: D.boundMethod('Array', 'values', loc) }),
+      nonEnumSymbols: D.freezeSet(['iterator']),
       typeName: 'Object',
       origin: loc,
     };

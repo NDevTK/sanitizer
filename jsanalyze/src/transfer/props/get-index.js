@@ -1992,8 +1992,40 @@ function createGetIndex(deps, hooks) {
                 ctx, state, instr, tr.trap, tr.handler,
                 [tr.target, trapKey, tr.proxy], loc
               );
-              const tDefThrew = !!(ctx.step.instrThrew || (!preProxyDef && D.isDefiniteThrow(r.state)));
+              let tDefThrew = !!(ctx.step.instrThrew || (!preProxyDef && D.isDefiniteThrow(r.state)));
               ctx.step.instrThrew = false;
+              if (!tDefThrew && trapKey && trapKey.kind === D.V.CONCRETE && typeof trapKey.value === 'string' &&
+                  tr.target && tr.target.kind === D.V.OBJECT && tr.target.objId &&
+                  r && r.value && r.value.kind !== D.V.BOTTOM) {
+                const tCell = D.overlayGet(r.state.heap, tr.target.objId);
+                const kName = trapKey.value;
+                if (tCell && tCell.nonConfig && tCell.nonConfig.has(kName)) {
+                  const hasGetter = !!(tCell.getters && hasOwn(tCell.getters, kName));
+                  const isNonWData = !!(tCell.nonWritable && tCell.nonWritable.has(kName) &&
+                    tCell.fields && hasOwn(tCell.fields, kName));
+                  const isSetterOnly = !hasGetter && !!(tCell.setters && hasOwn(tCell.setters, kName));
+                  let invBad = false;
+                  if (isSetterOnly) {
+                    const rvVars = D.disjunctVariants(r.value);
+                    if (rvVars.length > 0 && rvVars.every(v => v && v.kind !== D.V.BOTTOM && !(v.kind === D.V.CONCRETE && v.value === undefined) && v.kind !== D.V.OPAQUE && v.kind !== D.V.TOP)) {
+                      invBad = true;
+                    }
+                  } else if (isNonWData) {
+                    const tv0 = tCell.fields[kName];
+                    if (tv0 && tv0.kind === D.V.CONCRETE) {
+                      const rvVars = D.disjunctVariants(r.value);
+                      if (rvVars.length > 0 && rvVars.every(v => v && v.kind === D.V.CONCRETE && !Object.is(v.value, tv0.value))) {
+                        invBad = true;
+                      }
+                    }
+                  }
+                  if (invBad) {
+                    tDefThrew = true;
+                    r.state = markDefiniteThrow(ctx, r.state, D.opaque([], 'TypeError', loc), loc);
+                    r.value = D.bottom();
+                  }
+                }
+              }
               if (tDefThrew) anyProxyThrew = true;
               else anyProxyNormal = true;
               outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;

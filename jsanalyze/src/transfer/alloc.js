@@ -1677,6 +1677,7 @@ function createAlloc(deps) {
           slotKey: c.slotKey || null,
           finalOuterReg: c.finalOuterReg || c.outerReg || null,
           isTopSlot: !!c.isTopSlot,
+          tdzAtCapture: !!c.tdzAtCapture,
           envCellId,
           value: outerVal || null,
         });

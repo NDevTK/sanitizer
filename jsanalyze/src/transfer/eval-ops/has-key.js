@@ -899,15 +899,14 @@ function createHasKey(deps) {
             }
             if (ownSt === 'no') {
               if (!includeProto) {
-                if ((c.kind === 'Arguments' && symKey === 'iterator') ||
-                    (obj0.objId === 'builtin:String.prototype' && symKey === 'iterator') ||
+                if ((obj0.objId === 'builtin:String.prototype' && symKey === 'iterator') ||
                     (obj0.objId === 'builtin:Array.prototype' && (symKey === 'iterator' || symKey === 'unscopables'))) {
                   return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
                 }
                 return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
               }
               if (((c.kind === 'Array' || obj0.objId === 'builtin:Array.prototype') && (symKey === 'iterator' || symKey === 'unscopables')) ||
-                  ((c.kind === 'String' || obj0.objId === 'builtin:String.prototype' || c.kind === 'Arguments') && symKey === 'iterator')) {
+                  ((c.kind === 'String' || obj0.objId === 'builtin:String.prototype') && symKey === 'iterator')) {
                 return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
               }
               if (c.nullProto && !c.protos && !c.protoUnknown) {

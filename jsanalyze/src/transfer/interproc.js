@@ -555,6 +555,33 @@ function createInterproc(deps) {
       const val = resolveCaptureValue(ctx, state, instr, c);
       if (val) {
         calleeInit = D.setReg(calleeInit, c.innerReg, val);
+      } else if (c.tdzAtCapture && calleeFn && calleeFn.cfg && calleeFn.cfg.blocks) {
+        const entryBlk = calleeFn.cfg.blocks.get(calleeFn.cfg.entry);
+        let readInEntry = false;
+        if (entryBlk) {
+          const ins = entryBlk.instructions || [];
+          for (let ii = 0; ii < ins.length; ii++) {
+            const bi = ins[ii];
+            if (!bi) continue;
+            if (bi.left === c.innerReg || bi.right === c.innerReg || bi.operand === c.innerReg ||
+                bi.object === c.innerReg || bi.key === c.innerReg || bi.value === c.innerReg ||
+                bi.callee === c.innerReg || bi.ctor === c.innerReg || bi.thisArg === c.innerReg ||
+                bi.source === c.innerReg ||
+                (Array.isArray(bi.args) && bi.args.indexOf(c.innerReg) !== -1)) {
+              readInEntry = true;
+              break;
+            }
+          }
+          if (!readInEntry && entryBlk.terminator &&
+              (entryBlk.terminator.value === c.innerReg || entryBlk.terminator.cond === c.innerReg)) {
+            readInEntry = true;
+          }
+        }
+        if (readInEntry) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'ReferenceError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        calleeInit = markMayThrow(calleeInit);
       }
     }
     // Named FunctionExpression self-reference register.
@@ -1499,13 +1526,35 @@ function createInterproc(deps) {
       if (genYieldBag && !genYieldBag.exact) {
         gMeta.widened = D.concrete(true, 'boolean', loc);
       }
+      const genInstType = calleeFn.isAsync ? 'AsyncGenerator' : 'Generator';
+      const genProtoType = calleeFn.isAsync ? 'AsyncGeneratorProto' : 'GeneratorProto';
+      const genProtoParent = calleeFn.isAsync ? 'builtin:AsyncGenerator.prototype' : 'builtin:Generator.prototype';
+      let genProtoId = null;
+      if (calleeVariant && calleeVariant.fnCell) {
+        const fc = D.overlayGetField(state.heap, calleeVariant.fnCell, 'prototype');
+        if (fc && fc.fields && fc.fields.prototype && fc.fields.prototype.kind === D.V.OBJECT && fc.fields.prototype.objId) {
+          genProtoId = fc.fields.prototype.objId;
+        } else {
+          genProtoId = calleeVariant.fnCell + ':proto';
+          if (!D.overlayGetStruct(state.heap, genProtoId)) {
+            state = writeHeapCell(state, genProtoId, Object.freeze({
+              kind: 'object',
+              fields: Object.freeze(Object.create(null)),
+              typeName: genProtoType,
+              proto: genProtoParent,
+              origin: loc,
+            }));
+          }
+        }
+      }
       const genCellObj = {
         kind: 'Generator',
         fields: Object.freeze(Object.create(null)),
         meta: Object.freeze(gMeta),
-        typeName: 'Generator',
+        typeName: genInstType,
         origin: loc,
       };
+      if (genProtoId) genCellObj.proto = genProtoId;
       if (items.length > 0) genCellObj.entries = Object.freeze(gEntries);
       state = writeHeapCell(state, genId, Object.freeze(genCellObj));
       if (!ctx.walk.generatorMeta) ctx.walk.generatorMeta = new Map();
@@ -1519,7 +1568,7 @@ function createInterproc(deps) {
         loc,
       });
       ctx.epochs.generatorMeta++;
-      return { state, value: D.objectRef(genId, 'Generator', loc) };
+      return { state, value: D.objectRef(genId, genInstType, loc) };
     }
 
     // Pull the return value from the callee's exit state.
