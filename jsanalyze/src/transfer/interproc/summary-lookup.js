@@ -53,10 +53,134 @@ function remapTaintReachIds(arr, canonOids) {
   return out || arr;
 }
 
-function lookupCallSummary(args) {
+function partUntouched(e, checks, sc) {
+  if (!checks || checks.length === 0) return false;
+  const rks = e.readKeysSet;
+  for (let ci = 0; ci < checks.length; ci++) {
+    const chk = checks[ci];
+    if (sc && sc.oidToCanonIdx && sc.oidToCanonIdx.has(chk.cid)) {
+      const cIdx = sc.oidToCanonIdx.get(chk.cid);
+      if (e.mutatedCanonIndices && e.mutatedCanonIndices.indexOf(cIdx) !== -1) return false;
+      const spec = e.canonReadSpecs ? e.canonReadSpecs[cIdx] : null;
+      if (!spec) continue;
+      if (chk.prop !== null && spec.kind === 'field' && spec.fieldNames &&
+          spec.fieldNames.indexOf(chk.prop) === -1) {
+        continue;
+      }
+      return false;
+    }
+    if (!rks.has(chk.cid)) continue;
+    if (chk.prop !== null && e.fieldReadSnap && e.fieldReadSnap.length > 0) {
+      let inFull = false;
+      if (e.readSnap) {
+        for (let si = 0; si < e.readSnap.length; si += 2) {
+          if (e.readSnap[si] === chk.cid) { inFull = true; break; }
+        }
+      }
+      if (!inFull) {
+        let propTouched = false;
+        let foundInField = false;
+        for (let fi = 0; fi < e.fieldReadSnap.length; fi += 4) {
+          if (e.fieldReadSnap[fi] === chk.cid) {
+            foundInField = true;
+            if (e.fieldReadSnap[fi + 2].indexOf(chk.prop) !== -1) propTouched = true;
+            break;
+          }
+        }
+        if (foundInField && !propTouched) continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+function arrEq(a, b) {
+  const al = a ? a.length : 0;
+  const bl = b ? b.length : 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function dynEntryEq(curE, reqE, checkFlow) {
+  if (curE === reqE) return true;
+  if (!curE || !reqE) return false;
+  if (!!curE.partial !== !!reqE.partial) return false;
+  if (!!curE.specialOnly !== !!reqE.specialOnly) return false;
+  if (!!curE.protoStable !== !!reqE.protoStable) return false;
+  if (!!curE.ctorStable !== !!reqE.ctorStable) return false;
+  if (!arrEq(curE.objIds, reqE.objIds)) return false;
+  if (!arrEq(curE.coveredObjIds, reqE.coveredObjIds)) return false;
+  if (!arrEq(curE.sameValRegs, reqE.sameValRegs)) return false;
+  if (!arrEq(curE.cells, reqE.cells)) return false;
+  if (!arrEq(curE.stableProps, reqE.stableProps)) return false;
+  if (!curE.specialOnly && curE.val !== reqE.val) {
+    if (!(curE.val && reqE.val && D.equals(curE.val, reqE.val))) return false;
+    if (checkFlow && valueFlowMetaSig(curE.val) !== valueFlowMetaSig(reqE.val)) return false;
+  }
+  return true;
+}
+
+function isDomSubtreeMetaKey(k) {
+  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+    k === 'domExactChildren' || k === 'domExactTag';
+}
+
+function cellsFieldsFlowMetaEqual(ca, cb, fieldNames, auxMetaMask) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  const effMask = auxMetaMask === undefined ? D.AUX_META_ALL : auxMetaMask;
+  const skipDh = !(effMask & D.AUX_META_DOM_SUBTREE);
+  const skipNw = !(effMask & D.AUX_META_HAS_NON_WRITABLE);
+  const skipAny = !(effMask & D.AUX_META_ARRAY_ANY);
+  const skipLs = !(effMask & D.AUX_META_LENGTH_SHRUNK);
+  const fa = ca.fields;
+  const fb = cb.fields;
+  for (let i = 0; i < fieldNames.length; i++) {
+    const f = fieldNames[i];
+    const va = (fa && Object.prototype.hasOwnProperty.call(fa, f)) ? fa[f] : undefined;
+    const vb = (fb && Object.prototype.hasOwnProperty.call(fb, f)) ? fb[f] : undefined;
+    if (va === vb) continue;
+    if (valueFlowMetaSig(va) !== valueFlowMetaSig(vb)) return false;
+  }
+  for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+    const mName = D.CELL_VALUE_MAPS[mi];
+    if (mName === 'fields') continue;
+    const ma = ca[mName];
+    const mb = cb[mName];
+    if (ma === mb) continue;
+    const isMeta = mName === 'meta' && (skipDh || skipNw || skipAny || skipLs);
+    if (!ma || !mb) {
+      const m = ma || mb;
+      for (const k in m) {
+        if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
+        if (isMeta && ((skipDh && isDomSubtreeMetaKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
+        if (valueFlowMetaSig(m[k]) !== '') return false;
+      }
+      continue;
+    }
+    for (const k in ma) {
+      if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (isMeta && ((skipDh && isDomSubtreeMetaKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
+      if (ma[k] !== mb[k] && valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
+    }
+    for (const k in mb) {
+      if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (isMeta && ((skipDh && isDomSubtreeMetaKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
+      if (valueFlowMetaSig(mb[k]) !== '') return false;
+    }
+  }
+  return true;
+}
+
+function lookupCallSummary(summaryMeta, callArgs) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, recMemberKey, siteCacheKey, siteCacheKeyNoFk, state, thisValue
-  } = args;
+    baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, callerFinalSlots, callerLiveBindings, canParamMask, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, matchSlotReadSnap, parentBranchTestSyms, parentReadLog, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, siteCacheKeyNoFk,
+  } = summaryMeta;
+  const {
+    activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx, enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive, loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state, thisValue,
+  } = callArgs;
   let calleeResult = null;
   let cacheHit = false;
   let hitKind = null;
@@ -67,11 +191,26 @@ function lookupCallSummary(args) {
   let missReason = null;
   let missDetail = null;
   const trackMiss = !!(ctx && ctx.profiler);
-  const needHeapDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'heapCellDiff');
-  const needPassDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'passMetaDiff');
-  const needDynDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'dynIdxBypass');
-  const needGuardDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'guard');
+  let hasAnyCache = false;
   if (cacheAllowed) {
+    hasAnyCache = calleeFn._summaryCache.size > 0;
+    if (!hasAnyCache && state && state.callStack && state.callStack.length > 0) {
+      const cs = state.callStack;
+      for (let ci = cs.length - 1; ci >= 0; ci--) {
+        const rf = cs[ci] && cs[ci].recFixpoint;
+        if (rf && rf.passCache && rf.passCache.size > 0) {
+          const pcMap = rf.passCache.get(calleeFn.id);
+          if (pcMap && pcMap.size > 0) { hasAnyCache = true; break; }
+        }
+      }
+    }
+    if (!hasAnyCache && trackMiss) missReason = 'cold';
+  }
+  const needHeapDetail = trackMiss && hasAnyCache && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'heapCellDiff');
+  const needPassDetail = trackMiss && hasAnyCache && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'passMetaDiff');
+  const needDynDetail = trackMiss && hasAnyCache && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'dynIdxBypass');
+  const needGuardDetail = trackMiss && hasAnyCache && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'guard');
+  if (cacheAllowed && hasAnyCache) {
     if (trackMiss && calleeFn._summaryCache.size === 0) missReason = 'cold';
     let lastGuardReason = 'mutCountDiff';
     let lastGuardDetail = null;
@@ -281,72 +420,6 @@ function lookupCallSummary(args) {
       return true;
     };
     let lastDynFailDetail = null;
-    const partUntouched = (e, checks, sc) => {
-      if (!checks || checks.length === 0) return false;
-      const rks = e.readKeysSet;
-      for (let ci = 0; ci < checks.length; ci++) {
-        const chk = checks[ci];
-        if (sc && sc.oidToCanonIdx && sc.oidToCanonIdx.has(chk.cid)) {
-          const cIdx = sc.oidToCanonIdx.get(chk.cid);
-          if (e.mutatedCanonIndices && e.mutatedCanonIndices.indexOf(cIdx) !== -1) return false;
-          const spec = e.canonReadSpecs ? e.canonReadSpecs[cIdx] : null;
-          if (!spec) continue;
-          if (chk.prop !== null && spec.kind === 'field' && spec.fieldNames &&
-              spec.fieldNames.indexOf(chk.prop) === -1) {
-            continue;
-          }
-          return false;
-        }
-        if (!rks.has(chk.cid)) continue;
-        if (chk.prop !== null && e.fieldReadSnap && e.fieldReadSnap.length > 0) {
-          let inFull = false;
-          if (e.readSnap) {
-            for (let si = 0; si < e.readSnap.length; si += 2) {
-              if (e.readSnap[si] === chk.cid) { inFull = true; break; }
-            }
-          }
-          if (!inFull) {
-            let propTouched = false;
-            let foundInField = false;
-            for (let fi = 0; fi < e.fieldReadSnap.length; fi += 4) {
-              if (e.fieldReadSnap[fi] === chk.cid) {
-                foundInField = true;
-                if (e.fieldReadSnap[fi + 2].indexOf(chk.prop) !== -1) propTouched = true;
-                break;
-              }
-            }
-            if (foundInField && !propTouched) continue;
-          }
-        }
-        return false;
-      }
-      return true;
-    };
-    const arrEq = (a, b) => {
-      const al = a ? a.length : 0;
-      const bl = b ? b.length : 0;
-      if (al !== bl) return false;
-      for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
-      return true;
-    };
-    const dynEntryEq = (curE, reqE, checkFlow) => {
-      if (curE === reqE) return true;
-      if (!curE || !reqE) return false;
-      if (!!curE.partial !== !!reqE.partial) return false;
-      if (!!curE.specialOnly !== !!reqE.specialOnly) return false;
-      if (!!curE.protoStable !== !!reqE.protoStable) return false;
-      if (!!curE.ctorStable !== !!reqE.ctorStable) return false;
-      if (!arrEq(curE.objIds, reqE.objIds)) return false;
-      if (!arrEq(curE.coveredObjIds, reqE.coveredObjIds)) return false;
-      if (!arrEq(curE.sameValRegs, reqE.sameValRegs)) return false;
-      if (!arrEq(curE.cells, reqE.cells)) return false;
-      if (!arrEq(curE.stableProps, reqE.stableProps)) return false;
-      if (!curE.specialOnly && curE.val !== reqE.val) {
-        if (!(curE.val && reqE.val && D.equals(curE.val, reqE.val))) return false;
-        if (checkFlow && valueFlowMetaSig(curE.val) !== valueFlowMetaSig(reqE.val)) return false;
-      }
-      return true;
-    };
     const dynIdxSafeHit = (e, sc) => {
       const reqList = e && e.requiredEntryDynIdx;
       const unhitList = e && e.unhitEntryDynIdx;
@@ -500,54 +573,6 @@ function lookupCallSummary(args) {
           return c;
         }
         return D.overlayGetRaw(rawPreCallHeap, k);
-      };
-      const cellsFieldsFlowMetaEqual = (ca, cb, fieldNames, auxMetaMask) => {
-        if (ca === cb) return true;
-        if (!ca || !cb) return false;
-        const effMask = auxMetaMask === undefined ? D.AUX_META_ALL : auxMetaMask;
-        const skipDh = !(effMask & D.AUX_META_DOM_SUBTREE);
-        const skipNw = !(effMask & D.AUX_META_HAS_NON_WRITABLE);
-        const skipAny = !(effMask & D.AUX_META_ARRAY_ANY);
-        const skipLs = !(effMask & D.AUX_META_LENGTH_SHRUNK);
-        const fa = ca.fields;
-        const fb = cb.fields;
-        for (let i = 0; i < fieldNames.length; i++) {
-          const f = fieldNames[i];
-          const va = (fa && Object.prototype.hasOwnProperty.call(fa, f)) ? fa[f] : undefined;
-          const vb = (fb && Object.prototype.hasOwnProperty.call(fb, f)) ? fb[f] : undefined;
-          if (va === vb) continue;
-          if (valueFlowMetaSig(va) !== valueFlowMetaSig(vb)) return false;
-        }
-        for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-          const mName = D.CELL_VALUE_MAPS[mi];
-          if (mName === 'fields') continue;
-          const ma = ca[mName];
-          const mb = cb[mName];
-          if (ma === mb) continue;
-          const isMeta = mName === 'meta' && (skipDh || skipNw || skipAny || skipLs);
-          const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
-            k === 'domExactChildren' || k === 'domExactTag';
-          if (!ma || !mb) {
-            const m = ma || mb;
-            for (const k in m) {
-              if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
-              if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
-              if (valueFlowMetaSig(m[k]) !== '') return false;
-            }
-            continue;
-          }
-          for (const k in ma) {
-            if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-            if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
-            if (ma[k] !== mb[k] && valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
-          }
-          for (const k in mb) {
-            if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
-            if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
-            if (valueFlowMetaSig(mb[k]) !== '') return false;
-          }
-        }
-        return true;
       };
       const recordHeapMiss = (cid, curCell, cachedCell, fieldNames) => {
         if (!missReason) {

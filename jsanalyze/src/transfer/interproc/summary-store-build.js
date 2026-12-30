@@ -490,8 +490,17 @@ function buildFpSnapshotsAndPatches(opts) {
     k.indexOf('#r') === -1 && k.indexOf('#init') === -1;
   const isCalleeDeadGcFresh = (k) =>
     isEligibleFreshKey(k) && !!(calleeDeadGcSet && calleeDeadGcSet.has(k));
+  const preHeapCache = new Map();
+  const getPreCell = (k) => {
+    const hit = preHeapCache.get(k);
+    if (hit !== undefined) return hit === null ? undefined : hit;
+    const c = D.overlayGetRaw(rawPreCallHeap, k);
+    preHeapCache.set(k, c === undefined ? null : c);
+    return c;
+  };
+  let deletedKeySet = null;
   const isFreshWriteOnly = (k) =>
-    D.overlayGetRaw(rawPreCallHeap, k) === undefined &&
+    getPreCell(k) === undefined &&
     !(calleeReadLog && calleeReadLog.has(k)) &&
     !(splitExtraFpKeys && splitExtraFpKeys.has(k)) &&
     !k.startsWith('builtin:') && !k.startsWith('dom:') && !k.startsWith('env:');
@@ -502,8 +511,9 @@ function buildFpSnapshotsAndPatches(opts) {
       const nv = D.overlayGetRaw(rawExitHeap, wk);
       if (nv === undefined) {
         fpKeys.add(wk);
-        if (!deletedKeys) deletedKeys = [];
+        if (!deletedKeys) { deletedKeys = []; deletedKeySet = new Set(); }
         deletedKeys.push(wk);
+        deletedKeySet.add(wk);
       } else {
         writtenPatch.set(wk, nv);
         if (isFreshWriteOnly(wk)) {
@@ -552,12 +562,12 @@ function buildFpSnapshotsAndPatches(opts) {
   }
   const snapKeys = [];
   for (const rk of fpKeys) {
-    if (!(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+    if (!(deletedKeySet && deletedKeySet.has(rk))) {
       if (isCalleeDeadGcFresh(rk)) {
         continue;
       }
       if (isEligibleFreshKey(rk) &&
-          D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
+          getPreCell(rk) === undefined &&
           !(writtenPatch && writtenPatch.has(rk)) &&
           !(thrownPatch && thrownPatch.has(rk)) &&
           !(rlArrPushWrites && rlArrPushWrites.has(rk)) &&
@@ -568,7 +578,7 @@ function buildFpSnapshotsAndPatches(opts) {
       }
     }
     if ((localAllocOnly || thrownLocalAllocOnly) &&
-        D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
+        getPreCell(rk) === undefined &&
         !rk.startsWith('builtin:') && !rk.startsWith('dom:') && !rk.startsWith('env:') &&
         !(writtenPatch && writtenPatch.has(rk)) &&
         !(thrownPatch && thrownPatch.has(rk)) &&
@@ -591,11 +601,11 @@ function buildFpSnapshotsAndPatches(opts) {
   const rlUwQueries = calleeReadLog && calleeReadLog._uwQueries;
   for (let ki = 0; ki < snapKeys.length; ki++) {
     const rk = snapKeys[ki];
-    const rc = D.overlayGetRaw(rawPreCallHeap, rk);
+    const rc = getPreCell(rk);
     if (rk === 'dom:__untracked_writes__' && rlFull && !rlFull.has(rk) &&
         !(rlFields && rlFields.has(rk)) &&
         ((rlUwQueries && rlUwQueries.length > 0) || hasUwWrites) &&
-        !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+        !(deletedKeySet && deletedKeySet.has(rk))) {
       let ok = true;
       let wDelta = null;
       let tDelta = null;

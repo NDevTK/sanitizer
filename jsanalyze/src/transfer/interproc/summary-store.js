@@ -1124,6 +1124,22 @@ function storeCallSummary(args) {
       })();
       const hasFreshSiteRef = (root) => {
         if (!root) return false;
+        if (root.kind !== D.V.DISJUNCT) {
+          if (root.kind === D.V.CLOSURE || root.domCell || root.entityId || root.boundCall ||
+              root._promiseBox || root.resolutionValue || root.rejectionValue) {
+            return true;
+          }
+          if (root.kind === D.V.OBJECT) {
+            if (root.objIds && root.objIds.size > 0) {
+              for (const oid of root.objIds) {
+                if (D.overlayGetRaw(rawPreCallHeap, oid) === undefined) return true;
+              }
+              return false;
+            }
+            return !root.objId || D.overlayGetRaw(rawPreCallHeap, root.objId) === undefined;
+          }
+          return false;
+        }
         const rvStack = [root];
         const rvSeen = new Set();
         while (rvStack.length > 0) {

@@ -37,6 +37,92 @@ const { buildRecursionFrame } = require('./interproc/recursion-frame.js');
 const { rebindDynIdx } = require('./interproc/alpha-canon.js');
 const { runCalleeWalkAndFixpoint } = require('./interproc/callee-walk.js');
 const { replayAndRemapCalleeResult, applyThrownHeapWeakening } = require('./interproc/post-call-remap.js');
+
+const PRIM_SCALAR_TYPE_NAMES = new Set([
+  'String', 'Number', 'Boolean', 'Undefined', 'Null', 'BigInt',
+  'string', 'number', 'boolean', 'undefined', 'null', 'bigint',
+]);
+
+function isStringAtom(v) {
+  return !!(v && (
+    (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
+    (v.kind === D.V.ONE_OF && v.typeName === 'string') ||
+    (v.kind === D.V.OPAQUE && v.typeName === 'String')
+  ));
+}
+
+function isStringScalar(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    const vars = v.variants;
+    if (vars.length === 0) return false;
+    for (let i = 0; i < vars.length; i++) if (!isStringAtom(vars[i])) return false;
+    return true;
+  }
+  return isStringAtom(v);
+}
+
+function isBoolScalar(v) {
+  return !!(v && (
+    (v.kind === D.V.CONCRETE && typeof v.value === 'boolean') ||
+    (v.kind === D.V.ONE_OF && v.typeName === 'boolean') ||
+    (v.kind === D.V.OPAQUE && v.typeName === 'Boolean')
+  ));
+}
+
+function isScalarAtom(v) {
+  if (!v) return false;
+  const k = v.kind;
+  if (k === D.V.TOP || k === D.V.INTERVAL) return true;
+  if (k === D.V.CONCRETE) {
+    return v.value === undefined || v.value === null ||
+      typeof v.value === 'number' || typeof v.value === 'string' || typeof v.value === 'boolean';
+  }
+  if (k === D.V.ONE_OF) {
+    return v.typeName === 'number' || v.typeName === 'string' || v.typeName === 'boolean';
+  }
+  if (k === D.V.OPAQUE) {
+    if (v.typeName && PRIM_SCALAR_TYPE_NAMES.has(v.typeName)) return true;
+    if (!v.typeName && v.typeNames && v.typeNames.size > 0) {
+      for (const tn of v.typeNames) {
+        if (!PRIM_SCALAR_TYPE_NAMES.has(tn)) return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function isScalarWideningCandidate(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    const vars = v.variants;
+    if (vars.length === 0) return false;
+    for (let i = 0; i < vars.length; i++) if (!isScalarAtom(vars[i])) return false;
+    return true;
+  }
+  return isScalarAtom(v);
+}
+
+function widenScalarPair(ctx, loc, pa, ca) {
+  if (D.leq(ca, pa, ctx.typeDB)) return pa;
+  if (isStringScalar(pa) && isStringScalar(ca)) {
+    const j = D.join(pa, ca, ctx.typeDB);
+    let wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
+    const sp = D.commonStringPatternOfValues(D.disjunctVariants(pa).concat(D.disjunctVariants(ca)));
+    if (sp) wv = Object.freeze(Object.assign({}, wv, { strPattern: sp }));
+    if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
+    return wv;
+  }
+  if (isBoolScalar(pa) && isBoolScalar(ca)) {
+    const j = D.join(pa, ca, ctx.typeDB);
+    let wv = D.opaque(j.assumptionIds || [], 'Boolean', loc, j.labels);
+    if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
+    return wv;
+  }
+  return D.widen(pa, ca, ctx.typeDB);
+}
+
 function createInterproc(deps) {
   const {
     unwrapPromiseValue,
@@ -468,68 +554,6 @@ function createInterproc(deps) {
     }
     const isRecursive = anySameFnFrame !== null;
     let effArgsForCall = effectiveArgs;
-    const isStringAtom = (v) => !!(v && (
-      (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
-      (v.kind === D.V.ONE_OF && v.typeName === 'string') ||
-      (v.kind === D.V.OPAQUE && v.typeName === 'String')
-    ));
-    const isStringScalar = (v) => {
-      if (!v || v.kind === D.V.BOTTOM) return false;
-      const vars = D.disjunctVariants(v);
-      return vars.length > 0 && vars.every(isStringAtom);
-    };
-    const isBoolScalar = (v) => !!(v && (
-      (v.kind === D.V.CONCRETE && typeof v.value === 'boolean') ||
-      (v.kind === D.V.ONE_OF && v.typeName === 'boolean') ||
-      (v.kind === D.V.OPAQUE && v.typeName === 'Boolean')
-    ));
-    const PRIM_SCALAR_TYPE_NAMES = new Set(['String', 'Number', 'Boolean', 'Undefined', 'Null', 'BigInt', 'string', 'number', 'boolean', 'undefined', 'null', 'bigint']);
-    const isScalarAtom = (v) => {
-      if (!v) return false;
-      if (v.kind === D.V.TOP || v.kind === D.V.INTERVAL) return true;
-      if (v.kind === D.V.CONCRETE) {
-        return v.value === undefined || v.value === null ||
-          typeof v.value === 'number' || typeof v.value === 'string' || typeof v.value === 'boolean';
-      }
-      if (v.kind === D.V.ONE_OF) {
-        return v.typeName === 'number' || v.typeName === 'string' || v.typeName === 'boolean';
-      }
-      if (v.kind === D.V.OPAQUE) {
-        if (v.typeName && PRIM_SCALAR_TYPE_NAMES.has(v.typeName)) return true;
-        if (!v.typeName && v.typeNames && v.typeNames.size > 0) {
-          for (const tn of v.typeNames) {
-            if (!PRIM_SCALAR_TYPE_NAMES.has(tn)) return false;
-          }
-          return true;
-        }
-      }
-      return false;
-    };
-    const isScalarWideningCandidate = (v) => {
-      if (!v || v.kind === D.V.BOTTOM) return false;
-      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-        return v.variants.length > 0 && v.variants.every(isScalarAtom);
-      }
-      return isScalarAtom(v);
-    };
-    const widenScalarPair = (pa, ca) => {
-      if (D.leq(ca, pa, ctx.typeDB)) return pa;
-      if (isStringScalar(pa) && isStringScalar(ca)) {
-        const j = D.join(pa, ca, ctx.typeDB);
-        let wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
-        const sp = D.commonStringPatternOfValues(D.disjunctVariants(pa).concat(D.disjunctVariants(ca)));
-        if (sp) wv = Object.freeze(Object.assign({}, wv, { strPattern: sp }));
-        if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
-        return wv;
-      }
-      if (isBoolScalar(pa) && isBoolScalar(ca)) {
-        const j = D.join(pa, ca, ctx.typeDB);
-        let wv = D.opaque(j.assumptionIds || [], 'Boolean', loc, j.labels);
-        if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
-        return wv;
-      }
-      return D.widen(pa, ca, ctx.typeDB);
-    };
     let didWidenAny = false;
     let didWidenNonOpaque = false;
     let widenedScalarSlots = null;
@@ -550,7 +574,7 @@ function createInterproc(deps) {
         // loaders or static dispatch tables).
         if (isScalarWideningCandidate(pa) && isScalarWideningCandidate(ca) && !D.equals(pa, ca) &&
             !isFiniteTableDispatchKey(calleeFn, calleeInit, state, ai, ca, parentRootHeapUsedFns)) {
-          const wv = widenScalarPair(pa, ca);
+          const wv = widenScalarPair(ctx, loc, pa, ca);
           widenedArgs.push(wv);
           didWidenAny = true;
           if (!widenedScalarSlots) widenedScalarSlots = [];
@@ -609,7 +633,7 @@ function createInterproc(deps) {
         if (!capScalarMap) capScalarMap = new Map();
         const prevCv = baseCapMap ? baseCapMap.get(ref.objId) : undefined;
         if (prevRecFrame && prevCv && !D.leq(cv, prevCv, ctx.typeDB)) {
-          const wv = widenScalarPair(prevCv, cv);
+          const wv = widenScalarPair(ctx, loc, prevCv, cv);
           capScalarMap.set(ref.objId, wv);
           if (!D.leq(wv, prevCv, ctx.typeDB)) {
             hasFreshCapScalar = true;
@@ -807,7 +831,7 @@ function createInterproc(deps) {
             const cv = curCell.fields[fk];
             if (!isScalarWideningCandidate(pv) || !isScalarWideningCandidate(cv)) continue;
             if (D.leq(cv, pv, ctx.typeDB)) continue;
-            const wv = widenScalarPair(pv, cv);
+            const wv = widenScalarPair(ctx, loc, pv, cv);
             if (!D.leq(wv, pv, ctx.typeDB)) {
               if (!nf) nf = Object.assign(Object.create(null), curCell.fields);
               nf[fk] = wv;
@@ -1070,8 +1094,7 @@ function createInterproc(deps) {
       directArgRegs, paramToCallerDyn, parentBranchTestSyms, parentReadLog,
       rawPreCallHeap, thisObjIdForDyn,
     } = summaryMeta;
-    let { cacheHit, calleeResult, isFpHit } = lookupCallSummary({
-      ...summaryMeta,
+    let { cacheHit, calleeResult, isFpHit } = lookupCallSummary(summaryMeta, {
       activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
       enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
       loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state, thisValue,
@@ -1147,8 +1170,7 @@ function createInterproc(deps) {
         }
         return finishPostWalk();
       };
-      const walkOut = runCalleeWalkAndFixpoint({
-        ...summaryMeta,
+      const walkOut = runCalleeWalkAndFixpoint(summaryMeta, {
         activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
       });
       if (walkOut && typeof walkOut.then === 'function') {

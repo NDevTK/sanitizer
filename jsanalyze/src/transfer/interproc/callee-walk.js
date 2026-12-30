@@ -97,8 +97,9 @@ function forEachCellDiffValue(c, preC, fn) {
   return true;
 }
 
-function runCalleeWalkAndFixpoint(args) {
-  let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryDynSrcKeyByKey, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, siteCacheKeyNoFk, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
+function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
+  let { baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeSameValPairs, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerThisArgReg, callerThisDynKey, canParamMask, eff, entryDynEntryByKey, entryDynKeys, entryDynSrcKeyByKey, entryKeyOwnerRel, entryParamSregBindings, epochKey, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getFlowInputKey, getStructCanon, heapTag, noThisSafe, paramToCallerDyn, parentBranchTestSyms, parentReadLog, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, siteCacheKeyNoFk, slotFilterKeys, thisObjIdForDyn, valHasRefinedProps, valueHasHeapHandle } = summaryMeta;
+  let { activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue } = callArgs;
   const userInvokeStart = ctx.epochs.userInvoke || 0;
   const callerInLoopBlock = !!(ctx && ctx.step && ctx.step.inLoopBlock);
   const incomingResume = ctx.walk.resumeCallIn;
@@ -1587,18 +1588,22 @@ function runCalleeWalkAndFixpoint(args) {
   // param regs, excluding intraprocedural opaque-JSON entries) can keep
   // callee-local closures or fresh heap cells observable to the caller.
   const calleeExitThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
-  let calleeExitParamDynKeys = null;
-  if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
-    calleeExitParamDynKeys = new Set();
-    for (let pi = 0; pi < calleeFn.params.length; pi++) {
-      if (calleeFn.params[pi] != null) calleeExitParamDynKeys.add('r:' + calleeFn.params[pi]);
+  let calleeExitParamDynKeys = undefined;
+  const isExportableExitDynPart = (part) => {
+    if (part.startsWith('c:') || part.startsWith('p:')) return true;
+    if (calleeExitThisPrefix !== null && part.startsWith(calleeExitThisPrefix)) return true;
+    if (calleeExitParamDynKeys === undefined) {
+      if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+        calleeExitParamDynKeys = new Set();
+        for (let pi = 0; pi < calleeFn.params.length; pi++) {
+          if (calleeFn.params[pi] != null) calleeExitParamDynKeys.add('r:' + calleeFn.params[pi]);
+        }
+      } else {
+        calleeExitParamDynKeys = null;
+      }
     }
-  }
-  const isExportableExitDynPart = (part) => (
-    part.startsWith('c:') || part.startsWith('p:') ||
-    (calleeExitThisPrefix !== null && part.startsWith(calleeExitThisPrefix)) ||
-    !!(calleeExitParamDynKeys && calleeExitParamDynKeys.has(part))
-  );
+    return !!(calleeExitParamDynKeys && calleeExitParamDynKeys.has(part));
+  };
   const isExportableExitDynEntry = (dk, de) => {
     if (!de || (!de.specialOnly && (!de.val || de.val.kind === D.V.BOTTOM))) return false;
     const sep = dk.indexOf('\0');

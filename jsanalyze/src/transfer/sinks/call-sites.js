@@ -530,12 +530,89 @@ function createCallSites(deps) {
   });
 
   const _boundCallMetaCache = new WeakMap();
+  const _userClosureInstrCache = new WeakMap();
 
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
     let effType = (thisValue && thisValue.typeName) ||
       (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType) || null;
+
+    // Fast path for repeated plain user-closure calls at the same IR instruction:
+    // bypasses `ck` string concatenation and `callsByKey.get(ck)` hash lookup.
+    // Keyed by `ctx.epochs.recRollback` so `rollbackCtxForRecPass` truncations
+    // of `ctx.calls` / `callsByKey` invalidate cached records in O(1).
+    const isPlainUserClosure = !isConstruct && !!(callee && callee.kind === D.V.CLOSURE && loc);
+    const curRb = isPlainUserClosure ? ((ctx.epochs && ctx.epochs.recRollback) || 0) : 0;
+    let uCache = null;
+    if (isPlainUserClosure) {
+      uCache = _userClosureInstrCache.get(ctx.dedup.callsByKey);
+      if (!uCache) {
+        uCache = new WeakMap();
+        _userClosureInstrCache.set(ctx.dedup.callsByKey, uCache);
+      }
+      const hit = uCache.get(instr);
+      if (hit && hit.rb === curRb && hit.effType === effType && hit.loc === loc) {
+        const prev = hit.rec;
+        const maxLen = Math.max(prev.args.length, argValues.length);
+        for (let ai = 0; ai < maxLen; ai++) {
+          const pa = ai < prev.args.length ? prev.args[ai] : null;
+          const ca = ai < argValues.length ? argValues[ai] : null;
+          if (pa === ca && !(prev._argAcc && prev._argAcc[ai])) continue;
+          if (pa && ca) {
+            if (!pa.props && !pa.entries && !pa.blobContent &&
+                !ca.props && !ca.entries && !ca.blobContent) {
+              if (!prev._argAcc) {
+                prev._argAcc = [];
+                prev._argSeen = [];
+              }
+              let acc = prev._argAcc[ai];
+              let seen = prev._argSeen[ai];
+              if (!acc) {
+                acc = [pa];
+                seen = new Set([pa]);
+                prev._argAcc[ai] = acc;
+                prev._argSeen[ai] = seen;
+              }
+              if (!seen.has(ca)) {
+                seen.add(ca);
+                acc.push(ca);
+              }
+            } else {
+              let basePa = pa;
+              if (prev._argAcc && prev._argAcc[ai]) {
+                const acc = prev._argAcc[ai];
+                basePa = acc.length === 1 ? acc[0] : D.joinMany(acc, ctx.typeDB);
+                prev._argAcc[ai] = null;
+                prev._argSeen[ai] = null;
+              }
+              prev.args[ai] = joinCallArgWithProps(basePa, ca);
+            }
+          } else if (ca && !pa) {
+            prev.args[ai] = ca;
+          }
+        }
+        if (thisValue && (prev.thisArg !== thisValue || prev._thisAcc)) {
+          if (!prev.thisArg) {
+            prev.thisArg = thisValue;
+          } else {
+            if (!prev._thisAcc) {
+              prev._thisAcc = [prev.thisArg];
+              prev._thisSeen = new Set([prev.thisArg]);
+            }
+            if (!prev._thisSeen.has(thisValue)) {
+              prev._thisSeen.add(thisValue);
+              prev._thisAcc.push(thisValue);
+            }
+          }
+        }
+        const curPath = ctx.frame.path || null;
+        if (prev.pathFormula !== curPath) {
+          prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
+        }
+        return;
+      }
+    }
 
     // TypeDB-driven API classification (single source of truth for all consumers —
     // eliminates bare string name-matching FPs on shadowed globals or plain objects).
@@ -728,6 +805,7 @@ function createCallSites(deps) {
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
+      if (uCache) uCache.set(instr, { effType, loc, rb: curRb, rec: prev });
       const snappedArgs = needsHeapSnapshot
         ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
         : argValues;
@@ -840,6 +918,7 @@ function createCallSites(deps) {
       pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.callsByKey.set(ck, rec);
+    if (uCache) uCache.set(instr, { effType, loc, rb: curRb, rec });
     ctx.calls.push(rec);
   }
 

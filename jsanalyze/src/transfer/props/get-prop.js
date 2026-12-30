@@ -28,6 +28,37 @@ const { NON_CALLABLE_JSON_OR_PROTO_TYPES } = require('./json-closure.js');
 const { createGetPropOpaque } = require('./get-prop-opaque.js');
 const { getSaveOnlyGetProps, isCleanOwnWritableDataProp } = require('../primitives.js');
 
+function isCleanPrimPropAbsent(pName) {
+  return typeof pName === 'string' && pName.length > 0 &&
+    !/^\d+$/.test(pName) &&
+    !KNOWN_PRIM_PROTO_PROPS.String.has(pName) &&
+    !KNOWN_PRIM_PROTO_PROPS.Number.has(pName) &&
+    !KNOWN_PRIM_PROTO_PROPS.Boolean.has(pName);
+}
+
+function narrowUntypedJsonParent(val, typeDB) {
+  if (!val || val.kind === D.V.BOTTOM) return val;
+  if (val.kind === D.V.OPAQUE) {
+    if (val.jsonDecoded && !val.typeName && !val.typeNames) {
+      return Object.freeze(Object.assign({}, val, { typeName: 'Object', notNull: true }));
+    }
+    return val;
+  }
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    let changed = false;
+    let next = null;
+    for (let vi = 0; vi < val.variants.length; vi++) {
+      const vv = val.variants[vi];
+      if (vv && vv.kind === D.V.OPAQUE && vv.jsonDecoded && !vv.typeName && !vv.typeNames) {
+        if (!changed) { changed = true; next = val.variants.slice(); }
+        next[vi] = Object.freeze(Object.assign({}, vv, { typeName: 'Object', notNull: true }));
+      }
+    }
+    return changed ? D.disjunct(next, val.provenance, typeDB) : val;
+  }
+  return val;
+}
+
 function createGetProp(deps, hooks) {
   const {
     CLASS_PROTO_SUFFIX, DEFAULT_ITERATOR_METHOD, accessorClosures, allocSourceSym, classBodyMember, classProtoParentId, classPrototypeCells, dbType, domCellRead, getFunctionById, hasOwn, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isClosedShapeCell, markDefiniteThrow, markMayThrow, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, unwrapPromiseValue
@@ -182,46 +213,26 @@ function createGetProp(deps, hooks) {
       const curFnForNarrow = getFunctionById(ctx.module, ctx.step.currentFnId);
       const defsForNarrow = curFnForNarrow && curFnForNarrow._defs;
       if (defsForNarrow) {
-        const isCleanPrimPropAbsent = (pName) => (
-          typeof pName === 'string' && pName.length > 0 &&
-          !/^\d+$/.test(pName) &&
-          !KNOWN_PRIM_PROTO_PROPS.String.has(pName) &&
-          !KNOWN_PRIM_PROTO_PROPS.Number.has(pName) &&
-          !KNOWN_PRIM_PROTO_PROPS.Boolean.has(pName)
-        );
-        const narrowUntypedJsonParent = (val) => {
-          if (!val || val.kind === D.V.BOTTOM) return val;
-          if (val.kind === D.V.OPAQUE) {
-            if (val.jsonDecoded && !val.typeName && !val.typeNames) {
-              return Object.freeze(Object.assign({}, val, { typeName: 'Object', notNull: true }));
-            }
-            return val;
-          }
-          if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
-            let changed = false;
-            let next = null;
-            for (let vi = 0; vi < val.variants.length; vi++) {
-              const vv = val.variants[vi];
-              if (vv && vv.kind === D.V.OPAQUE && vv.jsonDecoded && !vv.typeName && !vv.typeNames) {
-                if (!changed) { changed = true; next = val.variants.slice(); }
-                next[vi] = Object.freeze(Object.assign({}, vv, { typeName: 'Object', notNull: true }));
-              }
-            }
-            return changed ? D.disjunct(next, val.provenance, ctx.typeDB) : val;
-          }
-          return val;
-        };
         let walkReg = instr.object;
-        const seenRegs = new Set();
-        while (walkReg != null && !seenRegs.has(walkReg)) {
-          seenRegs.add(walkReg);
+        let seenReg0 = null;
+        let seenRegs = null;
+        while (walkReg != null) {
+          if (seenReg0 === null) {
+            seenReg0 = walkReg;
+          } else if (walkReg === seenReg0) {
+            break;
+          } else {
+            if (!seenRegs) seenRegs = new Set([seenReg0]);
+            if (seenRegs.has(walkReg)) break;
+            seenRegs.add(walkReg);
+          }
           const defIns = defsForNarrow.get(walkReg);
           if (!defIns || defIns.op !== OP.GET_PROP || defIns.superProp ||
               defIns.propKind != null || defIns.object == null) break;
           if (!isCleanPrimPropAbsent(defIns.propName)) break;
           const pReg = defIns.object;
           const pVal = D.getReg(state, pReg);
-          const nVal = narrowUntypedJsonParent(pVal);
+          const nVal = narrowUntypedJsonParent(pVal, ctx.typeDB);
           if (nVal !== pVal) state = D.setReg(state, pReg, nVal);
           walkReg = pReg;
         }
@@ -270,15 +281,17 @@ function createGetProp(deps, hooks) {
         return D.setReg(state, instr.dest, dynHit.val);
       }
     }
+    const mayHaveAccessor = !!(ctx && ctx.tamper && ctx.tamper.hasAccessor &&
+      (ctx.tamper.accessorPropWildcard ||
+        (typeof instr.propName === 'string' && ctx.tamper.accessorPropNames.has(propNs + '\0' + instr.propName))));
+    const mayHaveProxy = !!(propNs !== 'private' && ctx && ctx.tamper && ctx.tamper.hasProxy);
     if (!instr.superProp && propNs === 'field' && typeof instr.propName === 'string' &&
         state.heap && state.heap._readLog &&
         obj && obj.kind === D.V.OBJECT && obj.objId &&
         !D.isDomCellKey(obj.objId) && !obj.objId.startsWith('builtin:') && !obj.objId.startsWith('env:') &&
-        !(ctx && ctx.tamper && (ctx.tamper.hasProxy ||
-          (ctx.tamper.hasAccessor &&
-            (ctx.tamper.accessorPropWildcard || ctx.tamper.accessorPropNames.has('field\0' + instr.propName)))))) {
-      const bsoKey = obj.objId + '\x00' + instr.propName;
-      if (ctx && ctx.frame && ctx.frame.blockStrongOverwritten && ctx.frame.blockStrongOverwritten.has(bsoKey)) {
+        !mayHaveProxy && !mayHaveAccessor) {
+      const bso = ctx && ctx.frame && ctx.frame.blockStrongOverwritten;
+      if (bso && bso.has(obj.objId + '\x00' + instr.propName)) {
         const sc = D.overlayGetStruct(state.heap, obj.objId);
         if (isCleanOwnWritableDataProp(sc, instr.propName)) {
           const fv = sc.fields[instr.propName];
@@ -316,6 +329,33 @@ function createGetProp(deps, hooks) {
         }
       }
     }
+    // Single-variant fast path: bypass `disjunctVariants` 1-element array
+    // allocation on the common non-disjunct receiver case.
+    if (!obj || obj.kind !== D.V.DISJUNCT) {
+      let singleSpecial = false;
+      if (obj && obj.kind !== D.V.BOTTOM && (mayHaveAccessor || mayHaveProxy)) {
+        if (mayHaveAccessor && accessorClosures(state, obj, 'get', instr.propName, propNs).length > 0) {
+          singleSpecial = true;
+        } else if (mayHaveProxy && obj.kind === D.V.OBJECT && obj.objId) {
+          const vc = (propNs !== 'symbol' && typeof instr.propName === 'string')
+            ? D.overlayGetField(state.heap, obj.objId, instr.propName)
+            : D.overlayGetStruct(state.heap, obj.objId);
+          if (vc && vc.kind === 'Proxy') singleSpecial = true;
+        }
+      }
+      if (!singleSpecial) {
+        if (!obj || obj.kind === D.V.BOTTOM) {
+          return D.setReg(state, instr.dest, D.bottom());
+        }
+        const raw = propLookupForVariant(ctx, state, obj, instr, loc);
+        const result = (obj._via && obj._via.length > 0) ? attachViaIfFlowCarrier(raw, obj._via) : raw;
+        const outState = D.setReg(state, instr.dest, result);
+        if (instr.propName === 'length' && !instr.propKind && !instr.superProp) {
+          return attachLengthDenseRel(state, outState, obj, instr, result, ctx, loc);
+        }
+        return outState;
+      }
+    }
     // Accessor / Proxy path: only taken when some receiver variant
     // has a getter for this name or is a Proxy cell, so the plain
     // data-property path below is bit-for-bit what it always was.
@@ -324,10 +364,6 @@ function createGetProp(deps, hooks) {
       ? rawVariants.filter(v => !isDefinitelyNullishVariant(v))
       : rawVariants;
     const variants = nonNullishVariants.length > 0 ? nonNullishVariants : rawVariants;
-    const mayHaveAccessor = !!(ctx && ctx.tamper && ctx.tamper.hasAccessor &&
-      (ctx.tamper.accessorPropWildcard ||
-        (typeof instr.propName === 'string' && ctx.tamper.accessorPropNames.has(propNs + '\0' + instr.propName))));
-    const mayHaveProxy = !!(propNs !== 'private' && ctx && ctx.tamper && ctx.tamper.hasProxy);
     let hasSpecial = false;
     if (mayHaveAccessor || mayHaveProxy) {
       for (const v of variants) {
@@ -654,9 +690,15 @@ function createGetProp(deps, hooks) {
       }
       return D.setReg(state, instr.dest, result);
     }
-    let outState = D.setReg(state, instr.dest, result);
-    if (instr.propName === 'length' && !instr.propKind && !instr.superProp &&
-        obj && obj.kind === D.V.OBJECT && obj.objId && state.heap &&
+    const outState = D.setReg(state, instr.dest, result);
+    if (instr.propName === 'length' && !instr.propKind && !instr.superProp) {
+      return attachLengthDenseRel(state, outState, obj, instr, result, ctx, loc);
+    }
+    return outState;
+  }
+
+  function attachLengthDenseRel(state, outState, obj, instr, result, ctx, loc) {
+    if (obj && obj.kind === D.V.OBJECT && obj.objId && state.heap &&
         result && result.kind !== D.V.BOTTOM) {
       const cell = D.overlayGetRaw(state.heap, obj.objId);
       if (cell && !cell.isDomCell && cell.kind !== 'Proxy' &&

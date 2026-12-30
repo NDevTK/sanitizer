@@ -173,6 +173,74 @@ function isGenStrictlySuperseded(exGen, newGen) {
   return exCount === newCount;
 }
 
+function tombstoneVariantSlot(list, idx, variantGenList, onTombstone, onTombstoneCtx) {
+  list[idx] = null;
+  if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
+  if (onTombstone) {
+    if (onTombstoneCtx) onTombstone.call(onTombstoneCtx, idx);
+    else onTombstone(idx);
+  }
+}
+
+function outerExactBucketMatches(existing, candidate, outerShrinkCand, newOuterLen, noMergeRegs, ownLoopPhiRegs, liveRegs) {
+  if (outerShrinkCand && newOuterLen !== null) {
+    if (readShrinkMeasure(existing, outerShrinkCand) !== newOuterLen) return false;
+  }
+  if (noMergeRegs && noMergeRegs.size > 0) {
+    for (const nmr of noMergeRegs) {
+      if (ownLoopPhiRegs && ownLoopPhiRegs.has(nmr)) continue;
+      if (liveRegs && !liveRegs.has(nmr)) continue;
+      const va = D.getReg(existing, nmr);
+      const vb = D.getReg(candidate, nmr);
+      if (va === vb || D.equals(va, vb)) continue;
+      // Only split buckets when at least one side is a concrete exact-loop
+      // value (e.g. for-in cursor / bounded array index); widened intervals
+      // collapse into one bucket so D14 finite termination always holds.
+      const aConc = !!(va && va.kind === D.V.CONCRETE);
+      const bConc = !!(vb && vb.kind === D.V.CONCRETE);
+      if (aConc || bConc) return false;
+    }
+  }
+  return true;
+}
+
+function computeNmTupleKey(st, nmRegs) {
+  let k = '';
+  for (let ri = 0; ri < nmRegs.length; ri++) {
+    const v = D.getReg(st, nmRegs[ri]);
+    if (!v || v.kind !== D.V.CONCRETE || (v.labels && v.labels.size > 0)) return null;
+    if (ri > 0) k += '\u0001';
+    k += D.canonKey(v.value);
+  }
+  return k;
+}
+
+function compactNmArray(list, arr) {
+  if (!arr || arr.length === 0) return;
+  let w = 0;
+  for (let r = 0; r < arr.length; r++) {
+    if (list[arr[r]]) arr[w++] = arr[r];
+  }
+  arr.length = w;
+}
+
+function pruneNmTombstones(list, useNmIndex, nmKey) {
+  if (!useNmIndex) return;
+  compactNmArray(list, list._nmWild);
+  if (nmKey !== null) {
+    const b = list._nmBuckets.get(nmKey);
+    if (b) {
+      compactNmArray(list, b);
+      if (b.length === 0) list._nmBuckets.delete(nmKey);
+    }
+  } else {
+    for (const [k, b] of list._nmBuckets) {
+      compactNmArray(list, b);
+      if (b.length === 0) list._nmBuckets.delete(k);
+    }
+  }
+}
+
 /**
  * Insert or merge a CFG block variant into `blockVariants.get(blockId)`.
  *
@@ -236,35 +304,6 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     onTombstone = null,
     onTombstoneCtx = null,
   } = opts || {};
-  const tombstoneSlot = (idx) => {
-    list[idx] = null;
-    if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
-    if (onTombstone) {
-      if (onTombstoneCtx) onTombstone.call(onTombstoneCtx, idx);
-      else onTombstone(idx);
-    }
-  };
-  const outerExactBucketMatches = (existing, candidate, newOuterLen) => {
-    if (outerShrinkCand && newOuterLen !== null) {
-      if (readShrinkMeasure(existing, outerShrinkCand) !== newOuterLen) return false;
-    }
-    if (noMergeRegs && noMergeRegs.size > 0) {
-      for (const nmr of noMergeRegs) {
-        if (ownLoopPhiRegs && ownLoopPhiRegs.has(nmr)) continue;
-        if (liveRegs && !liveRegs.has(nmr)) continue;
-        const va = D.getReg(existing, nmr);
-        const vb = D.getReg(candidate, nmr);
-        if (va === vb || D.equals(va, vb)) continue;
-        // Only split buckets when at least one side is a concrete exact-loop
-        // value (e.g. for-in cursor / bounded array index); widened intervals
-        // collapse into one bucket so D14 finite termination always holds.
-        const aConc = !!(va && va.kind === D.V.CONCRETE);
-        const bConc = !!(vb && vb.kind === D.V.CONCRETE);
-        if (aConc || bConc) return false;
-      }
-    }
-    return true;
-  };
   // Pure void-RETURN exit block under `discardReturn: true` (e.g. `forEach`
   // callbacks whose return value and exit splits are never inspected by the
   // caller): join all arriving states immediately into slot 0 via exact
@@ -349,7 +388,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           continue;
         }
       }
-      if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+      if (!outerExactBucketMatches(existing, newState, outerShrinkCand, newOuterLen, noMergeRegs, ownLoopPhiRegs, liveRegs)) continue;
       if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
       if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
         const mergedPath = D.widenPaths(existing.path, newState.path);
@@ -737,7 +776,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         const i = wbArr[bi];
         const existing = list[i];
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
-        if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+        if (!outerExactBucketMatches(existing, newState, outerShrinkCand, newOuterLen, noMergeRegs, ownLoopPhiRegs, liveRegs)) continue;
         if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
         if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
           const mergedPath = D.widenPaths(existing.path, newState.path);
@@ -789,7 +828,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         // dead regs, and outer widenGen so nothing is lost.
         let nextW = D.deriveState(joined, { _fromBlock: existing._fromBlock });
         let tombstoned = false;
-        let foldedIds = null;
+        let foldedIds = nextW.assumptionIds;
         let foldedRegs = nextW.regs;
         let foldedDeadChanged = false;
         let foldedHasRefProps = !!nextW._hasRefProps;
@@ -798,12 +837,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           if (j === i) continue;
           const peer = list[j];
           if (!peer) continue;
-          if (!outerExactBucketMatches(peer, nextW, newOuterLen)) continue;
+          if (!outerExactBucketMatches(peer, nextW, outerShrinkCand, newOuterLen, noMergeRegs, ownLoopPhiRegs, liveRegs)) continue;
           if (!pathImplies(peer.path, nextW.path)) continue;
           if (D.liveStateSubsumes(nextW, peer, liveRegs, typeDB, true, true, true, subDeadCtx)) {
             if (peer.assumptionIds && peer.assumptionIds.length > 0) {
-              if (!foldedIds) foldedIds = new Set(nextW.assumptionIds);
-              for (const id of peer.assumptionIds) foldedIds.add(id);
+              foldedIds = mergeStateIds(foldedIds, peer.assumptionIds);
             }
             if (keepDeadRegs) {
               const dm = D.mergeDeadRegs({ regs: foldedRegs }, peer, liveRegs, keepDeadRegs);
@@ -813,14 +851,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             if (variantGenList && i < variantGenList.length) {
               variantGenList[i] = mergeWidenGen(variantGenList[i], j < variantGenList.length ? variantGenList[j] : null);
             }
-            tombstoneSlot(j);
+            tombstoneVariantSlot(list, j, variantGenList, onTombstone, onTombstoneCtx);
             tombstoned = true;
           }
         }
-        if (foldedIds || foldedDeadChanged || foldedHasRefProps !== !!nextW._hasRefProps) {
+        if (foldedIds !== nextW.assumptionIds || foldedDeadChanged || foldedHasRefProps !== !!nextW._hasRefProps) {
           nextW = D.deriveState(nextW, {
             regs: foldedRegs,
-            assumptionIds: foldedIds ? Object.freeze(Array.from(foldedIds)) : nextW.assumptionIds,
+            assumptionIds: foldedIds,
             _fromBlock: existing._fromBlock,
             _hasRefProps: foldedHasRefProps,
           });
@@ -866,7 +904,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (!list[si]) continue;
         const exG = si < variantGenList.length ? variantGenList[si] : null;
         if (exG && isGenStrictlySuperseded(exG, inWidenGen)) {
-          tombstoneSlot(si);
+          tombstoneVariantSlot(list, si, variantGenList, onTombstone, onTombstoneCtx);
           anySuperseded = true;
         }
       }
@@ -893,7 +931,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             if (!ex) continue;
             if (pathImplies(ex.path, np) &&
                 D.liveStateSubsumes(newState, ex, liveRegs, typeDB, true, true, inLoopBlock)) {
-              tombstoneSlot(si);
+              tombstoneVariantSlot(list, si, variantGenList, onTombstone, onTombstoneCtx);
               anySuperseded = true;
             } else {
               idxs[w++] = si;
@@ -914,30 +952,31 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let nmKey = null;
   let useNmIndex = false;
   if (noMergeRegs && noMergeRegs.size > 0) {
-    const nmRegs = [];
-    for (const r of noMergeRegs) {
-      if (!liveRegs || liveRegs.has(r)) nmRegs.push(r);
+    let nmRegs;
+    let sig;
+    if (list._nmNoMergeRef === noMergeRegs && list._nmLiveRef === liveRegs) {
+      nmRegs = list._nmCachedRegs;
+      sig = list._nmCachedSig;
+    } else {
+      nmRegs = [];
+      for (const r of noMergeRegs) {
+        if (!liveRegs || liveRegs.has(r)) nmRegs.push(r);
+      }
+      if (nmRegs.length > 1) nmRegs.sort();
+      sig = nmRegs.length > 0 ? nmRegs.join('\0') : '';
+      list._nmNoMergeRef = noMergeRegs;
+      list._nmLiveRef = liveRegs;
+      list._nmCachedRegs = nmRegs;
+      list._nmCachedSig = sig;
     }
     if (nmRegs.length > 0) {
-      if (nmRegs.length > 1) nmRegs.sort();
-      const sig = nmRegs.join('\0');
-      const keyForState = (st) => {
-        let k = '';
-        for (let ri = 0; ri < nmRegs.length; ri++) {
-          const v = D.getReg(st, nmRegs[ri]);
-          if (!v || v.kind !== D.V.CONCRETE || (v.labels && v.labels.size > 0)) return null;
-          if (ri > 0) k += '\u0001';
-          k += D.canonKey(v.value);
-        }
-        return k;
-      };
       if (list._nmSig !== sig) {
         const buckets = new Map();
         const wild = [];
         for (let i = 0; i < list.length; i++) {
           const ex = list[i];
           if (!ex) continue;
-          const ek = keyForState(ex);
+          const ek = computeNmTupleKey(ex, nmRegs);
           if (ek === null) {
             wild.push(i);
           } else {
@@ -951,7 +990,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         list._nmWild = wild;
       }
       useNmIndex = true;
-      nmKey = keyForState(newState);
+      nmKey = computeNmTupleKey(newState, nmRegs);
       if (nmKey !== null) {
         const b = list._nmBuckets.get(nmKey);
         const w = list._nmWild;
@@ -965,30 +1004,6 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       }
     }
   }
-  const pruneNmTombstones = () => {
-    if (!useNmIndex) return;
-    const compact = (arr) => {
-      if (!arr || arr.length === 0) return;
-      let w = 0;
-      for (let r = 0; r < arr.length; r++) {
-        if (list[arr[r]]) arr[w++] = arr[r];
-      }
-      arr.length = w;
-    };
-    compact(list._nmWild);
-    if (nmKey !== null) {
-      const b = list._nmBuckets.get(nmKey);
-      if (b) {
-        compact(b);
-        if (b.length === 0) list._nmBuckets.delete(nmKey);
-      }
-    } else {
-      for (const [k, b] of list._nmBuckets) {
-        compact(b);
-        if (b.length === 0) list._nmBuckets.delete(k);
-      }
-    }
-  };
   const candLen = candIndices ? candIndices.length : list.length;
   // Both `liveStateSubsumes(existing, newState)` and `liveStateSubsumes(newState, existing)`
   // require identical path ASTs; bucket by structural path AST hash when scanning
@@ -1116,7 +1131,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   }
   let subsumedIdx = -1;
   let subsumedRegs = newState.regs;
-  let subsumedIds = null;
+  let subsumedIds = newState.assumptionIds;
   let subsumedFrom = newState._fromBlock;
   let subsumedHasRefProps = !!newState._hasRefProps;
   let subsumedGen = inWidenGen;
@@ -1141,12 +1156,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           );
           subsumedRegs = deadMerge.regs;
         }
-        if (!subsumedIds) subsumedIds = new Set(newState.assumptionIds);
-        for (const id of existing.assumptionIds) subsumedIds.add(id);
+        subsumedIds = mergeStateIds(subsumedIds, existing.assumptionIds);
         if (subsumedIdx < 0) {
           subsumedIdx = i;
         } else {
-          tombstoneSlot(i);
+          tombstoneVariantSlot(list, i, variantGenList, onTombstone, onTombstoneCtx);
           anySubsumedTombstoned = true;
         }
       }
@@ -1156,12 +1170,12 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (anySubsumedPathChanged && list._pathBuckets) list._pathBuckets = null;
     list[subsumedIdx] = D.deriveState(newState, {
       regs: subsumedRegs,
-      assumptionIds: Object.freeze(Array.from(subsumedIds)),
+      assumptionIds: subsumedIds,
       _fromBlock: subsumedFrom,
       _hasRefProps: subsumedHasRefProps,
     });
     if (variantGenList) variantGenList[subsumedIdx] = subsumedGen;
-    if (anySubsumedTombstoned) pruneNmTombstones();
+    if (anySubsumedTombstoned) pruneNmTombstones(list, useNmIndex, nmKey);
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
     }
@@ -1263,7 +1277,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
                 activeIdx < variantGenList.length ? variantGenList[activeIdx] : null
               );
             }
-            tombstoneSlot(activeIdx);
+            tombstoneVariantSlot(list, activeIdx, variantGenList, onTombstone, onTombstoneCtx);
             activeIdx = j;
             anyChanged = true;
             anyCascaded = true;
@@ -1272,7 +1286,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           }
         }
       }
-      if (anyCascaded) pruneNmTombstones();
+      if (anyCascaded) pruneNmTombstones(list, useNmIndex, nmKey);
       // Never re-enqueue a block solely because a DEAD register or audit
       // assumptionId list changed without changing any semantic value.
       return { added: anyChanged, variantIdx: activeIdx };
@@ -1369,7 +1383,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       let capPrunedAny = false;
       if (added && scanLen <= BOUNDS.MAX_BLOCK_VARIANTS * 2) {
         let capRegs = finalState.regs;
-        let capIds = null;
+        let capIds = finalState.assumptionIds;
         let capFrom = finalState._fromBlock;
         let capRefProps = !!finalState._hasRefProps;
         const capDeadCtx = getSubDeadCtx();
@@ -1389,15 +1403,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             const dm = D.mergeDeadRegs({ regs: capRegs }, peer, liveRegs, keepDeadRegs);
             capRegs = dm.regs;
           }
-          if (!capIds) capIds = new Set(finalState.assumptionIds);
-          for (const id of peer.assumptionIds) capIds.add(id);
-          tombstoneSlot(idx);
+          capIds = mergeStateIds(capIds, peer.assumptionIds);
+          tombstoneVariantSlot(list, idx, variantGenList, onTombstone, onTombstoneCtx);
           capPrunedAny = true;
         }
         if (capPrunedAny) {
           finalState = D.deriveState(finalState, {
             regs: capRegs,
-            assumptionIds: Object.freeze(Array.from(capIds)),
+            assumptionIds: capIds,
             _fromBlock: capFrom,
             _hasRefProps: capRefProps,
           });
@@ -1406,7 +1419,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       list[capTargetIdx] = finalState;
       if (variantGenList) variantGenList[capTargetIdx] = capGen;
       if ((pcChanged || capPrunedAny) && list._pathBuckets) list._pathBuckets = null;
-      if (capPrunedAny) pruneNmTombstones();
+      if (capPrunedAny) pruneNmTombstones(list, useNmIndex, nmKey);
       if (capCrossBucket && list._nmSig !== undefined) list._nmSig = undefined;
       return {
         added,
@@ -1441,15 +1454,6 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   }
   if (variantGenList) variantGenList[newIdx] = inWidenGen;
   return { added: true, variantIdx: newIdx };
-}
-
-// Tag a state with its arriving predecessor block so phi
-// resolution at the target block can pick the correct incoming
-// edge. `fromBlock` is null for the initial-state arrival at
-// the function entry.
-function withFromBlock(state, fromBlock) {
-  if (state && state._fromBlock === fromBlock) return state;
-  return D.deriveState(state, { _fromBlock: fromBlock });
 }
 
 // Drop expired value-level refinements of object fields (`refinedProps`) from
@@ -1492,16 +1496,20 @@ function stripRefinedProps(state, ctx, isLiveFn) {
 // ordinary heap cells cannot.
 function receiverMayBeNonOrdinary(state, recv) {
   if (!recv) return true;
-  const vs = D.disjunctVariants(recv);
-  for (let i = 0; i < vs.length; i++) {
-    const v = vs[i];
+  if (recv.kind === D.V.BOTTOM) return false;
+  const isDisj = recv.kind === D.V.DISJUNCT && Array.isArray(recv.variants);
+  const vs = isDisj ? recv.variants : null;
+  const len = isDisj ? vs.length : 1;
+  for (let i = 0; i < len; i++) {
+    const v = isDisj ? vs[i] : recv;
     if (!v || v.kind === D.V.BOTTOM) continue;
-    if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
-        v.kind === D.V.STR_PATTERN) continue;
-    if (v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) && (
+    const vk = v.kind;
+    if (vk === D.V.CONCRETE || vk === D.V.ONE_OF || vk === D.V.INTERVAL ||
+        vk === D.V.STR_PATTERN) continue;
+    if (vk === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) && (
         v.typeName === 'Boolean' || v.typeName === 'Number' || v.typeName === 'String' ||
         v.typeName === 'BigInt' || v.typeName === 'Symbol')) continue;
-    if (v.kind === D.V.OBJECT && v.objId) {
+    if (vk === D.V.OBJECT && v.objId) {
       const c = state.heap ? D.overlayGetRaw(state.heap, v.objId) : null;
       if (c && c.kind !== 'Proxy') continue;
     }
@@ -1514,7 +1522,6 @@ module.exports = {
   readShrinkMeasure,
   mergeWidenGen,
   insertVariant,
-  withFromBlock,
   stripRefinedProps,
   receiverMayBeNonOrdinary,
 };

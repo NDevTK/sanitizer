@@ -734,12 +734,26 @@ function createSummaryKeyBuilder(deps, hooks) {
     const parentReadLog = state.heap ? state.heap._readLog : undefined;
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
-    const getStructCanon = createStructCanonGetter({
-      activeForInKey, cacheArgsFp, calleeFn, calleeInit, closureCaptures, ctx, eff, effectiveArgs, elemAliasTag, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, liveRpTag, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
-    });
-    const { buildAlphaCanonFor, getAlphaCanon } = createAlphaCanonBuilders({
-      activeForInKey, calleeFn, calleeInit, callerPath, closureCaptures, ctx, effectiveArgs, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, recFpParts, thisValue,
-    });
+    let _structCanonGetter = null;
+    const getStructCanon = () => {
+      if (!_structCanonGetter) {
+        _structCanonGetter = createStructCanonGetter({
+          activeForInKey, cacheArgsFp, calleeFn, calleeInit, closureCaptures, ctx, eff, effectiveArgs, elemAliasTag, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, liveRpTag, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
+        });
+      }
+      return _structCanonGetter();
+    };
+    let _alphaBuilders = null;
+    const ensureAlphaBuilders = () => {
+      if (!_alphaBuilders) {
+        _alphaBuilders = createAlphaCanonBuilders({
+          activeForInKey, calleeFn, calleeInit, callerPath, closureCaptures, ctx, effectiveArgs, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, recFpParts, thisValue,
+        });
+      }
+      return _alphaBuilders;
+    };
+    const buildAlphaCanonFor = (maskStr, pureOk, epKey) => ensureAlphaBuilders().buildAlphaCanonFor(maskStr, pureOk, epKey);
+    const getAlphaCanon = () => ensureAlphaBuilders().getAlphaCanon();
 
     let flowInputKeyCache = null;
     const getFlowInputKey = () => {
