@@ -195,6 +195,40 @@ const tests = [
       assertEqual(trace.taintFlows.length, 1);
     },
   },
+  {
+    name: 'heap and ClosureCell merges preserve callable vs non-callable separation across captured branches',
+    fn: async () => {
+      const code = [
+        'function Ctor() {}',
+        'Ctor.prototype = { safe: true };',
+        'function attach(target, keys) {',
+        '  var arr = [];',
+        '  for (var i = 0; i < 80; i++) arr.push("k" + i);',
+        '  if (!arr.length) {',
+        '    target = this;',
+        '  }',
+        '  var isFn = typeof target === "function";',
+        '  keys.forEach(function (k) {',
+        '    if (isFn) {',
+        '      target.prototype[k] = function () { return 1; };',
+        '      if (typeof target !== "function") {',
+        '        document.getElementById("leak").innerHTML = location.hash;',
+        '      }',
+        '    }',
+        '  });',
+        '}',
+        'attach(Ctor, ["a", "b"]);',
+        'var parsed = JSON.parse(location.hash.slice(1));',
+        'var key = parsed.key;',
+        'if (typeof key === "object" && key !== null && Object.prototype.toString.call(key) === "[object Symbol]") {',
+        '  document.getElementById("sym").innerHTML = location.search;',
+        '}',
+      ].join('\n');
+      const trace = await api.analyze(code, { inputType: 'js', z3: false });
+      assertEqual(trace.partial, false);
+      assertEqual(trace.taintFlows.length, 0);
+    },
+  },
 ];
 
 module.exports = { tests };

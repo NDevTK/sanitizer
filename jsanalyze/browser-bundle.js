@@ -53028,6 +53028,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
       }
       if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+      if (hasCallabilityConflict(va, vb, typeDB)) return false;
       if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
         if (!(samePath && (leq(va, vb) || leq(vb, va) ||
               (!hasCallabilityConflict(va, vb, typeDB) && sameObjRefSigSet(va, vb)))) &&
@@ -53228,6 +53229,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
               if (!valueEquivalentForMerge(va, vb)) {
                 if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
                 if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+                if (hasCallabilityConflict(va, vb, typeDB)) return false;
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
                     !(samePath && (leq(va, vb) || leq(vb, va))) &&
                     !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
@@ -53368,6 +53370,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
                   if (!sameTopFormula(va, vb)) noConcreteDiff = false;
                 }
                 if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+                if (hasCallabilityConflict(va, vb, typeDB)) return false;
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                   if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
                       !(samePath && inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb)) &&
@@ -53460,6 +53463,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
                   if (!sameTopFormula(va, vb)) noConcreteDiff = false;
                 }
                 if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+                if (hasCallabilityConflict(va, vb, typeDB)) return false;
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                   if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
                       !(samePath && inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb)) &&
@@ -53560,6 +53564,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
               !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb));
             if (isPropCtrlForCell(k, f) || formulaBad ||
                 (hasClosureRec(va) && hasClosureRec(vb)) ||
+                hasCallabilityConflict(va, vb, typeDB) ||
                 (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
                   !(samePath && (leq(va, vb) || leq(vb, va))) &&
                   !isRecencySame &&
@@ -53637,6 +53642,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
                 if (!sameTopFormula(va, vb)) noConcreteDiff = false;
               }
               if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+              if (hasCallabilityConflict(va, vb, typeDB)) return false;
               if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                 if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
                     !(samePath && inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb)) &&
@@ -53766,6 +53772,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         return reject('fieldObjectRef', fKey);
       }
       if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return reject('fieldClosure', fKey);
+      if (hasCallabilityConflict(diffField.va, diffField.vb, typeDB)) return reject('fieldCallability', fKey);
     }
   }
 
