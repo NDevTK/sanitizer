@@ -1562,7 +1562,7 @@ function createCells(deps) {
       const parentCid = v.domCell.slice('celchild:'.length);
       if (isTrackedDomSubtreeCell(parentCid)) {
         D.noteAuxMetaRead(state.heap, parentCid, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
-        const tc = D.overlayGet(state.heap, parentCid);
+        const tc = D.overlayGetStruct(state.heap, parentCid);
         const dec = tc && !tc.isSummary && tc.meta &&
           !tc.meta.hasForeignChild && !tc.meta.domChildCleared
           ? tc.meta.domExactChildren : null;
@@ -1686,7 +1686,7 @@ function createCells(deps) {
       return true;
     }
     if (pv.domCell.startsWith('cel:') && !isFormOrGenericContainerVariant(pv)) {
-      const pc = D.overlayGet(st.heap, pv.domCell);
+      const pc = D.overlayGetStruct(st.heap, pv.domCell);
       return !!(pc && pc.meta && pc.meta.attachedDirectToDocRoot && !pc.meta.mayBeInForm && !pc.meta.hasFormAttr);
     }
     return false;
@@ -2351,12 +2351,13 @@ function createCells(deps) {
       if (isCel && (propLower === 'form' || docKey === 'docAttr:form')) {
         st = writeHeapMeta(st, v.domCell, 'hasFormAttr', D.concrete(true, 'boolean'));
         st = writeHeapMeta(st, v.domCell, 'mayBeInForm', D.concrete(true, 'boolean'));
-        const curCel = D.overlayGet(st.heap, v.domCell);
+        const curCel = D.overlayGetStruct(st.heap, v.domCell);
         return flushCelNamedToGlobal(st, curCel, true, ctx);
       }
       const isNamedAttr = docKey === 'docAttr:id' || docKey === 'docAttr:name' ||
         propLower === 'id' || propLower === 'name';
-      const celCell = isCel ? D.overlayGet(st.heap, v.domCell) : null;
+      if (!isNamedAttr && docKey !== 'doc:*') return st;
+      const celCell = isCel ? D.overlayGetStruct(st.heap, v.domCell) : null;
       const celDetachedNonForm = !!(isCel && isDetachedCelCell(st, v.domCell) &&
         !isFormOrGenericContainerVariant(v));
       const celDirectRootNonForm = !!(isCel && celCell && celCell.meta &&

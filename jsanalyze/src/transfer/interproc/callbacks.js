@@ -1321,7 +1321,12 @@ function createCallbackHelpers(deps, hooks) {
     }
     const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
       (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
-    const tgKey = (eventTarget && eventTarget.domCell) ? ('|tg=' + eventTarget.domCell) : '';
+    const rawTgCell = eventTarget && eventTarget.domCell;
+    const normTgCell = (typeof rawTgCell === 'string' &&
+        (rawTgCell.startsWith('cel:') || rawTgCell.startsWith('celchild:cel:')))
+      ? rawTgCell.replace(/@[cp]\d+/g, '')
+      : rawTgCell;
+    const tgKey = normTgCell ? ('|tg=' + normTgCell) : '';
     const curEvVal = evKey ? D.concrete(evKey, 'string', loc) : null;
     // Coalesce distinct event names registered at the exact same syntactic call
     // site (e.g. a loop registering 60+ delegated UI listeners onto one

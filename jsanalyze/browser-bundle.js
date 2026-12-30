@@ -84574,7 +84574,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       }
       const passSet = new Set(passList);
       let nextSchedOrder = 1;
-      let roundQueue = passList.map((cb) => ({
+      const makeQueueItem = (cb) => ({
         cb,
         schedOrder: nextSchedOrder++,
         started: false,
@@ -84585,30 +84585,31 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         startedPersistedHeap: null,
         epSnap: null,
         sliceCount: 0,
+        addedPausedFnId: false,
         baseSliceSteps: 0,
         baseSliceMs: 0,
         ownedColdCalleeFns: null,
-      }));
+      });
+      // Two-tier callback queue: drain real callbacks (`!cb.onlyIfUncalled`)
+      // before speculative uncalled global fallbacks (`cb.onlyIfUncalled`).
+      // This ensures real event handlers invoke their shared helpers first,
+      // letting `onlyIfUncalled` skip already-reached helpers in O(1) instead
+      // of walking them with `O:?` arguments while real handlers are paused.
+      let roundQueue = [];
+      let fallbackQueue = [];
+      for (let pi = 0; pi < passList.length; pi++) {
+        const cb = passList[pi];
+        if (cb && cb.onlyIfUncalled) fallbackQueue.push(makeQueueItem(cb));
+        else roundQueue.push(makeQueueItem(cb));
+      }
       const enqueueNewCallbacks = (targetQueue) => {
         for (let ni = 0; ni < callbacks.length; ni++) {
           const nc = callbacks[ni];
           if (!walkedOnce.has(nc) && !passSet.has(nc)) {
             passSet.add(nc);
-            targetQueue.push({
-              cb: nc,
-              schedOrder: nextSchedOrder++,
-              started: false,
-              sessionBox: null,
-              readLog: null,
-              preCbHeap: null,
-              cbWalkState: null,
-              startedPersistedHeap: null,
-              epSnap: null,
-              sliceCount: 0,
-              baseSliceSteps: 0,
-              baseSliceMs: 0,
-              ownedColdCalleeFns: null,
-            });
+            const qItem = makeQueueItem(nc);
+            if (nc && nc.onlyIfUncalled) fallbackQueue.push(qItem);
+            else targetQueue.push(qItem);
           }
         }
       };
@@ -84649,7 +84650,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       };
       ctx.walk.pausedColdCalleeFns = pausedColdCalleeFns;
       try {
-      while (roundQueue.length > 0) {
+      while (roundQueue.length > 0 || fallbackQueue.length > 0) {
+        if (roundQueue.length === 0) {
+          roundQueue = fallbackQueue;
+          fallbackQueue = [];
+        }
         const batch = roundQueue;
         roundQueue = [];
         for (let bi = 0; bi < batch.length; bi++) {
@@ -84657,7 +84662,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const cb = item.cb;
           checkAborted(ctx.signal);
           const pendingNow = Math.max(
-            (batch.length - bi) + roundQueue.length,
+            (batch.length - bi) + roundQueue.length + fallbackQueue.length,
             Math.max(0, callbacks.length - walkedOnce.size)
           );
           updateCbProgress(pendingNow);
@@ -84670,6 +84675,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             if (cbFnId && pausedFnIds.has(cbFnId)) {
               roundQueue.push(item);
               continue;
+            }
+            if (cbFnId) {
+              const coldOwner = pausedColdCalleeFns.get(cbFnId);
+              if (coldOwner && coldOwner !== item) {
+                roundQueue.push(item);
+                continue;
+              }
             }
             if (cb.opaqueFallback && cb.fn &&
                 (!cb.fn.params || cb.fn.params.length === 0) &&
@@ -84725,7 +84737,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
           // Only slice when a budget is active AND at least one distinct competing
           // sibling callback is waiting in this pass (exclude unstarted peers
-          // sharing `cbFnId`, which wait for this callback to populate `_summaryCache`).
+          // sharing `cbFnId` or waiting on a cold callee owned by `item`, which
+          // wait for this callback to populate `_summaryCache`).
           // Round 0 uses a proportional fair share `remaining / (remainingPeers + 1)`
           // so fast sibling callbacks never starve; subsequent retries of a sliced
           // callback escalate exponentially (`2^sliceCount * max(fair, base)`) so
@@ -84737,14 +84750,16 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (ctx.budget && !cb.native) {
             for (let pi = bi + 1; pi < batch.length; pi++) {
               const peer = batch[pi];
-              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+              const peerFnId = (!peer.started && peer.cb && peer.cb.fn && !peer.cb.native) ? peer.cb.fn.id : null;
+              if (peerFnId && ((cbFnId && peerFnId === cbFnId) || pausedColdCalleeFns.get(peerFnId) === item)) {
                 continue;
               }
               remainingPeers++;
             }
             for (let pi = 0; pi < roundQueue.length; pi++) {
               const peer = roundQueue[pi];
-              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+              const peerFnId = (!peer.started && peer.cb && peer.cb.fn && !peer.cb.native) ? peer.cb.fn.id : null;
+              if (peerFnId && ((cbFnId && peerFnId === cbFnId) || pausedColdCalleeFns.get(peerFnId) === item)) {
                 continue;
               }
               remainingPeers++;
@@ -84804,13 +84819,19 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (cbResult && cbResult.sliced) {
             if (!yieldedCold) item.sliceCount++;
             item.pausedOpaqueFlags = curOpaqueFlags();
-            if (cbFnId) pausedFnIds.add(cbFnId);
+            if (cbFnId && !item.addedPausedFnId) {
+              pausedFnIds.add(cbFnId);
+              item.addedPausedFnId = true;
+            }
             recordOwnedColdCallees(item);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
           }
-          if (cbFnId && item.sliceCount > 0) pausedFnIds.delete(cbFnId);
+          if (cbFnId && item.addedPausedFnId) {
+            pausedFnIds.delete(cbFnId);
+            item.addedPausedFnId = false;
+          }
           if (!cbResult) {
             registerWatchers(cb, null);
             enqueueNewCallbacks(batch);
@@ -97160,7 +97181,7 @@ function createCells(deps) {
       const parentCid = v.domCell.slice('celchild:'.length);
       if (isTrackedDomSubtreeCell(parentCid)) {
         D.noteAuxMetaRead(state.heap, parentCid, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
-        const tc = D.overlayGet(state.heap, parentCid);
+        const tc = D.overlayGetStruct(state.heap, parentCid);
         const dec = tc && !tc.isSummary && tc.meta &&
           !tc.meta.hasForeignChild && !tc.meta.domChildCleared
           ? tc.meta.domExactChildren : null;
@@ -97284,7 +97305,7 @@ function createCells(deps) {
       return true;
     }
     if (pv.domCell.startsWith('cel:') && !isFormOrGenericContainerVariant(pv)) {
-      const pc = D.overlayGet(st.heap, pv.domCell);
+      const pc = D.overlayGetStruct(st.heap, pv.domCell);
       return !!(pc && pc.meta && pc.meta.attachedDirectToDocRoot && !pc.meta.mayBeInForm && !pc.meta.hasFormAttr);
     }
     return false;
@@ -97949,12 +97970,13 @@ function createCells(deps) {
       if (isCel && (propLower === 'form' || docKey === 'docAttr:form')) {
         st = writeHeapMeta(st, v.domCell, 'hasFormAttr', D.concrete(true, 'boolean'));
         st = writeHeapMeta(st, v.domCell, 'mayBeInForm', D.concrete(true, 'boolean'));
-        const curCel = D.overlayGet(st.heap, v.domCell);
+        const curCel = D.overlayGetStruct(st.heap, v.domCell);
         return flushCelNamedToGlobal(st, curCel, true, ctx);
       }
       const isNamedAttr = docKey === 'docAttr:id' || docKey === 'docAttr:name' ||
         propLower === 'id' || propLower === 'name';
-      const celCell = isCel ? D.overlayGet(st.heap, v.domCell) : null;
+      if (!isNamedAttr && docKey !== 'doc:*') return st;
+      const celCell = isCel ? D.overlayGetStruct(st.heap, v.domCell) : null;
       const celDetachedNonForm = !!(isCel && isDetachedCelCell(st, v.domCell) &&
         !isFormOrGenericContainerVariant(v));
       const celDirectRootNonForm = !!(isCel && celCell && celCell.meta &&
@@ -104306,15 +104328,13 @@ function snapshotEpochs(ctx) {
   const tamperedMethodsKey = (rec && rec.tmRef === tmRef && rec.tmSize === tmSize)
     ? rec.snap.tamperedMethodsKey
     : (tmSize > 0 ? Array.from(tmRef).sort().join(',') : '');
-  const tagBase = (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
-    (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
+  const tagBase = (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
     (opaqueBits ? '|ob=' + opaqueBits : '') +
     (opaqueCallableKeysEpoch ? '|ck=' + opaqueCallableKeysEpoch : '');
   const tagMc = mutCount
-    ? ((jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
-        (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
+    ? ((tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
         (builtinProtoTouched ? '|bp=1' : '') +
@@ -104387,7 +104407,6 @@ function epochCacheTag(ep, includeMutCount, includePromiseEpoch) {
     return pePrefix ? (pePrefix + core) : core;
   }
   return pePrefix +
-    (ep.jobInvalidatedKey ? '|inv=' + ep.jobInvalidatedKey : '') +
     (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
@@ -123273,23 +123292,6 @@ function createArrayMethods(deps, helpers) {
           labels = mergeLabelSets(labels, elemTaint.labels);
         }
         for (const id of elemTaint.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
-        // Sanitizer facts of the joined string (src/taint-facts.js): an
-        // exact array is a concatenation in program order; otherwise the
-        // number of pieces (and separators) is attacker-influenced.
-        let finalSan = null;
-        {
-          const exactJoin = info.exactLen !== null && info.numKeys.length === info.exactLen;
-          const joinParts = [];
-          if (exactJoin) {
-            for (let ji = 0; ji < info.exactLen; ji++) {
-              joinParts.push(info.fields[String(ji)] || D.concrete('', 'string', loc));
-            }
-          } else {
-            for (const ev of info.elemVals) if (ev) joinParts.push(ev);
-            if (widenedCoerced) joinParts.push(widenedCoerced);
-          }
-          finalSan = TF.joinFacts(ctx.typeDB, joinParts, sepVal, exactJoin);
-        }
         // Single-element `[x].join(sep)` (or 0-or-1 element `[x].filter(pred).join(sep)`)
         // never inserts `sep`; map `x == null ? "" : String(x)` pointwise over
         // `Disjunct` variants so `strPattern`, concrete strings, formulas, and
@@ -123324,6 +123326,19 @@ function createArrayMethods(deps, helpers) {
             if (acc0) return { state, value: acc0 };
           }
         }
+        const computeFinalSan = () => {
+          const exactJoin = info.exactLen !== null && info.numKeys.length === info.exactLen;
+          const joinParts = [];
+          if (exactJoin) {
+            for (let ji = 0; ji < info.exactLen; ji++) {
+              joinParts.push(info.fields[String(ji)] || D.concrete('', 'string', loc));
+            }
+          } else {
+            for (const ev of info.elemVals) if (ev) joinParts.push(ev);
+            if (widenedCoerced) joinParts.push(widenedCoerced);
+          }
+          return TF.joinFacts(ctx.typeDB, joinParts, sepVal, exactJoin);
+        };
         // Exact concrete fold when length and every element + separator are concrete.
         if (info.exactLen !== null && sepConcInfo &&
             info.numKeys.length === info.exactLen) {
@@ -123341,10 +123356,17 @@ function createArrayMethods(deps, helpers) {
           if (allConcrete) {
             let out = D.concrete(parts.join(sepConcInfo.str), 'string', loc, labels);
             if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
-            if (finalSan && labels.size > 0) out = D.withSanitizedFor(out, finalSan);
+            if (labels.size > 0) {
+              const finalSan = computeFinalSan();
+              if (finalSan) out = D.withSanitizedFor(out, finalSan);
+            }
             return { state, value: out };
           }
         }
+        // Sanitizer facts of the joined string (src/taint-facts.js): an
+        // exact array is a concatenation in program order; otherwise the
+        // number of pieces (and separators) is attacker-influenced.
+        const finalSan = computeFinalSan();
         // Symbolic formula concat when length is exact and separator is concrete.
         let formula = null;
         if (info.exactLen !== null && sepConcInfo &&
@@ -155728,7 +155750,12 @@ function createCallbackHelpers(deps, hooks) {
     }
     const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
       (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
-    const tgKey = (eventTarget && eventTarget.domCell) ? ('|tg=' + eventTarget.domCell) : '';
+    const rawTgCell = eventTarget && eventTarget.domCell;
+    const normTgCell = (typeof rawTgCell === 'string' &&
+        (rawTgCell.startsWith('cel:') || rawTgCell.startsWith('celchild:cel:')))
+      ? rawTgCell.replace(/@[cp]\d+/g, '')
+      : rawTgCell;
+    const tgKey = normTgCell ? ('|tg=' + normTgCell) : '';
     const curEvVal = evKey ? D.concrete(evKey, 'string', loc) : null;
     // Coalesce distinct event names registered at the exact same syntactic call
     // site (e.g. a loop registering 60+ delegated UI listeners onto one
@@ -156414,7 +156441,9 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       incomingResume.pathKey === pathKey &&
       incomingResume.cacheArgsFp === cacheArgsFp &&
       rfIdle(incomingResume.ownRecFixpoint)) {
-    const curEpTag = epochCacheTag(snapshotEpochs(ctx), false, true);
+    const curSnap = snapshotEpochs(ctx);
+    const curEpTag = epochCacheTag(curSnap, false, true);
+    const curJobInv = curSnap.jobInvalidatedKey || '';
     const curRb = ctx.epochs.recRollback || 0;
     const curJE = ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0;
     const curJPE = ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0;
@@ -156428,6 +156457,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       incomingResume.pausedInnerHtmlLen === (ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0);
     const epochOrSideUnchanged =
       incomingResume.pausedEpochTag === curEpTag &&
+      incomingResume.pausedJobInvalidated === curJobInv &&
       incomingResume.pausedJsonEscSize === curJE &&
       incomingResume.pausedJsonProtoEscSize === curJPE &&
       incomingResume.pausedPwTotal === curPw;
@@ -156959,6 +156989,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
           if (sliceArgs && sliceArgs.length > 0) {
             nextAccumArgsIds = prevArgsIds ? prevArgsIds.concat(sliceArgs) : sliceArgs.slice();
           }
+          const pauseSnap = snapshotEpochs(ctx);
           ctx.walk.resumeCallOut = {
             fnId: calleeFn.id,
             instrId: instr && instr._id,
@@ -157036,7 +157067,8 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             accumSideOutput: (activeResume ? activeResume.accumSideOutput : 0) + ((ctx.epochs.sideOutput || 0) - sliceSideOutputStart),
             accumSiteAlloc: (activeResume ? activeResume.accumSiteAlloc : 0) + ((ctx.epochs.siteAlloc || 0) - sliceSiteAllocStart),
             accumForInKeyUsed: (activeResume ? activeResume.accumForInKeyUsed : 0) + ((ctx.epochs.forInKeyUsed || 0) - sliceForInKeyUsedStart),
-            pausedEpochTag: epochCacheTag(snapshotEpochs(ctx), false, true),
+            pausedEpochTag: epochCacheTag(pauseSnap, false, true),
+            pausedJobInvalidated: pauseSnap.jobInvalidatedKey || '',
             pausedRecRollback: ctx.epochs.recRollback || 0,
             pausedFlowEmit: ctx.epochs.flowEmit || 0,
             pausedCbsLen: ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0,
@@ -172580,6 +172612,14 @@ function lookupCallSummary(summaryMeta, callArgs) {
           }
           return false;
         }
+        const curJobInv = (preEp && preEp.jobInvalidatedKey) || '';
+        if (e.requiredJobInvalidated !== undefined && e.requiredJobInvalidated !== curJobInv) {
+          if (trackMiss) {
+            lastGuardReason = 'epochDiff';
+            if (needGuardDetail) lastGuardDetail = 'jobInv:' + e.requiredJobInvalidated + '->' + curJobInv;
+          }
+          return false;
+        }
       }
       if (e.requiredSiteCtx != null && e.requiredSiteCtx !== getSiteCtxCached(e.siteAllocDepthFns, e.siteCtxFlags)) {
         if (trackMiss) {
@@ -174796,7 +174836,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     storeFpBucket,
   } = opts;
   const readSnap = cacheEntry.readSnap;
-  if (exactNoOpFlowReplay || cacheEntry.hasSideOutputs || cacheEntry.requiredEntryDynIdx || !(isPureStore || (canFpCache && readSnap))) return;
+  if (exactNoOpFlowReplay || cacheEntry.hasSideOutputs || cacheEntry.requiredEntryDynIdx || cacheEntry.requiredJobKey !== undefined || !(isPureStore || (canFpCache && readSnap))) return;
 
   const alphaOpts = {
     anyPathAllowed,
@@ -178488,6 +178528,7 @@ function storeCallSummary(args) {
       }
       if (ctx && ctx.gens && ctx.gens.jobSensitiveFns && ctx.gens.jobSensitiveFns.has(calleeFn)) {
         cacheEntry.requiredJobKey = ctx.gens.jobKey || '';
+        cacheEntry.requiredJobInvalidated = (preEp && preEp.jobInvalidatedKey) || '';
       }
       if (hasSideOutputs) {
         cacheEntry.hasSideOutputs = true;
@@ -196978,7 +197019,11 @@ function createSetProp(deps, hooks) {
             newState = markMayThrow(newState);
             continue;
           }
-          const cell = D.overlayGetField(newState.heap, writeDomCell, propName);
+          const needsFieldRead = !!(useWeak || (globalBuiltinCell && !defineOwnOnly && propKind !== 'symbol' &&
+            (propName === 'length' || propName === 'name')));
+          const cell = needsFieldRead
+            ? D.overlayGetField(newState.heap, writeDomCell, propName)
+            : D.overlayGetStruct(newState.heap, writeDomCell);
           // ECMA-262 §21.1.2 / §21.3.1 / §10.2.9 / §10.2.10: built-in numeric constants
           // (`Math.PI`, `Number.MAX_VALUE`, ...) and built-in constructor/function `length`/`name`
           // are non-writable data properties.
@@ -196999,9 +197044,9 @@ function createSetProp(deps, hooks) {
               }
             }
           }
-          const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
+          const oldVal = (useWeak && cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapField(newState, writeDomCell, propName, writeVal);
+          newState = writeHeapField(newState, writeDomCell, propName, writeVal, useWeak);
           if (cell && cell.meta && val && val.kind !== D.V.BOTTOM) {
             for (const mk in cell.meta) {
               if (!mk.startsWith('sk:')) continue;
@@ -197101,9 +197146,13 @@ function createSetProp(deps, hooks) {
                 htmlEscVal = D.withSanitizedFor(htmlEscVal, TF.textSerializationFacts(TF.factsOfValue(val)));
               }
             }
-            const oldIh = (cell && cell.fields) ? cell.fields.innerHTML : undefined;
-            const nextIh = (useWeak && oldIh !== undefined) ? D.join(oldIh, htmlEscVal) : htmlEscVal;
-            newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh);
+            let nextIh = htmlEscVal;
+            if (useWeak) {
+              const ihCell = D.overlayGetField(newState.heap, variant.domCell, 'innerHTML');
+              const oldIh = (ihCell && ihCell.fields) ? ihCell.fields.innerHTML : undefined;
+              if (oldIh !== undefined) nextIh = D.join(oldIh, htmlEscVal);
+            }
+            newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh, useWeak);
           }
         } else {
           if ((propName === 'innerHTML' || propName === 'outerHTML') &&

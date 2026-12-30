@@ -462,7 +462,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     storeFpBucket,
   } = opts;
   const readSnap = cacheEntry.readSnap;
-  if (exactNoOpFlowReplay || cacheEntry.hasSideOutputs || cacheEntry.requiredEntryDynIdx || !(isPureStore || (canFpCache && readSnap))) return;
+  if (exactNoOpFlowReplay || cacheEntry.hasSideOutputs || cacheEntry.requiredEntryDynIdx || cacheEntry.requiredJobKey !== undefined || !(isPureStore || (canFpCache && readSnap))) return;
 
   const alphaOpts = {
     anyPathAllowed,

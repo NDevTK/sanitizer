@@ -1518,6 +1518,7 @@ function storeCallSummary(args) {
       }
       if (ctx && ctx.gens && ctx.gens.jobSensitiveFns && ctx.gens.jobSensitiveFns.has(calleeFn)) {
         cacheEntry.requiredJobKey = ctx.gens.jobKey || '';
+        cacheEntry.requiredJobInvalidated = (preEp && preEp.jobInvalidatedKey) || '';
       }
       if (hasSideOutputs) {
         cacheEntry.hasSideOutputs = true;

@@ -316,6 +316,14 @@ function lookupCallSummary(summaryMeta, callArgs) {
           }
           return false;
         }
+        const curJobInv = (preEp && preEp.jobInvalidatedKey) || '';
+        if (e.requiredJobInvalidated !== undefined && e.requiredJobInvalidated !== curJobInv) {
+          if (trackMiss) {
+            lastGuardReason = 'epochDiff';
+            if (needGuardDetail) lastGuardDetail = 'jobInv:' + e.requiredJobInvalidated + '->' + curJobInv;
+          }
+          return false;
+        }
       }
       if (e.requiredSiteCtx != null && e.requiredSiteCtx !== getSiteCtxCached(e.siteAllocDepthFns, e.siteCtxFlags)) {
         if (trackMiss) {

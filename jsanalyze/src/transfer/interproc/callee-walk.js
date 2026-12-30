@@ -127,7 +127,9 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       incomingResume.pathKey === pathKey &&
       incomingResume.cacheArgsFp === cacheArgsFp &&
       rfIdle(incomingResume.ownRecFixpoint)) {
-    const curEpTag = epochCacheTag(snapshotEpochs(ctx), false, true);
+    const curSnap = snapshotEpochs(ctx);
+    const curEpTag = epochCacheTag(curSnap, false, true);
+    const curJobInv = curSnap.jobInvalidatedKey || '';
     const curRb = ctx.epochs.recRollback || 0;
     const curJE = ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0;
     const curJPE = ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0;
@@ -141,6 +143,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       incomingResume.pausedInnerHtmlLen === (ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0);
     const epochOrSideUnchanged =
       incomingResume.pausedEpochTag === curEpTag &&
+      incomingResume.pausedJobInvalidated === curJobInv &&
       incomingResume.pausedJsonEscSize === curJE &&
       incomingResume.pausedJsonProtoEscSize === curJPE &&
       incomingResume.pausedPwTotal === curPw;
@@ -672,6 +675,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
           if (sliceArgs && sliceArgs.length > 0) {
             nextAccumArgsIds = prevArgsIds ? prevArgsIds.concat(sliceArgs) : sliceArgs.slice();
           }
+          const pauseSnap = snapshotEpochs(ctx);
           ctx.walk.resumeCallOut = {
             fnId: calleeFn.id,
             instrId: instr && instr._id,
@@ -749,7 +753,8 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             accumSideOutput: (activeResume ? activeResume.accumSideOutput : 0) + ((ctx.epochs.sideOutput || 0) - sliceSideOutputStart),
             accumSiteAlloc: (activeResume ? activeResume.accumSiteAlloc : 0) + ((ctx.epochs.siteAlloc || 0) - sliceSiteAllocStart),
             accumForInKeyUsed: (activeResume ? activeResume.accumForInKeyUsed : 0) + ((ctx.epochs.forInKeyUsed || 0) - sliceForInKeyUsedStart),
-            pausedEpochTag: epochCacheTag(snapshotEpochs(ctx), false, true),
+            pausedEpochTag: epochCacheTag(pauseSnap, false, true),
+            pausedJobInvalidated: pauseSnap.jobInvalidatedKey || '',
             pausedRecRollback: ctx.epochs.recRollback || 0,
             pausedFlowEmit: ctx.epochs.flowEmit || 0,
             pausedCbsLen: ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0,

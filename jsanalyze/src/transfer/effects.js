@@ -1031,15 +1031,13 @@ function snapshotEpochs(ctx) {
   const tamperedMethodsKey = (rec && rec.tmRef === tmRef && rec.tmSize === tmSize)
     ? rec.snap.tamperedMethodsKey
     : (tmSize > 0 ? Array.from(tmRef).sort().join(',') : '');
-  const tagBase = (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
-    (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
+  const tagBase = (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
     (opaqueBits ? '|ob=' + opaqueBits : '') +
     (opaqueCallableKeysEpoch ? '|ck=' + opaqueCallableKeysEpoch : '');
   const tagMc = mutCount
-    ? ((jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
-        (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
+    ? ((tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
         (builtinProtoTouched ? '|bp=1' : '') +
@@ -1112,7 +1110,6 @@ function epochCacheTag(ep, includeMutCount, includePromiseEpoch) {
     return pePrefix ? (pePrefix + core) : core;
   }
   return pePrefix +
-    (ep.jobInvalidatedKey ? '|inv=' + ep.jobInvalidatedKey : '') +
     (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +

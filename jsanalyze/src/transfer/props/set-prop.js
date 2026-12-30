@@ -1694,7 +1694,11 @@ function createSetProp(deps, hooks) {
             newState = markMayThrow(newState);
             continue;
           }
-          const cell = D.overlayGetField(newState.heap, writeDomCell, propName);
+          const needsFieldRead = !!(useWeak || (globalBuiltinCell && !defineOwnOnly && propKind !== 'symbol' &&
+            (propName === 'length' || propName === 'name')));
+          const cell = needsFieldRead
+            ? D.overlayGetField(newState.heap, writeDomCell, propName)
+            : D.overlayGetStruct(newState.heap, writeDomCell);
           // ECMA-262 §21.1.2 / §21.3.1 / §10.2.9 / §10.2.10: built-in numeric constants
           // (`Math.PI`, `Number.MAX_VALUE`, ...) and built-in constructor/function `length`/`name`
           // are non-writable data properties.
@@ -1715,9 +1719,9 @@ function createSetProp(deps, hooks) {
               }
             }
           }
-          const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
+          const oldVal = (useWeak && cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapField(newState, writeDomCell, propName, writeVal);
+          newState = writeHeapField(newState, writeDomCell, propName, writeVal, useWeak);
           if (cell && cell.meta && val && val.kind !== D.V.BOTTOM) {
             for (const mk in cell.meta) {
               if (!mk.startsWith('sk:')) continue;
@@ -1817,9 +1821,13 @@ function createSetProp(deps, hooks) {
                 htmlEscVal = D.withSanitizedFor(htmlEscVal, TF.textSerializationFacts(TF.factsOfValue(val)));
               }
             }
-            const oldIh = (cell && cell.fields) ? cell.fields.innerHTML : undefined;
-            const nextIh = (useWeak && oldIh !== undefined) ? D.join(oldIh, htmlEscVal) : htmlEscVal;
-            newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh);
+            let nextIh = htmlEscVal;
+            if (useWeak) {
+              const ihCell = D.overlayGetField(newState.heap, variant.domCell, 'innerHTML');
+              const oldIh = (ihCell && ihCell.fields) ? ihCell.fields.innerHTML : undefined;
+              if (oldIh !== undefined) nextIh = D.join(oldIh, htmlEscVal);
+            }
+            newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh, useWeak);
           }
         } else {
           if ((propName === 'innerHTML' || propName === 'outerHTML') &&

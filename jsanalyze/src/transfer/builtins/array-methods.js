@@ -863,23 +863,6 @@ function createArrayMethods(deps, helpers) {
           labels = mergeLabelSets(labels, elemTaint.labels);
         }
         for (const id of elemTaint.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
-        // Sanitizer facts of the joined string (src/taint-facts.js): an
-        // exact array is a concatenation in program order; otherwise the
-        // number of pieces (and separators) is attacker-influenced.
-        let finalSan = null;
-        {
-          const exactJoin = info.exactLen !== null && info.numKeys.length === info.exactLen;
-          const joinParts = [];
-          if (exactJoin) {
-            for (let ji = 0; ji < info.exactLen; ji++) {
-              joinParts.push(info.fields[String(ji)] || D.concrete('', 'string', loc));
-            }
-          } else {
-            for (const ev of info.elemVals) if (ev) joinParts.push(ev);
-            if (widenedCoerced) joinParts.push(widenedCoerced);
-          }
-          finalSan = TF.joinFacts(ctx.typeDB, joinParts, sepVal, exactJoin);
-        }
         // Single-element `[x].join(sep)` (or 0-or-1 element `[x].filter(pred).join(sep)`)
         // never inserts `sep`; map `x == null ? "" : String(x)` pointwise over
         // `Disjunct` variants so `strPattern`, concrete strings, formulas, and
@@ -914,6 +897,19 @@ function createArrayMethods(deps, helpers) {
             if (acc0) return { state, value: acc0 };
           }
         }
+        const computeFinalSan = () => {
+          const exactJoin = info.exactLen !== null && info.numKeys.length === info.exactLen;
+          const joinParts = [];
+          if (exactJoin) {
+            for (let ji = 0; ji < info.exactLen; ji++) {
+              joinParts.push(info.fields[String(ji)] || D.concrete('', 'string', loc));
+            }
+          } else {
+            for (const ev of info.elemVals) if (ev) joinParts.push(ev);
+            if (widenedCoerced) joinParts.push(widenedCoerced);
+          }
+          return TF.joinFacts(ctx.typeDB, joinParts, sepVal, exactJoin);
+        };
         // Exact concrete fold when length and every element + separator are concrete.
         if (info.exactLen !== null && sepConcInfo &&
             info.numKeys.length === info.exactLen) {
@@ -931,10 +927,17 @@ function createArrayMethods(deps, helpers) {
           if (allConcrete) {
             let out = D.concrete(parts.join(sepConcInfo.str), 'string', loc, labels);
             if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
-            if (finalSan && labels.size > 0) out = D.withSanitizedFor(out, finalSan);
+            if (labels.size > 0) {
+              const finalSan = computeFinalSan();
+              if (finalSan) out = D.withSanitizedFor(out, finalSan);
+            }
             return { state, value: out };
           }
         }
+        // Sanitizer facts of the joined string (src/taint-facts.js): an
+        // exact array is a concatenation in program order; otherwise the
+        // number of pieces (and separators) is attacker-influenced.
+        const finalSan = computeFinalSan();
         // Symbolic formula concat when length is exact and separator is concrete.
         let formula = null;
         if (info.exactLen !== null && sepConcInfo &&

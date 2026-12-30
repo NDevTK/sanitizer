@@ -531,7 +531,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       }
       const passSet = new Set(passList);
       let nextSchedOrder = 1;
-      let roundQueue = passList.map((cb) => ({
+      const makeQueueItem = (cb) => ({
         cb,
         schedOrder: nextSchedOrder++,
         started: false,
@@ -542,30 +542,31 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         startedPersistedHeap: null,
         epSnap: null,
         sliceCount: 0,
+        addedPausedFnId: false,
         baseSliceSteps: 0,
         baseSliceMs: 0,
         ownedColdCalleeFns: null,
-      }));
+      });
+      // Two-tier callback queue: drain real callbacks (`!cb.onlyIfUncalled`)
+      // before speculative uncalled global fallbacks (`cb.onlyIfUncalled`).
+      // This ensures real event handlers invoke their shared helpers first,
+      // letting `onlyIfUncalled` skip already-reached helpers in O(1) instead
+      // of walking them with `O:?` arguments while real handlers are paused.
+      let roundQueue = [];
+      let fallbackQueue = [];
+      for (let pi = 0; pi < passList.length; pi++) {
+        const cb = passList[pi];
+        if (cb && cb.onlyIfUncalled) fallbackQueue.push(makeQueueItem(cb));
+        else roundQueue.push(makeQueueItem(cb));
+      }
       const enqueueNewCallbacks = (targetQueue) => {
         for (let ni = 0; ni < callbacks.length; ni++) {
           const nc = callbacks[ni];
           if (!walkedOnce.has(nc) && !passSet.has(nc)) {
             passSet.add(nc);
-            targetQueue.push({
-              cb: nc,
-              schedOrder: nextSchedOrder++,
-              started: false,
-              sessionBox: null,
-              readLog: null,
-              preCbHeap: null,
-              cbWalkState: null,
-              startedPersistedHeap: null,
-              epSnap: null,
-              sliceCount: 0,
-              baseSliceSteps: 0,
-              baseSliceMs: 0,
-              ownedColdCalleeFns: null,
-            });
+            const qItem = makeQueueItem(nc);
+            if (nc && nc.onlyIfUncalled) fallbackQueue.push(qItem);
+            else targetQueue.push(qItem);
           }
         }
       };
@@ -606,7 +607,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       };
       ctx.walk.pausedColdCalleeFns = pausedColdCalleeFns;
       try {
-      while (roundQueue.length > 0) {
+      while (roundQueue.length > 0 || fallbackQueue.length > 0) {
+        if (roundQueue.length === 0) {
+          roundQueue = fallbackQueue;
+          fallbackQueue = [];
+        }
         const batch = roundQueue;
         roundQueue = [];
         for (let bi = 0; bi < batch.length; bi++) {
@@ -614,7 +619,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const cb = item.cb;
           checkAborted(ctx.signal);
           const pendingNow = Math.max(
-            (batch.length - bi) + roundQueue.length,
+            (batch.length - bi) + roundQueue.length + fallbackQueue.length,
             Math.max(0, callbacks.length - walkedOnce.size)
           );
           updateCbProgress(pendingNow);
@@ -627,6 +632,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             if (cbFnId && pausedFnIds.has(cbFnId)) {
               roundQueue.push(item);
               continue;
+            }
+            if (cbFnId) {
+              const coldOwner = pausedColdCalleeFns.get(cbFnId);
+              if (coldOwner && coldOwner !== item) {
+                roundQueue.push(item);
+                continue;
+              }
             }
             if (cb.opaqueFallback && cb.fn &&
                 (!cb.fn.params || cb.fn.params.length === 0) &&
@@ -682,7 +694,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
           // Only slice when a budget is active AND at least one distinct competing
           // sibling callback is waiting in this pass (exclude unstarted peers
-          // sharing `cbFnId`, which wait for this callback to populate `_summaryCache`).
+          // sharing `cbFnId` or waiting on a cold callee owned by `item`, which
+          // wait for this callback to populate `_summaryCache`).
           // Round 0 uses a proportional fair share `remaining / (remainingPeers + 1)`
           // so fast sibling callbacks never starve; subsequent retries of a sliced
           // callback escalate exponentially (`2^sliceCount * max(fair, base)`) so
@@ -694,14 +707,16 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (ctx.budget && !cb.native) {
             for (let pi = bi + 1; pi < batch.length; pi++) {
               const peer = batch[pi];
-              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+              const peerFnId = (!peer.started && peer.cb && peer.cb.fn && !peer.cb.native) ? peer.cb.fn.id : null;
+              if (peerFnId && ((cbFnId && peerFnId === cbFnId) || pausedColdCalleeFns.get(peerFnId) === item)) {
                 continue;
               }
               remainingPeers++;
             }
             for (let pi = 0; pi < roundQueue.length; pi++) {
               const peer = roundQueue[pi];
-              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+              const peerFnId = (!peer.started && peer.cb && peer.cb.fn && !peer.cb.native) ? peer.cb.fn.id : null;
+              if (peerFnId && ((cbFnId && peerFnId === cbFnId) || pausedColdCalleeFns.get(peerFnId) === item)) {
                 continue;
               }
               remainingPeers++;
@@ -761,13 +776,19 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (cbResult && cbResult.sliced) {
             if (!yieldedCold) item.sliceCount++;
             item.pausedOpaqueFlags = curOpaqueFlags();
-            if (cbFnId) pausedFnIds.add(cbFnId);
+            if (cbFnId && !item.addedPausedFnId) {
+              pausedFnIds.add(cbFnId);
+              item.addedPausedFnId = true;
+            }
             recordOwnedColdCallees(item);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
           }
-          if (cbFnId && item.sliceCount > 0) pausedFnIds.delete(cbFnId);
+          if (cbFnId && item.addedPausedFnId) {
+            pausedFnIds.delete(cbFnId);
+            item.addedPausedFnId = false;
+          }
           if (!cbResult) {
             registerWatchers(cb, null);
             enqueueNewCallbacks(batch);
