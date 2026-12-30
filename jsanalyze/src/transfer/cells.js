@@ -2155,6 +2155,13 @@ function createCells(deps) {
 
   function staticDomReflectedProp(ctx, state, obj, propName, loc) {
     if (!obj || !obj.domCell || !obj.typeName || typeof propName !== 'string') return null;
+    if (propName === 'src' && obj.typeName === 'HTMLScriptElement' &&
+        typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:currentScript:')) {
+      const curFile = obj.domCell.slice('dom:currentScript:'.length);
+      const resolved = resolveReflectedUrlAttr(curFile, effectiveDocumentBaseUrl(ctx));
+      if (resolved !== null) return D.concrete(resolved, 'string', loc);
+      return null;
+    }
     const db = ctx ? ctx.typeDB : null;
     let isUrl = false;
     let attrName = null;

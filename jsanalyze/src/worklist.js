@@ -128,7 +128,7 @@ const {
   matchProbes,
   recordProbeObservation,
 } = require('./pipeline/context.js');
-const { bakePhis, computeBlockDynIdxRelevance } = require('./worklist/liveness.js');
+const { bakePhis, computeBlockLiveRefProps, computeBlockDynIdxRelevance } = require('./worklist/liveness.js');
 const {
   refineForBranch,
   noteMethodTamper,
@@ -140,6 +140,7 @@ const {
   mergeWidenGen,
   insertVariant,
   stripRefinedProps,
+  pruneDeadRefProps,
   receiverMayBeNonOrdinary,
 } = require('./worklist/variants.js');
 const { getFnCfgAnalysis } = require('./worklist/cfg-analysis.js');
@@ -2777,16 +2778,31 @@ class WorklistSession {
         nextRegs = prunedRegs;
       }
     }
+    let nextHasRefProps = !!baked._hasRefProps;
+    if (nextHasRefProps && isJoinOrHeader && !isTopFn && !fn.hasDirectEval) {
+      let liveRefProps = this.liveRefProps;
+      if (!liveRefProps) {
+        liveRefProps = computeBlockLiveRefProps(fn);
+        this.liveRefProps = liveRefProps;
+      }
+      const blkRefMap = liveRefProps.get(blockId);
+      if (blkRefMap) {
+        const refPruned = pruneDeadRefProps(nextRegs, blkRefMap, this.ctx, GEN.copyRefinementMeta);
+        nextRegs = refPruned.regs;
+        nextHasRefProps = refPruned.hasRefProps;
+      }
+    }
     let stamped = baked;
     if (nextRegs !== baked.regs || nextDynIdx !== baked.dynIdx || nextDenseRel !== baked.denseRel ||
-        baked._fromBlock !== targetFromBlock || nextAssumptionIds !== baked.assumptionIds) {
+        baked._fromBlock !== targetFromBlock || nextAssumptionIds !== baked.assumptionIds ||
+        nextHasRefProps !== !!baked._hasRefProps) {
       stamped = D.deriveState(baked, {
         regs: nextRegs,
         dynIdx: nextDynIdx,
         denseRel: nextDenseRel,
         _fromBlock: targetFromBlock,
         assumptionIds: nextAssumptionIds,
-        _hasRefProps: !!baked._hasRefProps,
+        _hasRefProps: nextHasRefProps,
       });
     }
     const curWidenGen = this.currentWidenGen;

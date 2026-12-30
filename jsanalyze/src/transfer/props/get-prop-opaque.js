@@ -809,28 +809,54 @@ function createGetPropOpaque(deps, hooks) {
       // in an HTML document, returns that `<script>` element (preserving its
       // static attributes, `src`, `id`, and `dataset`); in ES module scripts
       // and post-top-level async callbacks / event handlers, returns `null`.
-      if (obj.domCell === 'dom:global:document' && instr.propName === 'currentScript' &&
-          ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument) {
-        ctx.walk.currentScriptReads = (ctx.walk.currentScriptReads || 0) + 1;
-        if (ctx.walk.inTopLevelWalk && ctx.walk.activeTopScriptFile && ctx.htmlDomIndex.scriptAttrsByKey) {
-          const sMeta = ctx.htmlDomIndex.scriptAttrsByKey.get(ctx.walk.activeTopScriptFile);
-          if (sMeta) {
-            if (sMeta.isModule) {
-              return D.concrete(null, 'null', loc);
+      if (obj.domCell === 'dom:global:document' && instr.propName === 'currentScript') {
+        if (ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument) {
+          ctx.walk.currentScriptReads = (ctx.walk.currentScriptReads || 0) + 1;
+          if (ctx.walk.inTopLevelWalk && ctx.walk.activeTopScriptFile && ctx.htmlDomIndex.scriptAttrsByKey) {
+            const sMeta = ctx.htmlDomIndex.scriptAttrsByKey.get(ctx.walk.activeTopScriptFile);
+            if (sMeta) {
+              if (sMeta.isModule) {
+                return D.concrete(null, 'null', loc);
+              }
+              const useIdCell = !!(sMeta.id && ctx.htmlDomIndex.attrsById && ctx.htmlDomIndex.attrsById.get(sMeta.id));
+              const scCell = useIdCell
+                ? ('dom:getElementById(' + sMeta.id + ')')
+                : ('dom:script(' + ctx.walk.activeTopScriptFile + ')');
+              return D.withDomCell(
+                D.opaque(obj.assumptionIds || [], 'HTMLScriptElement', loc, obj.labels),
+                scCell
+              );
             }
-            const useIdCell = !!(sMeta.id && ctx.htmlDomIndex.attrsById && ctx.htmlDomIndex.attrsById.get(sMeta.id));
-            const scCell = useIdCell
-              ? ('dom:getElementById(' + sMeta.id + ')')
-              : ('dom:script(' + ctx.walk.activeTopScriptFile + ')');
-            return D.withDomCell(
-              D.opaque(obj.assumptionIds || [], 'HTMLScriptElement', loc, obj.labels),
-              scCell
-            );
+          } else if (!ctx.walk.inTopLevelWalk && !ctx.htmlDomIndex.hasUnloadedExternalScripts &&
+              ctx.closedWorld !== false) {
+            return D.concrete(null, 'null', loc);
           }
-        } else if (!ctx.walk.inTopLevelWalk && !ctx.htmlDomIndex.hasUnloadedExternalScripts &&
-            ctx.closedWorld !== false) {
-          return D.concrete(null, 'null', loc);
         }
+        if (ctx.walk.inTopLevelWalk) {
+          const curFile = ctx.walk.activeTopScriptFile || (loc && typeof loc.file === 'string' ? loc.file : null);
+          const isEsmFile = !!(curFile && ctx.module && ctx.module._esmFiles && ctx.module._esmFiles.has(curFile));
+          if (isEsmFile) {
+            ctx.walk.currentScriptReads = (ctx.walk.currentScriptReads || 0) + 1;
+            return D.concrete(null, 'null', loc);
+          }
+          if (curFile && !curFile.startsWith('<') && !/\.inline\.\d+\.js$/.test(curFile)) {
+            ctx.walk.currentScriptReads = (ctx.walk.currentScriptReads || 0) + 1;
+            const scEl = D.withDomCell(
+              D.opaque(obj.assumptionIds || [], 'HTMLScriptElement', loc, obj.labels),
+              'dom:currentScript:' + curFile
+            );
+            return D.disjunct([scEl, D.concrete(null, 'null', loc)], loc);
+          }
+        }
+      }
+      if (obj.typeName === 'HTMLScriptElement' && instr.propName === 'src' &&
+          typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:currentScript:') &&
+          !(obj.labels && obj.labels.size > 0)) {
+        const curFile = obj.domCell.slice('dom:currentScript:'.length);
+        const srcSym = allocSourceSym(ctx, null, loc, 'HTMLScriptElement.src:' + curFile, 'String', 'page', {
+          typeName: 'HTMLScriptElement', prop: 'src', file: curFile,
+        });
+        return D.withFormula(D.opaque(obj.assumptionIds || [], 'String', loc, D.EMPTY_LABELS), srcSym);
       }
       if (obj.jsonOrProto && obj.typeName === 'Function' && instr.propName === 'name' &&
           !obj.domCell && !(obj.typeNames && obj.typeNames.size > 1) &&

@@ -901,6 +901,21 @@ function refinementLiveAt(ctx, map, atMutCount) {
   return !!(sc && sc.diedAt > atMutCount);
 }
 
+function copyRefinementMeta(ctx, oldMap, newMap) {
+  if (!ctx || !ctx.gens || !oldMap || !newMap || oldMap === newMap) return;
+  const g = ctx.gens;
+  if (g.refinementEpoch && g.refinementEpoch.has(oldMap)) {
+    g.refinementEpoch.set(newMap, g.refinementEpoch.get(oldMap));
+  }
+  if (g.refinementScope && g.refinementScope.has(oldMap)) {
+    const sc = g.refinementScope.get(oldMap);
+    g.refinementScope.set(newMap, sc);
+    if (g.liveMaps && g.liveMaps.has(oldMap)) {
+      g.liveMaps.add(newMap);
+    }
+  }
+}
+
 function isMutatedSym(ctx, name) {
   return !!(ctx && ctx.gens && ctx.gens.mutatedSyms.has(name));
 }
@@ -908,7 +923,7 @@ function isMutatedSym(ctx, name) {
 module.exports = {
   INSTANCE_MARK,
   beginJob, noteSourceRead, invalidateSource, markOpaqueMutated, markObjHeapMutated, isMutatedSym,
-  noteFieldSymbol, noteRefinement, refinementLive, refinementLiveAt,
+  noteFieldSymbol, noteRefinement, copyRefinementMeta, refinementLive, refinementLiveAt,
   markCurrent, isCurrent, isInstance, baseOf, locationOf, instanceFor,
   enterJob, leaveJob, leaveJobResult,
 };

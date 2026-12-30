@@ -2283,6 +2283,11 @@ function tryMergeVariantStates(existing, incoming, opts) {
         const isDom = isDomCellKey(k);
         const isSummaryAccumulator = (k === 'dom:__untracked_writes__' || k === 'dom:__attrsDirty');
         const isTrackedCelCell = typeof k === 'string' && k.startsWith('cel:');
+        const isTrackedDomElCell = !isTrackedCelCell && isDom && !isSummaryAccumulator &&
+          !k.startsWith('dom:global:') && !k.startsWith('dom:bound:') &&
+          !k.endsWith('.style') && !k.endsWith('.dataset') && !k.endsWith('.attributes') &&
+          (k.startsWith('dom:getElementById(') || k.startsWith('dom:querySelector(') ||
+           k.startsWith('dom:Document.') || k.startsWith('dom:script('));
         const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (
           k.startsWith('builtin:') || k.startsWith('dom:global:') || k.startsWith('dom:bound:')
         );
@@ -2308,7 +2313,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           if (!ca) ca = emptyCell;
           if (!cb) cb = emptyCell;
         }
-        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell && !isTrackedCelCell) || !ca || !cb || !cellKindsMatch(ca.kind, cb.kind) || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
+        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell && !isTrackedCelCell && !isTrackedDomElCell) || !ca || !cb || !cellKindsMatch(ca.kind, cb.kind) || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
           return failOrDeadCell(k, ca, cb);
         }
         if (!setsEq(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) {
@@ -2327,7 +2332,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         const fa = ca.fields || EMPTY_FROZEN_OBJ_MAP;
         const fb = cb.fields || EMPTY_FROZEN_OBJ_MAP;
         const fieldDiffKeys = (fa !== fb) ? findFieldMapDiffKeys(fa, fb) : null;
-        if (isTrackedCelCell) {
+        if (isTrackedCelCell || isTrackedDomElCell) {
           let labelsOk = true;
           let noConcreteDiff = true;
           let anyDiff = maybeAbsentDiff;
@@ -2340,6 +2345,11 @@ function tryMergeVariantStates(existing, incoming, opts) {
           }
           if (fa !== fb) {
             const checkCelField = (f, hasA, hasB) => {
+              // On `dom:*` cells (`isDomCell: true`), `maybeAbsentFields` is not
+              // tracked; merging a field present on only one side would falsely
+              // claim it was overwritten on both branches. Require both sides to
+              // hold the field on `isTrackedDomElCell`.
+              if (isTrackedDomElCell && (!hasA || !hasB)) return false;
               const va = hasA ? (fa[f] || bottom()) : bottom();
               const vb = hasB ? (fb[f] || bottom()) : bottom();
               if (hasA && hasB && va === vb) return true;
@@ -2616,6 +2626,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           let labelsOk = true;
           let noCtrlDiff = true;
           let noConcreteDiff = true;
+          let diffFieldCount = 0;
           if (!metaEquiv) {
             const miRes = inspectMergeableMeta(ca.meta, cb.meta, false);
             if (!miRes) return failOrDeadCell(k, ca, cb);
@@ -2629,9 +2640,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
               const vb = hasB ? (fb[f] || bottom()) : bottom();
               if (hasB && va === vb) return true;
               if (!hasB || !valueEquivalentForMerge(va, vb)) {
+                diffFieldCount++;
                 if (isPropCtrlForCell(k, f)) {
-                  if (!hasB || !samePath || totalDiffs >= 1) return false;
+                  if (!samePath || totalDiffs >= 1 || diffFieldCount > 1 || !metaEquiv) return false;
                   noCtrlDiff = false;
+                } else if (!noCtrlDiff) {
+                  return false;
                 }
                 if (hasFormulaRec(va) || hasFormulaRec(vb)) {
                   if (!samePath ||
@@ -2661,8 +2675,14 @@ function tryMergeVariantStates(existing, incoming, opts) {
             };
             const checkPlainMetaBOnly = (f) => {
               const vb = fb[f] || bottom();
-              if (isPropCtrlForCell(k, f)) return false;
               if (!valueEquivalentForMerge(bottom(), vb)) {
+                diffFieldCount++;
+                if (isPropCtrlForCell(k, f)) {
+                  if (!samePath || totalDiffs >= 1 || diffFieldCount > 1 || !metaEquiv) return false;
+                  noCtrlDiff = false;
+                } else if (!noCtrlDiff) {
+                  return false;
+                }
                 if (hasFormulaRec(vb)) {
                   if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
                     return false;
@@ -2696,6 +2716,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
               }
             }
           }
+          if (!noCtrlDiff && (!labelsOk || diffFieldCount > 1)) return failOrDeadCell(k, ca, cb);
           if (anyDiff) {
             const allowCompPath = labelsOk && noCtrlDiff;
             const allowAnyPath = !!(allowCompPath && noConcreteDiff);
@@ -2805,13 +2826,21 @@ function tryMergeVariantStates(existing, incoming, opts) {
         if (plainMissingKey) {
           let labelsOk = true;
           let anyDiff = false;
+          let noCtrlDiff = true;
           let noConcreteDiff = true;
+          let diffFieldCount = 0;
           const checkMissA = (f, hasB) => {
             const va = fa[f] || bottom();
             const vb = hasB ? (fb[f] || bottom()) : bottom();
             if (hasB && va === vb) return true;
             if (!hasB || !valueEquivalentForMerge(va, vb)) {
-              if (isPropCtrlForCell(k, f)) return false;
+              diffFieldCount++;
+              if (isPropCtrlForCell(k, f)) {
+                if (!samePath || totalDiffs >= 1 || diffFieldCount > 1) return false;
+                noCtrlDiff = false;
+              } else if (!noCtrlDiff) {
+                return false;
+              }
               if (hasFormulaRec(va) || hasFormulaRec(vb)) {
                 if (!samePath ||
                     (!sameTopFormula(va, vb) &&
@@ -2840,8 +2869,14 @@ function tryMergeVariantStates(existing, incoming, opts) {
           };
           const checkMissBOnly = (f) => {
             const vb = fb[f] || bottom();
-            if (isPropCtrlForCell(k, f)) return false;
             if (!valueEquivalentForMerge(bottom(), vb)) {
+              diffFieldCount++;
+              if (isPropCtrlForCell(k, f)) {
+                if (!samePath || totalDiffs >= 1 || diffFieldCount > 1) return false;
+                noCtrlDiff = false;
+              } else if (!noCtrlDiff) {
+                return false;
+              }
               if (hasFormulaRec(vb)) {
                 if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
                   return false;
@@ -2874,10 +2909,13 @@ function tryMergeVariantStates(existing, incoming, opts) {
               if (!checkMissBOnly(f)) return failOrDeadCell(k, ca, cb);
             }
           }
+          if (!noCtrlDiff && (!labelsOk || diffFieldCount > 1)) return failOrDeadCell(k, ca, cb);
           if (anyDiff) {
             if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDeadCell(k, ca, cb);
-            const allowAnyPath = !!(labelsOk && noConcreteDiff);
-            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff: true, allowCompPath: labelsOk, allowAnyPath })) return failOrDeadCell(k, ca, cb);
+            const allowCompPath = labelsOk && noCtrlDiff;
+            const allowAnyPath = !!(allowCompPath && noConcreteDiff);
+            if (!samePath && !allowCompPath) return failOrDeadCell(k, ca, cb);
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff, allowCompPath, allowAnyPath })) return failOrDeadCell(k, ca, cb);
           }
           return true;
         }

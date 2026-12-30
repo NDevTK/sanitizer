@@ -3047,9 +3047,452 @@ function computeBlockDynIdxRelevance(fn, defs, universalGuardLoopOfBlock, univer
   return out;
 }
 
+// Compute (and cache) per-block backward liveness of value-level `refinedProps`
+// keys (`Map<blockId, Map<reg, '*' | Set<string>>>`). For every block `B`
+// (after `B`'s own PHIs are baked) and every register `r`:
+//   * `'*'` means `r` may escape (CALL/NEW/ALLOC/SET_PROP/GET_INDEX/RETURN/...)
+//     so ALL keys in `r.refinedProps` must be retained.
+//   * `Set<string>` means ONLY those property names can ever be observed on `r`
+//     (via `GET_PROP` or primitive coercion `toString`/`valueOf`) on any path
+//     from `B` onward; every other key in `r.refinedProps` is dead and safe to
+//     drop so independent property checks do not multiply block variants.
+//   * Absence means no `refinedProps` key on `r` is observable from `B` onward.
+// Strictly iterative fixed point; pure function of static IR/CFG.
+function computeBlockLiveRefProps(fn) {
+  if (fn._liveRefProps) return fn._liveRefProps;
+  const cfg = fn.cfg;
+  const ALL = '*';
+  const blocks = cfg.blocks;
+  const numBlocks = blocks.size;
+  if (numBlocks === 0) {
+    const empty = new Map();
+    fn._liveRefProps = empty;
+    return empty;
+  }
+
+  const hoistedCaptureRegs = new Set();
+  for (const [, block] of blocks) {
+    const seenInBlock = new Set();
+    for (const instr of block.instructions) {
+      if (instr.op === OP.FUNC && instr.captures) {
+        for (let ci = 0; ci < instr.captures.length; ci++) {
+          const c = instr.captures[ci];
+          if (!c) continue;
+          if (typeof c.outerReg === 'string' && (!c.slotKey || !seenInBlock.has(c.outerReg))) {
+            hoistedCaptureRegs.add(c.outerReg);
+          }
+          if (typeof c.finalOuterReg === 'string' && c.finalOuterReg !== c.outerReg) {
+            hoistedCaptureRegs.add(c.finalOuterReg);
+          }
+        }
+      }
+      if (instr.dest != null) seenInBlock.add(instr.dest);
+    }
+  }
+
+  // Keep parameter refinements at OP.RETURN for small read-only acyclic
+  // predicate/classifier helpers (matching `computeBlockLiveIn`'s `keepParamsAtReturn`).
+  let keepParamsAtReturn = false;
+  if (fn && Array.isArray(fn.params) && fn.params.length > 0 && fn.params.length <= 4 && numBlocks <= 24) {
+    let hasWrite = false;
+    let hasReturn = false;
+    for (const [, blk] of blocks) {
+      if (!blk) continue;
+      if (blk.terminator && blk.terminator.op === OP.RETURN && typeof blk.terminator.value === 'string') {
+        hasReturn = true;
+      }
+      const ins = blk.instructions;
+      if (ins) {
+        for (let i = 0; i < ins.length; i++) {
+          const op = ins[i] && ins[i].op;
+          if (op === OP.SET_PROP || op === OP.SET_INDEX || op === OP.SET_GLOBAL ||
+              op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+            hasWrite = true;
+            break;
+          }
+        }
+      }
+      if (hasWrite) break;
+    }
+    if (hasReturn && !hasWrite) {
+      let acyclic = true;
+      const color = new Map();
+      for (const [startBid] of blocks) {
+        if (color.has(startBid)) continue;
+        const stk = [[startBid, 0]];
+        color.set(startBid, 1);
+        while (stk.length > 0) {
+          const top = stk[stk.length - 1];
+          const blk = blocks.get(top[0]);
+          const succs = (blk && blk.succs) || [];
+          if (top[1] < succs.length) {
+            const next = succs[top[1]++];
+            const c = color.get(next) || 0;
+            if (c === 1) { acyclic = false; break; }
+            if (c === 0 && blocks.has(next)) {
+              color.set(next, 1);
+              stk.push([next, 0]);
+            }
+          } else {
+            color.set(top[0], 2);
+            stk.pop();
+          }
+        }
+        if (!acyclic) break;
+      }
+      keepParamsAtReturn = acyclic;
+    }
+  }
+
+  const addAll = (map, defSet, r) => {
+    if (typeof r !== 'string' || defSet.has(r)) return;
+    map.set(r, ALL);
+  };
+  const addProp = (map, defSet, r, prop) => {
+    if (typeof r !== 'string' || defSet.has(r)) return;
+    const prev = map.get(r);
+    if (prev === ALL) return;
+    if (!prev) {
+      const s = new Set();
+      s.add(prop);
+      map.set(r, s);
+    } else {
+      prev.add(prop);
+    }
+  };
+  const addCoerceProps = (map, defSet, r) => {
+    addProp(map, defSet, r, 'toString');
+    addProp(map, defSet, r, 'valueOf');
+  };
+  const addLiveBindings = (map, defSet, lb) => {
+    let cur = lb;
+    while (cur && cur !== Object.prototype) {
+      const ks = Object.keys(cur);
+      for (let ki = 0; ki < ks.length; ki++) {
+        addAll(map, defSet, cur[ks[ki]]);
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
+  };
+
+  const bidList = [];
+  const bidToIdx = new Map();
+  for (const [bid] of blocks) {
+    bidToIdx.set(bid, bidList.length);
+    bidList.push(bid);
+  }
+  const genMaps = new Array(numBlocks);
+  const defSets = new Array(numBlocks);
+  const phiDefSets = new Array(numBlocks);
+  const blockPhis = new Array(numBlocks);
+  const predIdx = new Array(numBlocks);
+  for (let i = 0; i < numBlocks; i++) predIdx[i] = [];
+
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const bid = bidList[bi];
+    const block = blocks.get(bid);
+    const succs = (block && block.succs) || [];
+    for (let si = 0; si < succs.length; si++) {
+      const sIdx = bidToIdx.get(succs[si]);
+      if (sIdx !== undefined) predIdx[sIdx].push(bi);
+    }
+    const gen = new Map();
+    const def = new Set();
+    const pDef = new Set();
+    const phis = [];
+    let hoistedDone = hoistedCaptureRegs.size === 0;
+    const markHoisted = () => {
+      if (hoistedDone) return;
+      hoistedDone = true;
+      for (const hr of hoistedCaptureRegs) addAll(gen, def, hr);
+    };
+
+    const instrs = block.instructions;
+    for (let ii = 0; ii < instrs.length; ii++) {
+      const instr = instrs[ii];
+      const op = instr.op;
+      if (op === OP.PHI) {
+        if (instr.dest != null) pDef.add(instr.dest);
+        phis.push(instr);
+        continue;
+      }
+      switch (op) {
+        case OP.GET_PROP:
+          markHoisted();
+          if (typeof instr.propName === 'string' && instr.propName.length > 0) {
+            addProp(gen, def, instr.object, instr.propName);
+          } else {
+            addAll(gen, def, instr.object);
+          }
+          addAll(gen, def, instr.superFallbackThis);
+          break;
+        case OP.BIN_OP: {
+          const bop = instr.operator;
+          if (bop === '===' || bop === '!==') {
+            // Strict equality never coerces or reads refinedProps.
+          } else if (bop === 'in' || bop === 'instanceof') {
+            addCoerceProps(gen, def, instr.left);
+          } else {
+            addCoerceProps(gen, def, instr.left);
+            addCoerceProps(gen, def, instr.right);
+          }
+          break;
+        }
+        case OP.UN_OP: {
+          const uop = instr.operator;
+          if (uop !== '!' && uop !== 'typeof' && uop !== 'void') {
+            addCoerceProps(gen, def, instr.operand);
+          }
+          break;
+        }
+        case OP.GET_INDEX:
+          markHoisted();
+          addAll(gen, def, instr.object);
+          addAll(gen, def, instr.key);
+          addAll(gen, def, instr.superFallbackThis);
+          break;
+        case OP.SET_PROP:
+          markHoisted();
+          addAll(gen, def, instr.object);
+          addAll(gen, def, instr.value);
+          break;
+        case OP.SET_INDEX:
+          markHoisted();
+          addAll(gen, def, instr.object);
+          addAll(gen, def, instr.key);
+          addAll(gen, def, instr.value);
+          break;
+        case OP.SET_GLOBAL:
+          addAll(gen, def, instr.value);
+          break;
+        case OP.DELETE_PROP:
+          markHoisted();
+          addAll(gen, def, instr.object);
+          break;
+        case OP.DELETE_INDEX:
+          markHoisted();
+          addAll(gen, def, instr.object);
+          addAll(gen, def, instr.key);
+          break;
+        case OP.YIELD:
+          addAll(gen, def, instr.value);
+          break;
+        case OP.ALLOC:
+          if (instr.entries) {
+            for (let ei = 0; ei < instr.entries.length; ei++) {
+              const e = instr.entries[ei];
+              addAll(gen, def, e.valReg);
+              addAll(gen, def, e.keyReg);
+              addAll(gen, def, e.reg);
+            }
+          }
+          if (instr.fields) {
+            for (let fi = 0; fi < instr.fields.length; fi++) {
+              const pair = instr.fields[fi];
+              if (Array.isArray(pair)) addAll(gen, def, pair[1]);
+            }
+          }
+          if (instr.getters) {
+            for (let gi = 0; gi < instr.getters.length; gi++) {
+              const pair = instr.getters[gi];
+              if (Array.isArray(pair)) addAll(gen, def, pair[1]);
+            }
+          }
+          if (instr.setters) {
+            for (let si = 0; si < instr.setters.length; si++) {
+              const pair = instr.setters[si];
+              if (Array.isArray(pair)) addAll(gen, def, pair[1]);
+            }
+          }
+          if (instr.meta) {
+            for (let mi = 0; mi < instr.meta.length; mi++) {
+              const pair = instr.meta[mi];
+              if (Array.isArray(pair)) addAll(gen, def, pair[1]);
+            }
+          }
+          if (instr.spreads) {
+            for (let si = 0; si < instr.spreads.length; si++) {
+              const sp = instr.spreads[si];
+              if (typeof sp === 'string') addAll(gen, def, sp);
+              else if (sp && sp.reg) addAll(gen, def, sp.reg);
+            }
+          }
+          if (instr.computed) {
+            for (let ci = 0; ci < instr.computed.length; ci++) {
+              const pair = instr.computed[ci];
+              addAll(gen, def, pair.keyReg);
+              addAll(gen, def, pair.valReg);
+            }
+          }
+          addAll(gen, def, instr.restSource);
+          break;
+        case OP.FUNC:
+          if (instr.captures) {
+            for (let ci = 0; ci < instr.captures.length; ci++) {
+              const c = instr.captures[ci];
+              if (c) {
+                addAll(gen, def, c.outerReg);
+                addAll(gen, def, c.finalOuterReg);
+              }
+            }
+          }
+          break;
+        case OP.CALL:
+          markHoisted();
+          addAll(gen, def, instr.callee);
+          addAll(gen, def, instr.thisArg);
+          if (instr.args) {
+            for (let ai = 0; ai < instr.args.length; ai++) addAll(gen, def, instr.args[ai]);
+          }
+          if (instr.liveBindings) addLiveBindings(gen, def, instr.liveBindings);
+          break;
+        case OP.NEW:
+          markHoisted();
+          addAll(gen, def, instr.ctor);
+          if (instr.args) {
+            for (let ai = 0; ai < instr.args.length; ai++) addAll(gen, def, instr.args[ai]);
+          }
+          if (instr.liveBindings) addLiveBindings(gen, def, instr.liveBindings);
+          break;
+        case OP.GET_THIS:
+          if (!instr.isNewTarget) addAll(gen, def, '__this__');
+          break;
+        case OP.CAST:
+          addAll(gen, def, instr.source);
+          addAll(gen, def, instr.catchFallbackReg);
+          break;
+        case OP.OPAQUE:
+          addAll(gen, def, instr.catchFallbackReg);
+          addAll(gen, def, instr.savedThrowReg);
+          addAll(gen, def, instr.savedDefReg);
+          break;
+        default:
+          break;
+      }
+      if (instr.dest != null) def.add(instr.dest);
+    }
+
+    const term = block.terminator;
+    if (term) {
+      if (term.op === OP.THROW) {
+        addAll(gen, def, term.value);
+      } else if (term.op === OP.RETURN) {
+        addAll(gen, def, term.value);
+        if (keepParamsAtReturn && fn.params) {
+          for (let pi = 0; pi < fn.params.length; pi++) addAll(gen, def, fn.params[pi]);
+        }
+        if (term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+            addAll(gen, def, term.exitSlotCopies[ci][1]);
+          }
+        }
+      }
+    }
+    if (bid === cfg.exit) {
+      if (fn._exitSlotFallbackCopies) {
+        for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+          addAll(gen, def, fn._exitSlotFallbackCopies[ci][1]);
+        }
+      }
+      if (fn._finalScope) {
+        const fs = fn._finalScope;
+        for (const k in fs) addAll(gen, def, fs[k]);
+      }
+    }
+
+    genMaps[bi] = gen;
+    defSets[bi] = def;
+    phiDefSets[bi] = pDef;
+    blockPhis[bi] = phis;
+  }
+
+  // Backward worklist fixpoint: `inMaps[bi]` holds live refinedProps needs
+  // immediately AFTER `bi`'s PHIs (matching `bakePhis` + `liveAfterPhis`).
+  const inMaps = new Array(numBlocks);
+  const wl = [];
+  const inWl = new Uint8Array(numBlocks);
+  for (let bi = numBlocks - 1; bi >= 0; bi--) {
+    const m = new Map();
+    for (const [r, need] of genMaps[bi]) {
+      m.set(r, need === ALL ? ALL : new Set(need));
+    }
+    inMaps[bi] = m;
+    if (m.size > 0) {
+      inWl[bi] = 1;
+      wl.push(bi);
+    }
+  }
+
+  const mergeNeed = (targetMap, targetDef, reg, need) => {
+    if (typeof reg !== 'string' || !need || targetDef.has(reg)) return false;
+    const prev = targetMap.get(reg);
+    if (prev === ALL) return false;
+    if (need === ALL) {
+      targetMap.set(reg, ALL);
+      return true;
+    }
+    if (!prev) {
+      targetMap.set(reg, new Set(need));
+      return true;
+    }
+    let changed = false;
+    for (const p of need) {
+      if (!prev.has(p)) {
+        prev.add(p);
+        changed = true;
+      }
+    }
+    return changed;
+  };
+
+  while (wl.length > 0) {
+    const bi = wl.pop();
+    inWl[bi] = 0;
+    const curIn = inMaps[bi];
+    if (curIn.size === 0) continue;
+    const pDef = phiDefSets[bi];
+    const phis = blockPhis[bi];
+    const preds = predIdx[bi];
+    for (let pi = 0; pi < preds.length; pi++) {
+      const pIdx = preds[pi];
+      const pBid = bidList[pIdx];
+      const pMap = inMaps[pIdx];
+      const pBodyDef = defSets[pIdx];
+      let pChanged = false;
+      for (const [r, need] of curIn) {
+        if (pDef.has(r)) continue;
+        if (mergeNeed(pMap, pBodyDef, r, need)) pChanged = true;
+      }
+      for (let hi = 0; hi < phis.length; hi++) {
+        const phi = phis[hi];
+        const dNeed = curIn.get(phi.dest);
+        if (!dNeed) continue;
+        const inc = phi.incoming;
+        for (let ii = 0; ii < inc.length; ii++) {
+          if (inc[ii].pred === pBid) {
+            if (mergeNeed(pMap, pBodyDef, inc[ii].value, dNeed)) pChanged = true;
+          }
+        }
+      }
+      if (pChanged && !inWl[pIdx]) {
+        inWl[pIdx] = 1;
+        wl.push(pIdx);
+      }
+    }
+  }
+
+  const out = new Map();
+  for (let bi = 0; bi < numBlocks; bi++) {
+    out.set(bidList[bi], inMaps[bi]);
+  }
+  fn._liveRefProps = out;
+  return out;
+}
+
 module.exports = {
   buildDefs,
   computeBlockLiveIn,
+  computeBlockLiveRefProps,
   computeBlockDynIdxRelevance,
   computeControlRelevant,
   computeRegUseProfiles,

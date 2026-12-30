@@ -19,23 +19,117 @@ function createWebBuiltins(deps) {
     resolveProxyChain, markMayThrow, markDefiniteThrow,
   } = deps;
 
-function isSafeBaseUrlArg(ctx, baseArg) {
-    if (!baseArg) return false;
-    if (baseArg.kind === D.V.CONCRETE && typeof baseArg.value === 'string') {
-      return /^https?:\/\//i.test(baseArg.value.trim());
+  function isStaticRelativeUrlString(s) {
+    if (typeof s !== 'string') return false;
+    // WHATWG URL §4.3: strip ASCII tabs/newlines and leading/trailing C0 controls + space.
+    const cleaned = s.replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+    if (cleaned.length === 0) return true;
+    // Reject protocol-relative (`//`, `/\`, `\/`, `\\`) which can redirect to an arbitrary host.
+    if ((cleaned[0] === '/' || cleaned[0] === '\\') && (cleaned[1] === '/' || cleaned[1] === '\\')) {
+      return false;
     }
-    if (baseArg.sanitizedFor && (baseArg.sanitizedFor.has('url') || baseArg.sanitizedFor.has('navigation'))) {
+    // Reject absolute schemes (`scheme:`) and leading backslashes.
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned) || cleaned[0] === '\\') return false;
+    return true;
+  }
+
+  function isStaticRelativeUrlVal(urlArg) {
+    if (!urlArg || urlArg.kind === D.V.BOTTOM) return false;
+    if (urlArg.kind === D.V.CONCRETE && typeof urlArg.value === 'string') {
+      return isStaticRelativeUrlString(urlArg.value);
+    }
+    if (urlArg.kind === D.V.ONE_OF && urlArg.typeName === 'string' &&
+        Array.isArray(urlArg.values) && urlArg.values.length > 0) {
+      return urlArg.values.every(isStaticRelativeUrlString);
+    }
+    return false;
+  }
+
+  function isSameOriginScriptSrcVariant(ctx, v, meta) {
+    if (v.labels && v.labels.size > 0) return false;
+    if (!meta || meta.typeName !== 'HTMLScriptElement' || meta.prop !== 'src') return false;
+    const ofile = (typeof meta.file === 'string' && meta.file) ||
+      (v.origin && typeof v.origin.file === 'string' && v.origin.file) ||
+      (meta.location && typeof meta.location.file === 'string' && meta.location.file) || '';
+    if (/^https?:\/\//i.test(ofile)) {
+      const ctxUrl = ctx && typeof ctx.contextUrl === 'string' ? ctx.contextUrl : '';
+      if (!ctxUrl || typeof URL !== 'function' || typeof URL.canParse !== 'function') return false;
+      if (!URL.canParse(ofile) || !URL.canParse(ctxUrl)) return false;
+      return new URL(ofile).origin === new URL(ctxUrl).origin;
+    }
+    return true;
+  }
+
+  function isSafeBaseUrlVariant(ctx, v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+      return /^https?:\/\//i.test(v.value.trim());
+    }
+    if (v.kind === D.V.ONE_OF && v.typeName === 'string' &&
+        Array.isArray(v.values) && v.values.length > 0) {
+      return v.values.every(s => typeof s === 'string' && /^https?:\/\//i.test(s.trim()));
+    }
+    if (v.sanitizedFor && (v.sanitizedFor.has('url') || v.sanitizedFor.has('navigation'))) {
       return true;
     }
-    if (baseArg.formula && baseArg.formula.symName && ctx && ctx.symbols) {
-      const meta = ctx.symbols.table[baseArg.formula.symName];
+    if (v.formula && v.formula.symName && ctx && ctx.symbols) {
+      const meta = ctx.symbols.table[v.formula.symName];
       if (meta && ((meta.typeName === 'Location' && (meta.prop === 'origin' || meta.prop === 'href')) ||
           (meta.typeName === 'Window' && meta.prop === 'origin') ||
-          (meta.typeName === 'Document' && (meta.prop === 'baseURI' || meta.prop === 'URL')))) {
+          (meta.typeName === 'Document' && (meta.prop === 'baseURI' || meta.prop === 'URL')) ||
+          (meta.typeName === 'HTMLScriptElement' && meta.prop === 'src' && !(v.labels && v.labels.size > 0)))) {
         return true;
       }
     }
     return false;
+  }
+
+  function isSameOriginBaseUrlVariant(ctx, v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+      const ctxUrl = ctx && typeof ctx.contextUrl === 'string' ? ctx.contextUrl : '';
+      if (!ctxUrl || typeof URL !== 'function' || typeof URL.canParse !== 'function') return false;
+      if (!URL.canParse(v.value) || !URL.canParse(ctxUrl)) return false;
+      return new URL(v.value).origin === new URL(ctxUrl).origin;
+    }
+    if (v.formula && v.formula.symName && ctx && ctx.symbols) {
+      const meta = ctx.symbols.table[v.formula.symName];
+      if (meta && ((meta.typeName === 'Location' && (meta.prop === 'origin' || meta.prop === 'href')) ||
+          (meta.typeName === 'Window' && meta.prop === 'origin') ||
+          (meta.typeName === 'Document' && (meta.prop === 'baseURI' || meta.prop === 'URL')) ||
+          isSameOriginScriptSrcVariant(ctx, v, meta))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isSafeBaseUrlArg(ctx, baseArg) {
+    if (!baseArg || baseArg.kind === D.V.BOTTOM) return false;
+    const vars = D.disjunctVariants(baseArg);
+    if (!vars || vars.length === 0) return false;
+    let sawAny = false;
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      sawAny = true;
+      if (!isSafeBaseUrlVariant(ctx, v)) return false;
+    }
+    return sawAny;
+  }
+
+  function isSameOriginBaseUrlArg(ctx, baseArg) {
+    if (!baseArg || baseArg.kind === D.V.BOTTOM) return false;
+    const vars = D.disjunctVariants(baseArg);
+    if (!vars || vars.length === 0) return false;
+    let sawAny = false;
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      sawAny = true;
+      if (!isSameOriginBaseUrlVariant(ctx, v)) return false;
+    }
+    return sawAny;
   }
 
 function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
@@ -125,9 +219,12 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         urlFields.hash = D.concrete(parsedUrl.hash, 'string', loc);
       }
     } else {
+      const hasBase = !isBaseUndefined;
+      const safeBase = hasBase && isSafeBaseUrlArg(ctx, baseArg);
+      const isUntaintedStaticRel = !isInputTainted && safeBase && isStaticRelativeUrlVal(urlArg);
       const urlLabels = isInputTainted
         ? reached.labels
-        : D.freezeSet(['url']);
+        : (isUntaintedStaticRel ? D.EMPTY_LABELS : D.freezeSet(['url']));
       const rawF = urlArg ? formulaForValue(ctx, urlArg, loc) : null;
       const rawPat = urlArg
         ? (urlArg.kind === D.V.STR_PATTERN ? (urlArg.pattern || urlArg) : urlArg.strPattern)
@@ -135,7 +232,6 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       const fPref = rawF ? SMT.extractStaticPrefix(rawF) : '';
       const pPref = (rawPat && typeof rawPat.prefix === 'string') ? rawPat.prefix : '';
       const staticPref = pPref.length > fPref.length ? pPref : fPref;
-      const hasBase = !isBaseUndefined;
       const isProvenAbsolute = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(staticPref);
       let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let protoVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
@@ -156,7 +252,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           const dirPath = slashIdx >= 0 ? basePath.slice(0, slashIdx + 1) : '/';
           concreteBaseDir = parsedBase.origin + dirPath;
         }
-      } else if (hasBase && isSafeBaseUrlArg(ctx, baseArg)) {
+      } else if (hasBase && isSameOriginBaseUrlArg(ctx, baseArg)) {
         baseIsSameOrigin = true;
       }
       if (rawF && rawF.stringResult) {
@@ -257,14 +353,30 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           strPattern: Object.freeze(patObj),
         }));
       }
-      // Relative-path / http(s)-prefix URL scheme soundness:
+      // Relative-path / http(s)-prefix URL scheme & origin soundness (WHATWG URL §4.3):
       //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\\x00-\x20]` or `[?#]`
       //     with a safe `http:`/`https:` base) is guaranteed to inherit the base's
       //     `http:`/`https:` scheme and cannot ever produce `javascript:`/`data:`.
       //   - `new URL('https://...' + x)` is already `http:`/`https:`.
+      //   - An untainted static relative URL (no scheme, not protocol-relative `//`)
+      //     resolved against a guaranteed same-origin or concrete `http(s):` base
+      //     inherits that exact scheme AND origin (`U:O`, `U:ascii`, and `U:same-origin`
+      //     when same-origin), proving it origin-locked for URL/script/navigation sinks
+      //     while keeping HTML/raw-text taint soundness intact when `base` is `document.baseURI`.
+      const urlArgTainted = isInputTainted
+        ? (collectReachableHeapTaint(state, [urlArg]).labels.size > 0)
+        : false;
+      const staticRelOriginLocked = !urlArgTainted && hasBase && isStaticRelativeUrlVal(urlArg) &&
+        (baseIsSameOrigin || !!(concreteBaseOrigin && /^https?:\/\//i.test(concreteBaseOrigin)));
       const safePrefixScheme = /^https?:\/\//i.test(staticPref) ||
-        ((/^\/[^/\\\x00-\x20]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
-      if (safePrefixScheme && urlLabels && urlLabels.size > 0) {
+        ((/^\/[^/\\\x00-\x20]/.test(staticPref) || /^[?#]/.test(staticPref)) && safeBase);
+      if (staticRelOriginLocked) {
+        const lockTokens = [TF.U_PREFIX + 'O', TF.U_ASCII];
+        if (baseIsSameOrigin) lockTokens.push('U:same-origin');
+        const lockFacts = TF.closeAtom(lockTokens);
+        hrefVal = D.withSanitizedFor(hrefVal, TF.unionFacts(lockFacts, hrefVal.sanitizedFor));
+        protoVal = D.withSanitizedFor(protoVal, TF.unionFacts(lockFacts, protoVal.sanitizedFor));
+      } else if (safePrefixScheme && urlLabels && urlLabels.size > 0) {
         hrefVal = D.withSanitizedFor(hrefVal, ['url', 'navigation']);
         protoVal = D.withSanitizedFor(protoVal, ['url', 'navigation']);
       }

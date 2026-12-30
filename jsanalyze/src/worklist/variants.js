@@ -1628,11 +1628,95 @@ function receiverMayBeNonOrdinary(state, recv) {
   return false;
 }
 
+// Prune dead `refinedProps[p]` keys from register overlay `regs` according to
+// `blockLiveRefProps` (`Map<reg, '*' | Set<string>>` from `computeBlockLiveRefProps`).
+// Preserves epoch/scope invalidation metadata via `copyMetaFn` (`GEN.copyRefinementMeta`).
+// Returns `{ regs, hasRefProps }`.
+function pruneSingleValRefProps(v, need, ctx, copyMetaFn) {
+  if (!v || !v.refinedProps) return { val: v, kept: false };
+  if (need === '*') return { val: v, kept: true };
+  if (!need) {
+    const base = Object.assign({}, v);
+    delete base.refinedProps;
+    return { val: Object.freeze(base), kept: false };
+  }
+  const rp = v.refinedProps;
+  let dropAny = false;
+  let keepCount = 0;
+  for (const k in rp) {
+    if (!Object.prototype.hasOwnProperty.call(rp, k)) continue;
+    if (need.has(k)) keepCount++;
+    else dropAny = true;
+  }
+  if (!dropAny) return { val: v, kept: keepCount > 0 };
+  if (keepCount === 0) {
+    const base = Object.assign({}, v);
+    delete base.refinedProps;
+    return { val: Object.freeze(base), kept: false };
+  }
+  const nextRp = Object.create(null);
+  for (const k in rp) {
+    if (Object.prototype.hasOwnProperty.call(rp, k) && need.has(k)) {
+      nextRp[k] = rp[k];
+    }
+  }
+  const frozenRp = Object.freeze(nextRp);
+  if (copyMetaFn) copyMetaFn(ctx, rp, frozenRp);
+  return { val: Object.freeze(Object.assign({}, v, { refinedProps: frozenRp })), kept: true };
+}
+
+function pruneDeadRefProps(regs, blockLiveRefProps, ctx, copyMetaFn) {
+  if (!regs || !blockLiveRefProps) return { regs, hasRefProps: true };
+  let updates = null;
+  let keptAny = false;
+  D.overlayForEach(regs, (value, reg) => {
+    if (!value) return;
+    if (value.kind === D.V.DISJUNCT && Array.isArray(value.variants)) {
+      const vs = value.variants;
+      let anyVarHas = false;
+      for (let i = 0; i < vs.length; i++) {
+        if (vs[i] && vs[i].refinedProps) { anyVarHas = true; break; }
+      }
+      if (!anyVarHas) return;
+      const need = blockLiveRefProps.get(reg);
+      if (need === '*') { keptAny = true; return; }
+      let changed = false;
+      const nextVars = new Array(vs.length);
+      for (let i = 0; i < vs.length; i++) {
+        const res = pruneSingleValRefProps(vs[i], need, ctx, copyMetaFn);
+        nextVars[i] = res.val;
+        if (res.val !== vs[i]) changed = true;
+        if (res.kept) keptAny = true;
+      }
+      if (changed) {
+        if (!updates) updates = new Map();
+        updates.set(reg, D.disjunct(nextVars, value.origin));
+      }
+      return;
+    }
+    if (!value.refinedProps) return;
+    const need = blockLiveRefProps.get(reg);
+    const res = pruneSingleValRefProps(value, need, ctx, copyMetaFn);
+    if (res.kept) keptAny = true;
+    if (res.val !== value) {
+      if (!updates) updates = new Map();
+      updates.set(reg, res.val);
+    }
+  });
+  if (!updates) return { regs, hasRefProps: keptAny };
+  let nextRegs = regs;
+  for (const [r, nv] of updates) {
+    nextRegs = D.overlaySet(nextRegs, r, nv);
+  }
+  return { regs: nextRegs, hasRefProps: keptAny };
+}
+
 module.exports = {
   stringShrinkMaxLen,
   readShrinkMeasure,
   mergeWidenGen,
   insertVariant,
   stripRefinedProps,
+  pruneDeadRefProps,
   receiverMayBeNonOrdinary,
 };
