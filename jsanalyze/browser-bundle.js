@@ -111881,7 +111881,7 @@ function siteObjId(ctx, state, instr, tag) {
   const envTag = (effTag !== 'cc' && topStack) ? frameEnvTag(topStack) : null;
   const includeRoot = (effTag !== 'fn' && effTag !== 'args' && !envTag);
   let keySuffix = '';
-  if (effTag === 'a' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
+  if (effTag === 'a' || effTag === 'na' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && !envTag && topStack) {
       if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
@@ -111913,7 +111913,7 @@ function siteObjId(ctx, state, instr, tag) {
   const isFreshCopyTag = effTag === 'rm' || effTag === 'spl' || effTag === 'as' ||
     effTag.startsWith('as_') || effTag === 'ac' || effTag === 'am' || effTag === 'af' ||
     effTag === 'tr' || effTag === 'aw' || effTag === 'ts' || effTag === 'tsp' || effTag === 'sp';
-  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'n' || id.indexOf('@t:') !== -1;
+  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'na' || effTag === 'n' || id.indexOf('@t:') !== -1;
   if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
       effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn') {
     const hasStack = !!(state && state.callStack && state.callStack.length > 0);
@@ -126644,6 +126644,22 @@ function createCoreGlobals(deps, hooks) {
           const n = radArg ? parseInt(String(arg0.value), Number(radArg.value)) : parseInt(String(arg0.value));
           return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), srcArgs) };
         }
+        if (arg0 && arg0.kind === D.V.ONE_OF && Array.isArray(arg0.values) && arg0.values.length > 0 &&
+            (!radArg || radArg.kind === D.V.CONCRETE)) {
+          const parts = [];
+          let anySym = false;
+          for (let i = 0; i < arg0.values.length; i++) {
+            const v = arg0.values[i];
+            if (typeof v === 'symbol') { anySym = true; continue; }
+            const n = radArg ? parseInt(String(v), Number(radArg.value)) : parseInt(String(v));
+            parts.push(D.concrete(n, 'number', loc));
+          }
+          if (anySym && parts.length === 0) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          if (parts.length > 0) {
+            const out = wrapNumResult(D.joinMany(parts, ctx.typeDB), srcArgs);
+            return anySym ? { state, value: out, mayThrow: true } : { state, value: out };
+          }
+        }
         return { state, value: wrapNumResult(D.opaque([], 'Number', loc), srcArgs) };
       }
       if (effectiveName === 'parseFloat') {
@@ -126653,6 +126669,20 @@ function createCoreGlobals(deps, hooks) {
         if (arg0 && arg0.kind === D.V.CONCRETE) {
           const n = parseFloat(String(arg0.value));
           return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), [arg0]) };
+        }
+        if (arg0 && arg0.kind === D.V.ONE_OF && Array.isArray(arg0.values) && arg0.values.length > 0) {
+          const parts = [];
+          let anySym = false;
+          for (let i = 0; i < arg0.values.length; i++) {
+            const v = arg0.values[i];
+            if (typeof v === 'symbol') { anySym = true; continue; }
+            parts.push(D.concrete(parseFloat(String(v)), 'number', loc));
+          }
+          if (anySym && parts.length === 0) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          if (parts.length > 0) {
+            const out = wrapNumResult(D.joinMany(parts, ctx.typeDB), [arg0]);
+            return anySym ? { state, value: out, mayThrow: true } : { state, value: out };
+          }
         }
         return { state, value: wrapNumResult(D.opaque([], 'Number', loc), [arg0]) };
       }
@@ -188419,6 +188449,34 @@ function createGetProp(deps, hooks) {
           return idx < obj.value.length
             ? D.concrete(obj.value[idx], 'string', loc, obj.labels)
             : D.concrete(undefined, undefined, loc);
+        }
+      }
+      if (obj.kind === D.V.ONE_OF && primType === 'String' && Array.isArray(obj.values) && obj.values.length > 0) {
+        if (instr.propName === 'length') {
+          const parts = [];
+          for (let i = 0; i < obj.values.length; i++) {
+            const sv = obj.values[i];
+            if (typeof sv !== 'string') continue;
+            let cv = D.concrete(sv.length, 'number', loc, obj.labels);
+            if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
+            parts.push(cv);
+          }
+          if (parts.length > 0) return D.joinMany(parts, ctx.typeDB);
+        } else {
+          const idx = Number(instr.propName);
+          if (Number.isInteger(idx) && idx >= 0 && String(idx) === instr.propName) {
+            const parts = [];
+            for (let i = 0; i < obj.values.length; i++) {
+              const sv = obj.values[i];
+              if (typeof sv !== 'string') continue;
+              let cv = idx < sv.length
+                ? D.concrete(sv[idx], 'string', loc, obj.labels)
+                : D.concrete(undefined, undefined, loc);
+              if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
+              parts.push(cv);
+            }
+            if (parts.length > 0) return D.joinMany(parts, ctx.typeDB);
+          }
         }
       }
       if (obj.kind === D.V.CONCRETE && primType === 'RegExp') {

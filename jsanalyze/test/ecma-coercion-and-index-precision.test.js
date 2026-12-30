@@ -228,6 +228,55 @@ const tests = [
       assertEqual(res.taint.findings[0].callSites[0].file, 'index.html', 'callSite must point to index.html');
     },
   },
+  {
+    name: 'new Array(n) inside Array.prototype.map allocates distinct per-element arrays without cross-iteration collapse',
+    async fn() {
+      const code = `
+        var rows = ["safe", "other"].map(function (label, idx) {
+          var a = new Array(2);
+          a[0] = label;
+          a[1] = idx;
+          return a;
+        });
+        if (rows[0][0] !== "safe" || rows[1][0] !== "other") {
+          document.body.innerHTML = location.hash;
+        }
+        if (rows[0][1] !== 0 || rows[1][1] !== 1) {
+          document.body.innerHTML = location.search;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'new Array(n) inside .map must preserve distinct elements per index');
+    },
+  },
+  {
+    name: 'ECMA-262: V.ONE_OF strings fold .length, numeric indices, parseInt, and parseFloat precisely',
+    async fn() {
+      const code = `
+        var hex = location.search ? "10" : "20";
+        if (hex.length !== 2) {
+          document.body.innerHTML = location.hash;
+        }
+        if (hex[0] !== "1" && hex[0] !== "2") {
+          document.body.innerHTML = location.hash;
+        }
+        if (hex[5] !== undefined) {
+          document.body.innerHTML = location.hash;
+        }
+        var parsedHex = parseInt(hex, 16);
+        if (parsedHex !== 16 && parsedHex !== 32) {
+          document.body.innerHTML = location.hash;
+        }
+        var flt = parseFloat(location.search ? "1.5" : "2.5");
+        if (flt !== 1.5 && flt !== 2.5) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'V.ONE_OF string .length, [i], parseInt, and parseFloat must fold precisely');
+    },
+  },
 ];
 
 module.exports = { tests };
+

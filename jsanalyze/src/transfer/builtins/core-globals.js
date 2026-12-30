@@ -621,6 +621,22 @@ function createCoreGlobals(deps, hooks) {
           const n = radArg ? parseInt(String(arg0.value), Number(radArg.value)) : parseInt(String(arg0.value));
           return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), srcArgs) };
         }
+        if (arg0 && arg0.kind === D.V.ONE_OF && Array.isArray(arg0.values) && arg0.values.length > 0 &&
+            (!radArg || radArg.kind === D.V.CONCRETE)) {
+          const parts = [];
+          let anySym = false;
+          for (let i = 0; i < arg0.values.length; i++) {
+            const v = arg0.values[i];
+            if (typeof v === 'symbol') { anySym = true; continue; }
+            const n = radArg ? parseInt(String(v), Number(radArg.value)) : parseInt(String(v));
+            parts.push(D.concrete(n, 'number', loc));
+          }
+          if (anySym && parts.length === 0) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          if (parts.length > 0) {
+            const out = wrapNumResult(D.joinMany(parts, ctx.typeDB), srcArgs);
+            return anySym ? { state, value: out, mayThrow: true } : { state, value: out };
+          }
+        }
         return { state, value: wrapNumResult(D.opaque([], 'Number', loc), srcArgs) };
       }
       if (effectiveName === 'parseFloat') {
@@ -630,6 +646,20 @@ function createCoreGlobals(deps, hooks) {
         if (arg0 && arg0.kind === D.V.CONCRETE) {
           const n = parseFloat(String(arg0.value));
           return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), [arg0]) };
+        }
+        if (arg0 && arg0.kind === D.V.ONE_OF && Array.isArray(arg0.values) && arg0.values.length > 0) {
+          const parts = [];
+          let anySym = false;
+          for (let i = 0; i < arg0.values.length; i++) {
+            const v = arg0.values[i];
+            if (typeof v === 'symbol') { anySym = true; continue; }
+            parts.push(D.concrete(parseFloat(String(v)), 'number', loc));
+          }
+          if (anySym && parts.length === 0) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          if (parts.length > 0) {
+            const out = wrapNumResult(D.joinMany(parts, ctx.typeDB), [arg0]);
+            return anySym ? { state, value: out, mayThrow: true } : { state, value: out };
+          }
         }
         return { state, value: wrapNumResult(D.opaque([], 'Number', loc), [arg0]) };
       }

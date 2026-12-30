@@ -2434,6 +2434,34 @@ function createGetProp(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         }
       }
+      if (obj.kind === D.V.ONE_OF && primType === 'String' && Array.isArray(obj.values) && obj.values.length > 0) {
+        if (instr.propName === 'length') {
+          const parts = [];
+          for (let i = 0; i < obj.values.length; i++) {
+            const sv = obj.values[i];
+            if (typeof sv !== 'string') continue;
+            let cv = D.concrete(sv.length, 'number', loc, obj.labels);
+            if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
+            parts.push(cv);
+          }
+          if (parts.length > 0) return D.joinMany(parts, ctx.typeDB);
+        } else {
+          const idx = Number(instr.propName);
+          if (Number.isInteger(idx) && idx >= 0 && String(idx) === instr.propName) {
+            const parts = [];
+            for (let i = 0; i < obj.values.length; i++) {
+              const sv = obj.values[i];
+              if (typeof sv !== 'string') continue;
+              let cv = idx < sv.length
+                ? D.concrete(sv[idx], 'string', loc, obj.labels)
+                : D.concrete(undefined, undefined, loc);
+              if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
+              parts.push(cv);
+            }
+            if (parts.length > 0) return D.joinMany(parts, ctx.typeDB);
+          }
+        }
+      }
       if (obj.kind === D.V.CONCRETE && primType === 'RegExp') {
         const reProp = concreteRegExpProp(obj, instr.propName, loc);
         if (reProp) return reProp;

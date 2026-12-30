@@ -2067,7 +2067,7 @@ function siteObjId(ctx, state, instr, tag) {
   const envTag = (effTag !== 'cc' && topStack) ? frameEnvTag(topStack) : null;
   const includeRoot = (effTag !== 'fn' && effTag !== 'args' && !envTag);
   let keySuffix = '';
-  if (effTag === 'a' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
+  if (effTag === 'a' || effTag === 'na' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && !envTag && topStack) {
       if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
@@ -2099,7 +2099,7 @@ function siteObjId(ctx, state, instr, tag) {
   const isFreshCopyTag = effTag === 'rm' || effTag === 'spl' || effTag === 'as' ||
     effTag.startsWith('as_') || effTag === 'ac' || effTag === 'am' || effTag === 'af' ||
     effTag === 'tr' || effTag === 'aw' || effTag === 'ts' || effTag === 'tsp' || effTag === 'sp';
-  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'n' || id.indexOf('@t:') !== -1;
+  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'na' || effTag === 'n' || id.indexOf('@t:') !== -1;
   if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
       effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn') {
     const hasStack = !!(state && state.callStack && state.callStack.length > 0);
