@@ -20584,6 +20584,27 @@ function pathTo(trace, finding) {
       detail: a.details || '',
     });
   }
+  if (Array.isArray(flow.callStack) && flow.callStack.length > 0) {
+    const sinkFile = flow.sink && flow.sink.location ? flow.sink.location.file : null;
+    const sinkLine = flow.sink && flow.sink.location ? flow.sink.location.line : null;
+    const seenCalls = new Set();
+    for (let ci = 0; ci < flow.callStack.length; ci++) {
+      const fr = flow.callStack[ci];
+      const cs = fr && fr.callSite;
+      if (!cs || !cs.file || !cs.line) continue;
+      if (cs.file === sinkFile && cs.line === sinkLine) continue;
+      const ck = cs.file + ':' + cs.line;
+      if (seenCalls.has(ck)) continue;
+      seenCalls.add(ck);
+      steps.push({
+        kind: 'call',
+        fnId: fr.fnId || null,
+        fnName: fr.name || null,
+        location: cs,
+        detail: 'calls `' + (fr.name || fr.fnId || 'function') + '`',
+      });
+    }
+  }
   if (flow.sink) {
     steps.push({
       kind: 'sink',
@@ -80396,11 +80417,15 @@ function remapFlowLocations(flow, inlineOrigin) {
   }
   if (Array.isArray(flow.callStack) && flow.callStack.length > 0) {
     flow.callStack = flow.callStack.map((frame) => {
-      if (!frame || !frame.location) return frame;
-      const loc = remapLocation(frame.location, inlineOrigin);
-      if (loc === frame.location) return frame;
-      return Object.assign({}, frame, { location: loc });
+      if (!frame) return frame;
+      const loc = frame.location ? remapLocation(frame.location, inlineOrigin) : frame.location;
+      const cs = frame.callSite ? remapLocation(frame.callSite, inlineOrigin) : frame.callSite;
+      if (loc === frame.location && cs === frame.callSite) return frame;
+      return Object.assign({}, frame, { location: loc, callSite: cs });
     });
+  }
+  if (Array.isArray(flow.callSites) && flow.callSites.length > 0) {
+    flow.callSites = flow.callSites.map((cs) => (cs ? remapLocation(cs, inlineOrigin) : cs));
   }
   if (flow.trigger && flow.trigger.registrationSite) {
     const regLoc = remapLocation(flow.trigger.registrationSite, inlineOrigin);
@@ -192559,28 +192584,73 @@ function createTaintFlows(deps, hooks) {
     };
   }
 
+  function copyLocObj(rawLoc) {
+    if (!rawLoc) return null;
+    const copy = {
+      file: rawLoc.file || null,
+      line: rawLoc.line || 0,
+      col: rawLoc.col || 0,
+      pos: rawLoc.pos || 0,
+    };
+    if (rawLoc.endPos != null) copy.endPos = rawLoc.endPos;
+    return copy;
+  }
+
   function buildFlowCallStack(ctx) {
     const stack = ctx && ctx.walk && Array.isArray(ctx.walk.fnStack) ? ctx.walk.fnStack : null;
     if (!stack || stack.length === 0) return [];
+    const callerStack = ctx && ctx.walk && Array.isArray(ctx.walk.callerRegsStack)
+      ? ctx.walk.callerRegsStack
+      : null;
+    const sourceMap = ctx && ctx.module && ctx.module.sourceMap ? ctx.module.sourceMap : null;
+    const callSites = new Array(stack.length);
+    if (callerStack && callerStack.length > 0 && sourceMap) {
+      let ci = callerStack.length - 1;
+      for (let i = stack.length - 1; i >= 1 && ci >= 0; i--) {
+        const prevFn = stack[i - 1];
+        let matched = null;
+        for (let probe = ci; probe >= 0; probe--) {
+          const entry = callerStack[probe];
+          if (!entry) continue;
+          if (!entry.callerFn || (prevFn && entry.callerFn.id === prevFn.id)) {
+            matched = entry;
+            ci = probe - 1;
+            break;
+          }
+        }
+        if (matched && matched.callInstr && matched.callInstr._id != null) {
+          const rawCallLoc = sourceMap.get(matched.callInstr._id);
+          if (rawCallLoc) callSites[i] = copyLocObj(rawCallLoc);
+        }
+      }
+    }
     const out = new Array(stack.length);
     for (let i = 0; i < stack.length; i++) {
       const fn = stack[i];
       const rawLoc = fn && (fn.location || fn.loc) ? (fn.location || fn.loc) : null;
-      let locCopy = null;
-      if (rawLoc) {
-        locCopy = {
-          file: rawLoc.file || null,
-          line: rawLoc.line || 0,
-          col: rawLoc.col || 0,
-          pos: rawLoc.pos || 0,
-        };
-        if (rawLoc.endPos != null) locCopy.endPos = rawLoc.endPos;
-      }
       out[i] = {
         fnId: (fn && fn.id) || null,
         name: (fn && fn.name) || null,
-        location: locCopy,
+        location: copyLocObj(rawLoc),
+        callSite: callSites[i] || null,
       };
+    }
+    return out;
+  }
+
+  function extractCallerCallSites(callStack, sinkLoc) {
+    if (!Array.isArray(callStack) || callStack.length === 0) return [];
+    const sinkFile = sinkLoc && sinkLoc.file ? sinkLoc.file : null;
+    const seen = new Set();
+    const out = [];
+    for (let i = callStack.length - 1; i >= 0; i--) {
+      const cs = callStack[i] && callStack[i].callSite;
+      if (!cs || !cs.file || !cs.line) continue;
+      if (sinkFile && cs.file === sinkFile) continue;
+      const k = cs.file + ':' + cs.line + ':' + (cs.col || 0);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(cs);
     }
     return out;
   }
@@ -192945,12 +193015,32 @@ function createTaintFlows(deps, hooks) {
           }
         }
       }
+      const newCallStack = buildFlowCallStack(ctx);
+      const newCallSites = extractCallerCallSites(newCallStack, sinkLoc);
+      if (newCallSites.length > 0) {
+        if (!Array.isArray(existingFlow.callSites)) existingFlow.callSites = [];
+        const seenCs = new Set();
+        for (let ci = 0; ci < existingFlow.callSites.length; ci++) {
+          const cs = existingFlow.callSites[ci];
+          if (cs && cs.file) seenCs.add(cs.file + ':' + (cs.line || 0) + ':' + (cs.col || 0));
+        }
+        for (let ci = 0; ci < newCallSites.length; ci++) {
+          const cs = newCallSites[ci];
+          const k = cs.file + ':' + (cs.line || 0) + ':' + (cs.col || 0);
+          if (!seenCs.has(k)) {
+            seenCs.add(k);
+            existingFlow.callSites.push(cs);
+            flowChanged = true;
+          }
+        }
+      }
       if (flowChanged) ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
       return;
     }
 
     const tagName = resolveTagFromType(ctx, targetType);
     const { phase, trigger } = formatFlowTrigger(ctx);
+    const callStack = buildFlowCallStack(ctx);
     const flow = {
       id: ctx.nextFlowId++,
       source: sources,
@@ -192969,7 +193059,8 @@ function createTaintFlows(deps, hooks) {
       assumptionIds: flowIds,
       valueAssumptionIds,
       reachabilityAssumptionIds,
-      callStack: buildFlowCallStack(ctx),
+      callStack,
+      callSites: extractCallerCallSites(callStack, sinkLoc),
       phase,
       trigger,
       sinkValue: sinkValueSummary,

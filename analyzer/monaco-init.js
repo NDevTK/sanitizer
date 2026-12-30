@@ -891,11 +891,74 @@
     //     extracted `*.inline.N.js` files, so input↔output isn't
     //     a 1:1 mapping. Keeping two lists makes the multi-file
     //     shape visible.
+    function shortFileLabel(file) {
+      if (!file) return '';
+      var s = String(file);
+      var idx = s.lastIndexOf('/');
+      return idx >= 0 && idx + 1 < s.length ? s.slice(idx + 1) : s;
+    }
+
+    function resolveFindingEditorTargets(f) {
+      if (!f) return [];
+      if (f.file && hasOwn(folderFiles, f.file) && f.location && f.location.line) {
+        return [{ file: f.file, line: f.location.line, col: f.location.col || 0, indirect: false }];
+      }
+      var targets = [];
+      var seen = Object.create(null);
+      var addTarget = function (loc, role) {
+        if (!loc || !loc.file || !loc.line || !hasOwn(folderFiles, loc.file)) return;
+        var k = loc.file + ':' + loc.line;
+        if (seen[k]) return;
+        seen[k] = true;
+        targets.push({ file: loc.file, line: loc.line, col: loc.col || 0, indirect: true, role: role || 'call' });
+      };
+      if (Array.isArray(f.callSites)) {
+        for (var ci = 0; ci < f.callSites.length; ci++) {
+          addTarget(f.callSites[ci], 'call');
+        }
+      }
+      if (!targets.length && Array.isArray(f.callStack)) {
+        for (var si = f.callStack.length - 1; si >= 0; si--) {
+          var fr = f.callStack[si];
+          if (fr && fr.callSite) addTarget(fr.callSite, 'call');
+        }
+      }
+      if (!targets.length && Array.isArray(f.via)) {
+        for (var vi = 0; vi < f.via.length; vi++) {
+          var vs = f.via[vi];
+          if (vs && vs.readLoc) addTarget(vs.readLoc, 'via');
+          if (vs && vs.writeLoc) addTarget(vs.writeLoc, 'via');
+        }
+      }
+      if (!targets.length && Array.isArray(f.callStack)) {
+        for (var fi = f.callStack.length - 1; fi >= 0; fi--) {
+          var cfr = f.callStack[fi];
+          if (cfr && cfr.location) addTarget(cfr.location, 'frame');
+        }
+      }
+      if (!targets.length && Array.isArray(f.sourceLocations)) {
+        for (var li = 0; li < f.sourceLocations.length; li++) {
+          addTarget(f.sourceLocations[li], 'source');
+        }
+      }
+      return targets;
+    }
+
+    function findingTouchesFile(f, path) {
+      if (!f || !path) return false;
+      if (f.file === path) return true;
+      var targets = resolveFindingEditorTargets(f);
+      for (var ti = 0; ti < targets.length; ti++) {
+        if (targets[ti].file === path) return true;
+      }
+      return false;
+    }
+
     function findingsForFile(path) {
       if (!taintResults) return 0;
       var n = 0;
       for (var i = 0; i < taintResults.findings.length; i++) {
-        if (taintResults.findings[i].file === path) n++;
+        if (findingTouchesFile(taintResults.findings[i], path)) n++;
       }
       return n;
     }
@@ -2129,7 +2192,7 @@
         if (activePocOnly && !(item.poc && item.poc.verdict === 'synthesised')) {
           return false;
         }
-        if (activeFileOnly && activeFile && activeFile.path && item.file !== activeFile.path) {
+        if (activeFileOnly && activeFile && activeFile.path && !findingTouchesFile(item, activeFile.path)) {
           return false;
         }
         if (fQuery) {
@@ -2140,8 +2203,12 @@
                 (Array.isArray(st.keyPath) ? st.keyPath.join('.') : '');
             }).join(' ');
           }
+          var targetHay = resolveFindingEditorTargets(item).map(function (t) {
+            return t.file + ':' + t.line;
+          }).join(' ');
           var hay = [
             item.file || '',
+            targetHay,
             (item.sources || []).join(' '),
             item.sink ? (item.sink.prop || '') + ' ' + (item.sink.kind || '') + ' ' + (item.sink.elementTag || '') : '',
             item.poc ? (item.poc.verdict || '') + ' ' + (item.poc.attempt || '') + ' ' + (item.poc.payload || '') : '',
@@ -2196,7 +2263,18 @@
           head.appendChild(v);
         }
 
-        if (finding.file) {
+        var editorTargets = resolveFindingEditorTargets(finding);
+        var primaryTarget = editorTargets.length > 0 ? editorTargets[0] : null;
+        if (primaryTarget && primaryTarget.indirect) {
+          var loc = document.createElement('span');
+          loc.className = 'row-loc';
+          var extSinkText = finding.file
+            ? shortFileLabel(finding.file) + (finding.location && finding.location.line ? ':' + finding.location.line : '')
+            : '';
+          loc.textContent = primaryTarget.file + ':' + primaryTarget.line + (extSinkText ? ' \u2192 ' + extSinkText : '');
+          loc.title = 'Jump to ' + primaryTarget.file + ':' + primaryTarget.line + (finding.file ? ' (sink in ' + finding.file + ')' : '');
+          head.appendChild(loc);
+        } else if (finding.file) {
           var loc = document.createElement('span');
           loc.className = 'row-loc';
           loc.textContent = finding.file +
@@ -2414,13 +2492,15 @@
         var chips = buildAssumptionChips(finding.assumptions);
         if (chips) el.appendChild(chips);
 
-        (function (fi) {
+        (function (fi, target) {
           el.addEventListener('click', function () {
-            if (fi.file && hasOwn(folderFiles, fi.file)) {
+            if (target && target.file && hasOwn(folderFiles, target.file)) {
+              jumpToLocation(target.file, target.line);
+            } else if (fi.file && hasOwn(folderFiles, fi.file)) {
               jumpToLocation(fi.file, fi.location && fi.location.line);
             }
           });
-        })(finding);
+        })(finding, primaryTarget);
         container.appendChild(el);
       }
     }
@@ -2966,72 +3046,89 @@
       var decorations = [];
       var markers = [];
       var lineCount = model ? model.getLineCount() : 0;
+      var seenMarkers = Object.create(null);
       for (var i = 0; i < taintResults.findings.length; i++) {
         var f = taintResults.findings[i];
-        if (f.file !== file || !f.location || !f.location.line) continue;
-        var line = f.location.line;
-        if (lineCount > 0 && line > lineCount) line = lineCount;
+        var targets = resolveFindingEditorTargets(f);
+        if (!targets.length) continue;
         var cls = 'taint-decoration-' + f.severity;
         var sinkLabel = (f.sink.kind ? f.sink.kind + ':' : '') + (f.sink.prop || '(unknown)') +
           (f.sink.elementTag ? ' on <' + f.sink.elementTag + '>' : '');
+        var extSuffix = '';
+        if (f.file && f.file !== file) {
+          extSuffix = ' (via ' + shortFileLabel(f.file) + (f.location && f.location.line ? ':' + f.location.line : '') + ')';
+        }
         var summaryMsg = String(f.severity || '').toUpperCase() + ': ' +
-          f.sources.join(', ') + ' \u2192 ' + sinkLabel;
-        var hoverLines = [
-          '**' + escapeMarkdownText(String(f.severity || '').toUpperCase()) + '**: ' +
-            escapeMarkdownText(f.sources.join(', ')) + ' \u2192 ' + escapeMarkdownText(sinkLabel),
-        ];
-        if (f.poc && f.poc.verdict === 'synthesised' && f.poc.bindings) {
-          var bKeys = Object.keys(f.poc.bindings);
-          if (bKeys.length) {
-            var previewKey = bKeys[0];
-            var previewVal = f.poc.bindings[previewKey];
-            var previewStr = typeof previewVal === 'string' ? previewVal : JSON.stringify(previewVal);
-            hoverLines.push('', '_PoC (' + escapeMarkdownText(previewKey) + '):_ ' + markdownCodeSpan(previewStr));
+          f.sources.join(', ') + ' \u2192 ' + sinkLabel + extSuffix;
+        for (var ti = 0; ti < targets.length; ti++) {
+          var t = targets[ti];
+          if (t.file !== file || !t.line) continue;
+          var line = t.line;
+          if (lineCount > 0 && line > lineCount) line = lineCount;
+          var mKey = line + '|' + summaryMsg;
+          if (seenMarkers[mKey]) continue;
+          seenMarkers[mKey] = true;
+          var hoverLines = [
+            '**' + escapeMarkdownText(String(f.severity || '').toUpperCase()) + '**: ' +
+              escapeMarkdownText(f.sources.join(', ')) + ' \u2192 ' + escapeMarkdownText(sinkLabel) +
+              (t.indirect && f.file
+                ? ' *(sink in ' + escapeMarkdownText(shortFileLabel(f.file)) +
+                    (f.location && f.location.line ? ':' + f.location.line : '') + ')*'
+                : ''),
+          ];
+          if (f.poc && f.poc.verdict === 'synthesised' && f.poc.bindings) {
+            var bKeys = Object.keys(f.poc.bindings);
+            if (bKeys.length) {
+              var previewKey = bKeys[0];
+              var previewVal = f.poc.bindings[previewKey];
+              var previewStr = typeof previewVal === 'string' ? previewVal : JSON.stringify(previewVal);
+              hoverLines.push('', '_PoC (' + escapeMarkdownText(previewKey) + '):_ ' + markdownCodeSpan(previewStr));
+            }
           }
-        }
-        if (f.poc && f.poc.payload != null) {
-          hoverLines.push('', '_payload:_ ' + markdownCodeSpan(f.poc.payload));
-        }
-        if (f.conditions && f.conditions.length) {
-          hoverLines.push('', '_when:_ ' + markdownCodeSpan(f.conditions.join(' && ')));
-        }
-        if (f.assumptions && f.assumptions.length) {
-          var reasons = [];
-          var seen = Object.create(null);
-          for (var ri = 0; ri < f.assumptions.length; ri++) {
-            var rr = f.assumptions[ri].reason;
-            if (!seen[rr]) { seen[rr] = 1; reasons.push(escapeMarkdownText(rr)); }
+          if (f.poc && f.poc.payload != null) {
+            hoverLines.push('', '_payload:_ ' + markdownCodeSpan(f.poc.payload));
           }
-          hoverLines.push('', '_assumes:_ ' + reasons.join(', '));
-        }
-        decorations.push({
-          range: new monaco.Range(line, 1, line, 1),
-          options: {
-            isWholeLine: true,
-            className: cls,
-            overviewRuler: {
-              color: overviewColorForSeverity(f.severity),
-              position: monaco.editor.OverviewRulerLane.Right,
-            },
-            hoverMessage: { value: hoverLines.join('\n') },
+          if (f.conditions && f.conditions.length) {
+            hoverLines.push('', '_when:_ ' + markdownCodeSpan(f.conditions.join(' && ')));
           }
-        });
-        if (model) {
-          var firstCol = model.getLineFirstNonWhitespaceColumn(line) || 1;
-          var lastCol = model.getLineLastNonWhitespaceColumn(line) || (firstCol + 1);
-          var startCol = (typeof f.location.col === 'number' && f.location.col >= 0)
-            ? Math.max(1, f.location.col + 1)
-            : firstCol;
-          var endCol = Math.max(startCol + 1, lastCol);
-          markers.push({
-            severity: monacoSeverityForFinding(f.severity),
-            source: 'jsanalyze',
-            message: summaryMsg + (f.poc && f.poc.verdict === 'synthesised' ? ' [PoC ready]' : ''),
-            startLineNumber: line,
-            startColumn: startCol,
-            endLineNumber: line,
-            endColumn: endCol,
+          if (f.assumptions && f.assumptions.length) {
+            var reasons = [];
+            var seen = Object.create(null);
+            for (var ri = 0; ri < f.assumptions.length; ri++) {
+              var rr = f.assumptions[ri].reason;
+              if (!seen[rr]) { seen[rr] = 1; reasons.push(escapeMarkdownText(rr)); }
+            }
+            hoverLines.push('', '_assumes:_ ' + reasons.join(', '));
+          }
+          decorations.push({
+            range: new monaco.Range(line, 1, line, 1),
+            options: {
+              isWholeLine: true,
+              className: cls,
+              overviewRuler: {
+                color: overviewColorForSeverity(f.severity),
+                position: monaco.editor.OverviewRulerLane.Right,
+              },
+              hoverMessage: { value: hoverLines.join('\n') },
+            }
           });
+          if (model) {
+            var firstCol = model.getLineFirstNonWhitespaceColumn(line) || 1;
+            var lastCol = model.getLineLastNonWhitespaceColumn(line) || (firstCol + 1);
+            var startCol = (typeof t.col === 'number' && t.col >= 0)
+              ? Math.max(1, t.col + 1)
+              : firstCol;
+            var endCol = Math.max(startCol + 1, lastCol);
+            markers.push({
+              severity: monacoSeverityForFinding(f.severity),
+              source: 'jsanalyze',
+              message: summaryMsg + (f.poc && f.poc.verdict === 'synthesised' ? ' [PoC ready]' : ''),
+              startLineNumber: line,
+              startColumn: startCol,
+              endLineNumber: line,
+              endColumn: endCol,
+            });
+          }
         }
       }
       editorDecorations = editor.deltaDecorations(editorDecorations, decorations);
@@ -3165,20 +3262,24 @@
         nextFindingCursor = (nextFindingCursor + delta + findings.length) % findings.length;
       }
       var target = findings[nextFindingCursor];
-      if (target.file && folderFiles[target.file] != null) {
-        if (!activeFile || activeFile.source !== 'input' || activeFile.path !== target.file) {
-          selectFile(target.file, 'input');
+      var resolved = resolveFindingEditorTargets(target);
+      var jumpFile = resolved.length > 0 ? resolved[0].file : target.file;
+      var jumpLine = resolved.length > 0 ? resolved[0].line : (target.location && target.location.line);
+      var jumpCol = resolved.length > 0 ? resolved[0].col : (target.location && target.location.col);
+      if (jumpFile && folderFiles[jumpFile] != null) {
+        if (!activeFile || activeFile.source !== 'input' || activeFile.path !== jumpFile) {
+          selectFile(jumpFile, 'input');
         }
       }
       if (uiShell) uiShell.showCodeView();
       layoutEditors();
-      if (target.location && target.location.line) {
-        editor.revealLineInCenter(target.location.line);
-        editor.setPosition({ lineNumber: target.location.line, column: Math.max(1, (target.location.col || 0) + 1) });
+      if (jumpLine) {
+        editor.revealLineInCenter(jumpLine);
+        editor.setPosition({ lineNumber: jumpLine, column: Math.max(1, (jumpCol || 0) + 1) });
         editor.focus();
         window.requestAnimationFrame(function () {
           layoutEditors();
-          editor.revealLineInCenter(target.location.line);
+          editor.revealLineInCenter(jumpLine);
         });
       }
       updateNextFindingBtn();

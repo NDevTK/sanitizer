@@ -210,9 +210,22 @@
       var pathRec = (J.query && typeof J.query.pathTo === 'function')
         ? J.query.pathTo(trace, f)
         : null;
+      var sourceLocations = [];
+      var seenSrcLoc = Object.create(null);
+      for (var sj = 0; sj < (f.source || []).length; sj++) {
+        var sloc = f.source[sj] && f.source[sj].location;
+        if (sloc && sloc.file && sloc.line) {
+          var sk = sloc.file + ':' + sloc.line + ':' + (sloc.col || 0);
+          if (!seenSrcLoc[sk]) {
+            seenSrcLoc[sk] = true;
+            sourceLocations.push({ file: sloc.file, line: sloc.line, col: sloc.col || 0 });
+          }
+        }
+      }
       findings.push({
         id: f.id,
         sources: sources,
+        sourceLocations: sourceLocations,
         sink: {
           prop: (f.sink && f.sink.prop) || null,
           kind: (f.sink && f.sink.kind) || null,
@@ -222,6 +235,8 @@
         severity: f.severity || 'medium',
         file: originatingFile,
         location: sinkLoc ? { line: sinkLoc.line || 0, col: sinkLoc.col || 0 } : null,
+        callStack: Array.isArray(f.callStack) ? f.callStack : [],
+        callSites: Array.isArray(f.callSites) ? f.callSites : [],
         conditions: conditions,
         assumptions: assumptionsFor(f.assumptionIds, byId),
         via: Array.isArray(f.via) ? f.via : [],

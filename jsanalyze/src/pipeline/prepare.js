@@ -91,11 +91,15 @@ function remapFlowLocations(flow, inlineOrigin) {
   }
   if (Array.isArray(flow.callStack) && flow.callStack.length > 0) {
     flow.callStack = flow.callStack.map((frame) => {
-      if (!frame || !frame.location) return frame;
-      const loc = remapLocation(frame.location, inlineOrigin);
-      if (loc === frame.location) return frame;
-      return Object.assign({}, frame, { location: loc });
+      if (!frame) return frame;
+      const loc = frame.location ? remapLocation(frame.location, inlineOrigin) : frame.location;
+      const cs = frame.callSite ? remapLocation(frame.callSite, inlineOrigin) : frame.callSite;
+      if (loc === frame.location && cs === frame.callSite) return frame;
+      return Object.assign({}, frame, { location: loc, callSite: cs });
     });
+  }
+  if (Array.isArray(flow.callSites) && flow.callSites.length > 0) {
+    flow.callSites = flow.callSites.map((cs) => (cs ? remapLocation(cs, inlineOrigin) : cs));
   }
   if (flow.trigger && flow.trigger.registrationSite) {
     const regLoc = remapLocation(flow.trigger.registrationSite, inlineOrigin);

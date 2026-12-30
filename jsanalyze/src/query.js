@@ -337,6 +337,27 @@ function pathTo(trace, finding) {
       detail: a.details || '',
     });
   }
+  if (Array.isArray(flow.callStack) && flow.callStack.length > 0) {
+    const sinkFile = flow.sink && flow.sink.location ? flow.sink.location.file : null;
+    const sinkLine = flow.sink && flow.sink.location ? flow.sink.location.line : null;
+    const seenCalls = new Set();
+    for (let ci = 0; ci < flow.callStack.length; ci++) {
+      const fr = flow.callStack[ci];
+      const cs = fr && fr.callSite;
+      if (!cs || !cs.file || !cs.line) continue;
+      if (cs.file === sinkFile && cs.line === sinkLine) continue;
+      const ck = cs.file + ':' + cs.line;
+      if (seenCalls.has(ck)) continue;
+      seenCalls.add(ck);
+      steps.push({
+        kind: 'call',
+        fnId: fr.fnId || null,
+        fnName: fr.name || null,
+        location: cs,
+        detail: 'calls `' + (fr.name || fr.fnId || 'function') + '`',
+      });
+    }
+  }
   if (flow.sink) {
     steps.push({
       kind: 'sink',

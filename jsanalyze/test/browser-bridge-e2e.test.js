@@ -907,6 +907,85 @@ const tests = [
         'convertedFiles must not include remote URLs');
     },
   },
+  {
+    name: 'External-library sink findings carry remapped HTML callSites for editor highlighting and navigation',
+    async fn() {
+      const { sandbox } = createBrowserSandbox();
+      const mockFetch = async (url) => {
+        if (url === 'https://cdn.example/lib.js') {
+          return {
+            ok: true,
+            status: 200,
+            url,
+            headers: { get: () => 'application/javascript' },
+            text: async () => [
+              'window.ExtLib = {',
+              '  renderHtml: function(id, v) { document.getElementById(id).innerHTML = v; },',
+              '  setHref: function(id, v) { document.getElementById(id).setAttribute("href", v); },',
+              '};',
+            ].join('\n'),
+          };
+        }
+        return { ok: false, status: 404, url, headers: { get: () => 'text/plain' }, text: async () => 'Not Found' };
+      };
+      const html = [
+        '<!doctype html>',
+        '<html><body>',
+        '<div id="a"></div><div id="b"></div><a id="lnk"></a>',
+        '<script src="https://cdn.example/lib.js"></script>',
+        '<script>',
+        '  var p = new URLSearchParams(location.search);',
+        '  var bio = p.get("bio") || "";',
+        '  var next = p.get("next") || "/";',
+        '  ExtLib.renderHtml("a", bio);',
+        '  ExtLib.setHref("lnk", next);',
+        '  ExtLib.renderHtml("b", bio);',
+        '</script>',
+        '</body></html>',
+      ].join('\n');
+      const res = await sandbox.__runAllConsumers(
+        { 'index.html': html },
+        { fetchExternal: { fetch: mockFetch }, z3: false }
+      );
+      assertEqual(res.taint.findings.length, 2, 'expected 2 external-library findings (innerHTML + setAttribute(href))');
+      const htmlFinding = res.taint.findings.find(f => f.sink && f.sink.prop === 'innerHTML');
+      const hrefFinding = res.taint.findings.find(f => f.sink && f.sink.prop === 'setAttribute(href)');
+      assert(htmlFinding && hrefFinding, 'both innerHTML and setAttribute(href) findings present');
+      assertEqual(htmlFinding.file, 'https://cdn.example/lib.js', 'sink file stays the external library');
+      const htmlLines = (htmlFinding.callSites || []).filter(c => c.file === 'index.html').map(c => c.line).sort((a, b) => a - b);
+      assertEqual(htmlLines.join(','), '9,11', 'merged external innerHTML finding must preserve BOTH index.html call-site lines 9 and 11');
+      const hrefLines = (hrefFinding.callSites || []).filter(c => c.file === 'index.html').map(c => c.line);
+      assertEqual(hrefLines.join(','), '10', 'external setAttribute(href) finding must point to index.html line 10');
+      assert(htmlFinding.callStack.some(fr => fr.callSite && fr.callSite.file === 'index.html' && fr.callSite.line === 9),
+        'flow.callStack frame carries remapped index.html callSite');
+      assert(htmlFinding.path && htmlFinding.path.steps.some(st => st.kind === 'call' && st.location && st.location.file === 'index.html' && st.location.line === 9),
+        'pathTo includes remapped index.html call step');
+
+      // Exercise analyzer/monaco-init.js resolveFindingEditorTargets directly on the bridge output.
+      const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
+      const fnStart = monacoSrc.indexOf('function shortFileLabel(');
+      const fnEnd = monacoSrc.indexOf('function findingsForFile(', fnStart);
+      assert(fnStart > 0 && fnEnd > fnStart, 'resolveFindingEditorTargets helper present in analyzer/monaco-init.js');
+      const uiSandbox = {
+        folderFiles: { 'index.html': html },
+        hasOwn: (o, k) => Object.prototype.hasOwnProperty.call(o, k),
+      };
+      vm.runInNewContext(monacoSrc.slice(fnStart, fnEnd), uiSandbox);
+      const htmlTargets = uiSandbox.resolveFindingEditorTargets(htmlFinding);
+      assertEqual(
+        htmlTargets.map(t => t.file + ':' + t.line + ':' + t.indirect).join(','),
+        'index.html:9:true,index.html:11:true',
+        'monaco-init resolves external innerHTML finding to both index.html lines'
+      );
+      const hrefTargets = uiSandbox.resolveFindingEditorTargets(hrefFinding);
+      assertEqual(
+        hrefTargets.map(t => t.file + ':' + t.line + ':' + t.indirect).join(','),
+        'index.html:10:true',
+        'monaco-init resolves external href finding to index.html:10'
+      );
+      assert(uiSandbox.findingTouchesFile(htmlFinding, 'index.html'), 'findingTouchesFile matches index.html');
+    },
+  },
 ];
 
 module.exports = { tests };
