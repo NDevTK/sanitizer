@@ -160,6 +160,10 @@ function replayAndRemapCalleeResult(args) {
     state = D.stripKeyFreshFromState(state, false);
   }
   if (calleeResult && calleeResult.hasCanonKeyOwners) {
+    if (ctx && ctx.epochs) {
+      ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
+      ctx.epochs.seTokMint = (ctx.epochs.seTokMint || 0) + 1;
+    }
     const canonToCaller = new Map();
     if (directArgRegs && Array.isArray(calleeFn.params)) {
       for (let pi = 0; pi < directArgRegs.length; pi++) {

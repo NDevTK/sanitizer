@@ -194,6 +194,7 @@ module.exports = {
   cellMeta: heapMod.cellMeta,
   cellWithMap: heapMod.cellWithMap,
   getCellFieldParent: heapMod.getCellFieldParent,
+  findFieldMapDiffKeys: heapMod.findFieldMapDiffKeys,
   cellWithMeta: heapMod.cellWithMeta,
   cellDeleteMap: heapMod.cellDeleteMap,
   cellDeleteMeta: heapMod.cellDeleteMeta,

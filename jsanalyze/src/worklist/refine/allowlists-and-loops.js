@@ -1133,6 +1133,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
     const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
     const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
     if (!curFn || actId == null) return null;
+    if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
     return 'sreg:' + curFn.id + '#' + actId + ':' + cur;
   };
   let r = curReg;
@@ -1222,9 +1223,11 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       }));
       if (!hasDenseArrayVar) return state;
       const rawBoundsTok = singleDenseForBounds ? singleObj.objId : summaryTok;
-      const boundsTok = (rawBoundsTok && (singleShrunk || summaryNeedsShrinkEpoch))
-        ? (rawBoundsTok + '@se:' + curShrinkEp)
-        : rawBoundsTok;
+      let boundsTok = rawBoundsTok;
+      if (rawBoundsTok && (singleShrunk || summaryNeedsShrinkEpoch)) {
+        boundsTok = rawBoundsTok + '@se:' + curShrinkEp;
+        if (ctx && ctx.epochs) ctx.epochs.seTokMint = (ctx.epochs.seTokMint || 0) + 1;
+      }
       const ac = singleDenseNonSummary ? singleCell : null;
       const escaped = !!(ac && ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(singleObj.objId));
       if (!decPhi && ac) {

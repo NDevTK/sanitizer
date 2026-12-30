@@ -458,7 +458,48 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     storeMapSlot,
     storeFpBucket,
   };
-  tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, getAlphaCanon(), isPureStore, !!(canFpCache && readSnap), alphaOpts);
+  const valHasAnySymFormula = (root) => {
+    if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return false;
+    if (root.formula) return true;
+    if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE && !root.resolutionValue && !root.rejectionValue) {
+      return false;
+    }
+    const stk = [root];
+    const seen = new Set();
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      if (cur.formula) return true;
+      if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+      } else if (cur.kind === D.V.CLOSURE && Array.isArray(cur.captures)) {
+        for (let i = 0; i < cur.captures.length; i++) {
+          if (cur.captures[i] && cur.captures[i].value) stk.push(cur.captures[i].value);
+        }
+      }
+      if (cur.resolutionValue) stk.push(cur.resolutionValue);
+      if (cur.rejectionValue) stk.push(cur.rejectionValue);
+    }
+    return false;
+  };
+  let anyInputFormula = false;
+  if (thisValue && valHasAnySymFormula(thisValue)) anyInputFormula = true;
+  if (!anyInputFormula && Array.isArray(args.effectiveArgs)) {
+    for (let ai = 0; ai < args.effectiveArgs.length; ai++) {
+      if (valHasAnySymFormula(args.effectiveArgs[ai])) { anyInputFormula = true; break; }
+    }
+  }
+  if (!anyInputFormula && Array.isArray(closureCaptures)) {
+    for (let ci = 0; ci < closureCaptures.length; ci++) {
+      const cap = closureCaptures[ci];
+      const cv = cap && (cap.innerReg != null ? D.getReg(calleeInit, cap.innerReg) : cap.value);
+      if (cv && valHasAnySymFormula(cv)) { anyInputFormula = true; break; }
+    }
+  }
+  if (anyInputFormula) {
+    tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, getAlphaCanon(), isPureStore, !!(canFpCache && readSnap), alphaOpts);
+  }
 
   // Dead / unread parameter masking: when reached blocks of this walk
   // never read one or more formal parameters (or extra trailing args)
@@ -539,56 +580,70 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     }
     let thisUsed = !!(noThisSafe || !recFpParts.thisPart || calleeFn.isArrow ||
       calleeFn.hasExplicitSuper || cacheEntry.readLogFullScan);
+    let remainingUnused = thisUsed ? 0 : 1;
+    for (let pi = 0; pi < nParams; pi++) if (!usedBits[pi]) remainingUnused++;
+    if (usedCapBits) {
+      for (let ci = 0; ci < nCaps; ci++) if (!usedCapBits[ci]) remainingUnused++;
+    }
     const thisReg = calleeFn.thisReg;
     const markRegUsed = (reg) => {
       if (typeof reg !== 'string') return;
       const pi = paramRegToIdx.get(reg);
-      if (pi !== undefined) usedBits[pi] = 1;
+      if (pi !== undefined && !usedBits[pi]) { usedBits[pi] = 1; remainingUnused--; }
       if (!thisUsed && (reg === '__this__' || (thisReg != null && reg === thisReg))) {
         thisUsed = true;
+        remainingUnused--;
       }
       if (capRegToIdx) {
         const ci = capRegToIdx.get(reg);
-        if (ci !== undefined) usedCapBits[ci] = 1;
+        if (ci !== undefined && !usedCapBits[ci]) { usedCapBits[ci] = 1; remainingUnused--; }
       }
     };
-    if (freshEnvSnapshot && calleeFn._finalSlotRegs) {
+    if (remainingUnused > 0 && freshEnvSnapshot && calleeFn._finalSlotRegs) {
       for (const sk in freshEnvSnapshot) {
         markRegUsed(calleeFn._finalSlotRegs[sk]);
+        if (remainingUnused === 0) break;
       }
     }
-    const bvMap = calleeResult.blockVariants;
-    const takenEdges = calleeResult.takenEdges || null;
-    const bodyUseMap = calleeFn._blockBodyUse;
-    const blockPhisMap = calleeFn._blockPhis;
-    for (const [bid, vars] of bvMap) {
-      if (!vars || vars.length === 0) continue;
-      const bu = bodyUseMap.get(bid);
-      if (bu && bu.size > 0) {
-        for (let pi = 0; pi < nParams; pi++) {
-          if (!usedBits[pi] && bu.has(params[pi])) usedBits[pi] = 1;
-        }
-        if (!thisUsed && (bu.has('__this__') || (thisReg != null && bu.has(thisReg)))) {
-          thisUsed = true;
-        }
-        if (usedCapBits) {
-          for (let ci = 0; ci < nCaps; ci++) {
-            if (!usedCapBits[ci] && bu.has(closureCaptures[ci].innerReg)) usedCapBits[ci] = 1;
+    if (remainingUnused > 0) {
+      const bvMap = calleeResult.blockVariants;
+      const takenEdges = calleeResult.takenEdges || null;
+      const bodyUseMap = calleeFn._blockBodyUse;
+      const blockPhisMap = calleeFn._blockPhis;
+      for (const [bid, vars] of bvMap) {
+        if (!vars || vars.length === 0) continue;
+        const bu = bodyUseMap.get(bid);
+        if (bu && bu.size > 0) {
+          for (let pi = 0; pi < nParams; pi++) {
+            if (!usedBits[pi] && bu.has(params[pi])) { usedBits[pi] = 1; remainingUnused--; }
           }
-        }
-      }
-      const phis = blockPhisMap && blockPhisMap.get(bid);
-      if (phis && phis.length > 0) {
-        for (let fi = 0; fi < phis.length; fi++) {
-          const incList = phis[fi].incoming;
-          if (!incList) continue;
-          for (let ii = 0; ii < incList.length; ii++) {
-            const inc = incList[ii];
-            const edgeTaken = takenEdges ? takenEdges.has(inc.pred + '\0' + bid) : bvMap.has(inc.pred);
-            if (inc && typeof inc.value === 'string' && edgeTaken) {
-              markRegUsed(inc.value);
+          if (!thisUsed && (bu.has('__this__') || (thisReg != null && bu.has(thisReg)))) {
+            thisUsed = true;
+            remainingUnused--;
+          }
+          if (usedCapBits) {
+            for (let ci = 0; ci < nCaps; ci++) {
+              if (!usedCapBits[ci] && bu.has(closureCaptures[ci].innerReg)) { usedCapBits[ci] = 1; remainingUnused--; }
             }
           }
+          if (remainingUnused === 0) break;
+        }
+        const phis = blockPhisMap && blockPhisMap.get(bid);
+        if (phis && phis.length > 0) {
+          for (let fi = 0; fi < phis.length; fi++) {
+            const incList = phis[fi].incoming;
+            if (!incList) continue;
+            for (let ii = 0; ii < incList.length; ii++) {
+              const inc = incList[ii];
+              const edgeTaken = takenEdges ? takenEdges.has(inc.pred + '\0' + bid) : bvMap.has(inc.pred);
+              if (inc && typeof inc.value === 'string' && edgeTaken) {
+                markRegUsed(inc.value);
+                if (remainingUnused === 0) break;
+              }
+            }
+            if (remainingUnused === 0) break;
+          }
+          if (remainingUnused === 0) break;
         }
       }
     }

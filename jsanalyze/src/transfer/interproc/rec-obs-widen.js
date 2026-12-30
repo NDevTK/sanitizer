@@ -267,17 +267,37 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
       let callableKey = null;
       let callableKeyUnknown = false;
       const exitStateRef = exitHeap ? { heap: exitHeap } : null;
-      if (postC.fields) {
-        for (const k in postC.fields) {
-          if (postC.kind === 'Array' && k === 'length') continue;
-          const postV = postC.fields[k];
-          const preV = (preC && preC.fields) ? preC.fields[k] : undefined;
-          if (postV && postV !== preV && postV.kind !== D.V.BOTTOM) {
-            written = written ? D.join(written, postV, typeDB) : postV;
-            const kv = D.concrete(k, 'string', postC.origin);
-            writtenKey = writtenKey ? D.join(writtenKey, kv, typeDB) : kv;
-            if (valueMayBeCallable(exitStateRef, postV)) {
-              callableKey = callableKey ? D.join(callableKey, kv, typeDB) : kv;
+      if (postC.fields && (!preC || postC.fields !== preC.fields)) {
+        const preF = preC ? preC.fields : null;
+        const diffKeys = preF ? D.findFieldMapDiffKeys(preF, postC.fields) : null;
+        if (diffKeys !== null) {
+          for (let di = 0; di < diffKeys.length; di++) {
+            const k = diffKeys[di];
+            if (postC.kind === 'Array' && k === 'length') continue;
+            if (!Object.prototype.hasOwnProperty.call(postC.fields, k)) continue;
+            const postV = postC.fields[k];
+            const preV = preF[k];
+            if (postV && postV !== preV && postV.kind !== D.V.BOTTOM) {
+              written = written ? D.join(written, postV, typeDB) : postV;
+              const kv = D.concrete(k, 'string', postC.origin);
+              writtenKey = writtenKey ? D.join(writtenKey, kv, typeDB) : kv;
+              if (valueMayBeCallable(exitStateRef, postV)) {
+                callableKey = callableKey ? D.join(callableKey, kv, typeDB) : kv;
+              }
+            }
+          }
+        } else {
+          for (const k in postC.fields) {
+            if (postC.kind === 'Array' && k === 'length') continue;
+            const postV = postC.fields[k];
+            const preV = preF ? preF[k] : undefined;
+            if (postV && postV !== preV && postV.kind !== D.V.BOTTOM) {
+              written = written ? D.join(written, postV, typeDB) : postV;
+              const kv = D.concrete(k, 'string', postC.origin);
+              writtenKey = writtenKey ? D.join(writtenKey, kv, typeDB) : kv;
+              if (valueMayBeCallable(exitStateRef, postV)) {
+                callableKey = callableKey ? D.join(callableKey, kv, typeDB) : kv;
+              }
             }
           }
         }

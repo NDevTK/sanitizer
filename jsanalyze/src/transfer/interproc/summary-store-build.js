@@ -900,7 +900,7 @@ function buildFpSnapshotsAndPatches(opts) {
          rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
          rc.kind === 'Arguments' || rc.kind === 'RegExp' ||
          rc.kind === 'ClosureCell' || rc.kind === 'Event') &&
-        !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+        !(deletedKeySet && deletedKeySet.has(rk))) {
       const rFields = rlFields.get(rk);
       let hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));
       if (!hasWrite && splitSummaries) {
@@ -1298,12 +1298,11 @@ function buildFpSnapshotsAndPatches(opts) {
       }
     }
     if (useFieldGranular) {
-      if (rc && rc.fields) {
+      if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc && rc.fields) {
         for (let fi = 0; fi < fieldNames.length; fi++) {
           const fk = fieldNames[fi];
           if (!Object.prototype.hasOwnProperty.call(rc.fields, fk)) continue;
-          const fv = rc.fields[fk];
-          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && valHasRefinedProps(fv, preEp.mutCount)) {
+          if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
             readCellHasRefinedProps = true;
             break;
           }
@@ -1359,10 +1358,11 @@ function buildFpSnapshotsAndPatches(opts) {
       // deleted cell must pin AUX_META_ALL to avoid clobbering aux metadata
       // (domSubtreeHtml / hasNonWritable) on replay. Read-only full-read cells
       // only depend on the auxMeta bits actually read during the walk.
+      const isDeletedRk = !!(deletedKeySet && deletedKeySet.has(rk));
       let isFullWritten = !!(
         (writtenPatch && writtenPatch.has(rk)) ||
         (thrownPatch && thrownPatch.has(rk)) ||
-        (deletedKeys && deletedKeys.indexOf(rk) !== -1)
+        isDeletedRk
       );
       if (!isFullWritten && splitSummaries) {
         for (let bi = 0; bi < splitSummaries.length; bi++) {
@@ -1377,7 +1377,7 @@ function buildFpSnapshotsAndPatches(opts) {
       let fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? ((rlAux.get(rk) || 0) | D.AUX_META_ARRAY_ANY) : D.AUX_META_ALL);
       if (isFullWritten && rc !== undefined && rlAux &&
           ((rlAux.get(rk) || 0) & D.AUX_META_IS_SUMMARY) === 0 &&
-          !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+          !isDeletedRk) {
         // When `rk` already existed in `rawPreCallHeap`, the walk never
         // branched on `rc.isSummary`, and every written post-cell already has
         // `isSummary: true`, replaying the post-cell yields the exact same
@@ -1408,6 +1408,40 @@ function buildFpSnapshotsAndPatches(opts) {
       if (fullAuxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
       fullSnapArr.push(rk, rc);
       fullSnapMasks.push(fullAuxMask);
+    }
+  }
+
+  // Place a high-variance user/alloc cell at `fullSnapArr[0..1]` so `putFpBucket`
+  // keys its primary fingerprint map on a discriminating cell rather than a
+  // constant `builtin:` / `dom:global:` / frozen `RegExp` cell.
+  if (fullSnapArr.length >= 4) {
+    let bestIdx = 0;
+    let bestRank = -1;
+    for (let si = 0; si < fullSnapArr.length; si += 2) {
+      const k = fullSnapArr[si];
+      const c = fullSnapArr[si + 1];
+      let rank;
+      if (typeof k === 'string' && k.startsWith('builtin:')) rank = 0;
+      else if ((typeof k === 'string' && (k.startsWith('dom:global:') || k.startsWith('dom:bound:'))) ||
+          (c && c.kind === 'RegExp')) rank = 1;
+      else rank = 2;
+      if (rank > bestRank) {
+        bestRank = rank;
+        bestIdx = si;
+        if (rank === 2) break;
+      }
+    }
+    if (bestIdx > 0) {
+      const k0 = fullSnapArr[0];
+      const c0 = fullSnapArr[1];
+      fullSnapArr[0] = fullSnapArr[bestIdx];
+      fullSnapArr[1] = fullSnapArr[bestIdx + 1];
+      fullSnapArr[bestIdx] = k0;
+      fullSnapArr[bestIdx + 1] = c0;
+      const mi = bestIdx >> 1;
+      const m0 = fullSnapMasks[0];
+      fullSnapMasks[0] = fullSnapMasks[mi];
+      fullSnapMasks[mi] = m0;
     }
   }
 

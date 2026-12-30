@@ -505,7 +505,11 @@ function createSummaryKeyBuilder(deps, hooks) {
       if (svTags.length > 0) entrySameValTag = '|sv=' + svTags.join(',');
     }
     const pathKey = ctx.frame.path ? ctx.frame.path.expr : '';
-    const heapTag = heapIdentityTag(ctx, calleeInit.heap);
+    let _heapTagCache = null;
+    const getHeapTag = () => {
+      if (_heapTagCache === null) _heapTagCache = heapIdentityTag(ctx, calleeInit.heap);
+      return _heapTagCache;
+    };
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
     // `assumptionIds` across loop iterations still hit the summary cache; any
@@ -716,21 +720,75 @@ function createSummaryKeyBuilder(deps, hooks) {
       const pk = projectPathKeyForSyms(callerPath, entry.testedSyms);
       return pk !== null && pk === entry.projPathKey;
     };
-    const pureCacheKey = (heapIndependentInputs && !elemAliasTag)
-      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + epochKey)
-      : null;
-    const pureAnyPathKey = (heapIndependentInputs && !elemAliasTag)
-      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*' + epochKey)
-      : null;
-    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + epochKey;
-    const siteCacheKeyNoFk = baseCacheKey + '|cs=' + instr._id;
-    const siteCacheKey = activeForInKey ? (siteCacheKeyNoFk + '|fk=' + activeForInKey) : siteCacheKeyNoFk;
-    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + epochKey;
-    const fpSiteKeyNoFk = fpBaseKey + '|cs=' + instr._id;
-    const fpSiteKey = activeForInKey ? (fpSiteKeyNoFk + '|fk=' + activeForInKey) : fpSiteKeyNoFk;
-    const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*' + epochKey;
-    const fpAnyPSiteKeyNoFk = fpAnyPBaseKey + '|cs=' + instr._id;
-    const fpAnyPSiteKey = activeForInKey ? (fpAnyPSiteKeyNoFk + '|fk=' + activeForInKey) : fpAnyPSiteKeyNoFk;
+    const hasPureKeys = !!(heapIndependentInputs && !elemAliasTag);
+    let _pureCacheKey = null;
+    let _pureAnyPathKey = null;
+    let _baseCacheKey = null;
+    let _siteCacheKeyNoFk = null;
+    let _siteCacheKey = null;
+    let _fpBaseKey = null;
+    let _fpSiteKeyNoFk = null;
+    let _fpSiteKey = null;
+    let _fpAnyPBaseKey = null;
+    let _fpAnyPSiteKeyNoFk = null;
+    let _fpAnyPSiteKey = null;
+    const getPureCacheKey = () => {
+      if (!hasPureKeys) return null;
+      if (_pureCacheKey === null) _pureCacheKey = 'b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + epochKey;
+      return _pureCacheKey;
+    };
+    const getPureAnyPathKey = () => {
+      if (!hasPureKeys) return null;
+      if (_pureAnyPathKey === null) _pureAnyPathKey = 'b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*' + epochKey;
+      return _pureAnyPathKey;
+    };
+    const getBaseCacheKey = () => {
+      if (_baseCacheKey === null) {
+        _baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + getHeapTag() + '|p=' + pathKey + epochKey;
+      }
+      return _baseCacheKey;
+    };
+    const getSiteCacheKeyNoFk = () => {
+      if (_siteCacheKeyNoFk === null) _siteCacheKeyNoFk = getBaseCacheKey() + '|cs=' + instr._id;
+      return _siteCacheKeyNoFk;
+    };
+    const getSiteCacheKey = () => {
+      if (_siteCacheKey === null) {
+        const base = getSiteCacheKeyNoFk();
+        _siteCacheKey = activeForInKey ? (base + '|fk=' + activeForInKey) : base;
+      }
+      return _siteCacheKey;
+    };
+    const getFpBaseKey = () => {
+      if (_fpBaseKey === null) _fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + epochKey;
+      return _fpBaseKey;
+    };
+    const getFpSiteKeyNoFk = () => {
+      if (_fpSiteKeyNoFk === null) _fpSiteKeyNoFk = getFpBaseKey() + '|cs=' + instr._id;
+      return _fpSiteKeyNoFk;
+    };
+    const getFpSiteKey = () => {
+      if (_fpSiteKey === null) {
+        const base = getFpSiteKeyNoFk();
+        _fpSiteKey = activeForInKey ? (base + '|fk=' + activeForInKey) : base;
+      }
+      return _fpSiteKey;
+    };
+    const getFpAnyPBaseKey = () => {
+      if (_fpAnyPBaseKey === null) _fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*' + epochKey;
+      return _fpAnyPBaseKey;
+    };
+    const getFpAnyPSiteKeyNoFk = () => {
+      if (_fpAnyPSiteKeyNoFk === null) _fpAnyPSiteKeyNoFk = getFpAnyPBaseKey() + '|cs=' + instr._id;
+      return _fpAnyPSiteKeyNoFk;
+    };
+    const getFpAnyPSiteKey = () => {
+      if (_fpAnyPSiteKey === null) {
+        const base = getFpAnyPSiteKeyNoFk();
+        _fpAnyPSiteKey = activeForInKey ? (base + '|fk=' + activeForInKey) : base;
+      }
+      return _fpAnyPSiteKey;
+    };
     const parentReadLog = state.heap ? state.heap._readLog : undefined;
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
@@ -791,7 +849,6 @@ function createSummaryKeyBuilder(deps, hooks) {
     return {
       calleeInit,
       meta: {
-        baseCacheKey,
         baseEpochKey,
         buildAlphaCanonFor,
         buildMaskedArgsFp,
@@ -817,17 +874,23 @@ function createSummaryKeyBuilder(deps, hooks) {
         epochKey,
         exactFlowOk,
         extraArgsTag,
-        fpAnyPBaseKey,
-        fpAnyPSiteKey,
-        fpAnyPSiteKeyNoFk,
-        fpBaseKey,
-        fpSiteKey,
-        fpSiteKeyNoFk,
         getAlphaCanon,
+        getBaseCacheKey,
         getCallerCapturedKeys,
         getFlowInputKey,
+        getFpAnyPBaseKey,
+        getFpAnyPSiteKey,
+        getFpAnyPSiteKeyNoFk,
+        getFpBaseKey,
+        getFpSiteKey,
+        getFpSiteKeyNoFk,
+        getHeapTag,
+        getPureAnyPathKey,
+        getPureCacheKey,
+        getSiteCacheKey,
+        getSiteCacheKeyNoFk,
         getStructCanon,
-        heapTag,
+        hasPureKeys,
         matchSlotReadSnap,
         noThisSafe,
         paramToCallerDyn,
@@ -837,11 +900,7 @@ function createSummaryKeyBuilder(deps, hooks) {
         pathKey,
         pathProjOk,
         preEp,
-        pureAnyPathKey,
-        pureCacheKey,
         rawPreCallHeap,
-        siteCacheKey,
-        siteCacheKeyNoFk,
         slotFilterKeys,
         thisObjIdForDyn,
         valHasRefinedProps,

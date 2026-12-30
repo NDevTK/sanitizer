@@ -476,11 +476,17 @@ function createEvalOps(deps) {
                 return true;
               })) {
                 const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
-                if (actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+                if (actId != null) {
+                  boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+                  if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
+                }
               }
             }
             if (boundsTok) {
-              if (singleShrunk || summaryNeedsShrinkEpoch) boundsTok = boundsTok + '@se:' + curShrinkEp;
+              if (singleShrunk || summaryNeedsShrinkEpoch) {
+                boundsTok = boundsTok + '@se:' + curShrinkEp;
+                if (ctx && ctx.epochs) ctx.epochs.seTokMint = (ctx.epochs.seTokMint || 0) + 1;
+              }
               const mergedSet = (result.inBoundsOf && result.inBoundsOf.size > 0)
                 ? D.freezeSet([...result.inBoundsOf, boundsTok])
                 : D.freezeSet([boundsTok]);

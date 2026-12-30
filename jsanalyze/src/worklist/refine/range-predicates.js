@@ -192,7 +192,10 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         })) {
           const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
           const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
-          if (curFn && actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+          if (curFn && actId != null) {
+            boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+            if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
+          }
         } else if (rootDef && rootDef.op === OP.GET_PROP && rootDef.object != null && typeof rootDef.propName === 'string' &&
             D.disjunctVariants(arrV).some(isOpaqueWebIdlCol)) {
           let ownerR = rootDef.object;
@@ -206,12 +209,18 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           if (isRegInvariant(ownerR, defs.get(ownerR))) {
             const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
             const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
-            if (curFn && actId != null) boundsTok = 'sprop:' + curFn.id + '#' + actId + ':' + ownerR + '.' + rootDef.propName;
+            if (curFn && actId != null) {
+              boundsTok = 'sprop:' + curFn.id + '#' + actId + ':' + ownerR + '.' + rootDef.propName;
+              if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
+            }
           }
         }
       }
       if (!boundsTok) return st;
-      if (singleShrunk || summaryNeedsShrinkEpoch) boundsTok = boundsTok + '@se:' + curShrinkEp;
+      if (singleShrunk || summaryNeedsShrinkEpoch) {
+        boundsTok = boundsTok + '@se:' + curShrinkEp;
+        if (ctx && ctx.epochs) ctx.epochs.seTokMint = (ctx.epochs.seTokMint || 0) + 1;
+      }
       const stamped = withNumericBoundsFacet(curIdxVal, 'inBoundsOf', boundsTok);
       if (stamped !== curIdxVal) {
         st = D.refineReg(st, idxReg, stamped);

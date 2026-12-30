@@ -1781,6 +1781,54 @@ function getStackDirectObjIds(callStack) {
   return set;
 }
 
+const _fieldsDirectObjIdsCache = new WeakMap();
+
+function getFieldsDirectObjIds(fields) {
+  if (!fields) return null;
+  const cached = _fieldsDirectObjIdsCache.get(fields);
+  if (cached !== undefined) return cached;
+  let out = null;
+  let seen = null;
+  const pushId = (oid) => {
+    if (!oid) return;
+    if (!out) { out = [oid]; return; }
+    if (out.length === 1) {
+      if (out[0] === oid) return;
+      out.push(oid);
+      return;
+    }
+    if (!seen) {
+      if (out.indexOf(oid) !== -1) return;
+      if (out.length >= 8) { seen = new Set(out); seen.add(oid); }
+      out.push(oid);
+      return;
+    }
+    if (!seen.has(oid)) { seen.add(oid); out.push(oid); }
+  };
+  let stk = null;
+  for (const fk in fields) {
+    const v = fields[fk];
+    if (!v || typeof v !== 'object') continue;
+    if (v.kind === D.V.OBJECT && v.objId) {
+      pushId(v.objId);
+    } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      if (!stk) stk = [];
+      for (let i = v.variants.length - 1; i >= 0; i--) stk.push(v.variants[i]);
+      while (stk.length > 0) {
+        const cur = stk.pop();
+        if (!cur || typeof cur !== 'object') continue;
+        if (cur.kind === D.V.OBJECT && cur.objId) pushId(cur.objId);
+        else if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+          for (let j = cur.variants.length - 1; j >= 0; j--) stk.push(cur.variants[j]);
+        }
+      }
+    }
+  }
+  const res = out ? Object.freeze(out) : null;
+  if (Object.isFrozen(fields)) _fieldsDirectObjIdsCache.set(fields, res);
+  return res;
+}
+
 function stackHasObjId(callStack, id, heap) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
   const direct = getStackDirectObjIds(callStack);
@@ -1796,19 +1844,6 @@ function stackHasObjId(callStack, id, heap) {
         entry.ver !== ver || entry.ownSize !== ownSize) {
       const seen = new Set(direct);
       const queue = Array.from(direct);
-      const pushVal = (v) => {
-        if (!v || typeof v !== 'object') return;
-        if (v.kind === D.V.OBJECT && v.objId) {
-          if (!seen.has(v.objId)) {
-            seen.add(v.objId);
-            queue.push(v.objId);
-          }
-          return;
-        }
-        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-          for (let vi = 0; vi < v.variants.length; vi++) pushVal(v.variants[vi]);
-        }
-      };
       let head = 0;
       let levelEnd = queue.length;
       let depth = 0;
@@ -1816,7 +1851,16 @@ function stackHasObjId(callStack, id, heap) {
         const cid = queue[head++];
         const cell = D.overlayGetRaw(heap, cid);
         if (cell && cell.fields) {
-          for (const fk in cell.fields) pushVal(cell.fields[fk]);
+          const fIds = getFieldsDirectObjIds(cell.fields);
+          if (fIds) {
+            for (let fi = 0; fi < fIds.length; fi++) {
+              const oid = fIds[fi];
+              if (!seen.has(oid)) {
+                seen.add(oid);
+                queue.push(oid);
+              }
+            }
+          }
         }
         if (head === levelEnd) {
           depth++;
@@ -1876,8 +1920,11 @@ function receiverReachableHasObjIdInHeap(heap, thisValOrIds, targetId) {
       continue;
     }
     if (cell.fields) {
-      for (const fk in cell.fields) {
-        if (pushVal(cell.fields[fk])) return true;
+      const fIds = getFieldsDirectObjIds(cell.fields);
+      if (fIds) {
+        for (let fi = 0; fi < fIds.length; fi++) {
+          if (pushId(fIds[fi])) return true;
+        }
       }
     }
     if (cell.meta) {
@@ -2035,7 +2082,7 @@ function siteObjId(ctx, state, instr, tag) {
   const isFreshCopyTag = effTag === 'rm' || effTag === 'spl' || effTag === 'as' ||
     effTag.startsWith('as_') || effTag === 'ac' || effTag === 'am' || effTag === 'af' ||
     effTag === 'tr' || effTag === 'aw' || effTag === 'ts' || effTag === 'tsp' || effTag === 'sp';
-  let wantBirthHeap = isFreshCopyTag || id.indexOf('@t:') !== -1;
+  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'n' || id.indexOf('@t:') !== -1;
   if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
       effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn') {
     const hasStack = !!(state && state.callStack && state.callStack.length > 0);
@@ -2578,9 +2625,183 @@ function valueMentionsObjId(val, objId, sharedSeen) {
   return false;
 }
 
+const _cellObjIdsCache = new WeakMap();
+const _NO_OBJ_IDS = Object.freeze({});
+
+function hasExtraValIdFacets(v) {
+  return !!(v.fnCell || v.domCell || v._promiseBox || v.boundCall ||
+    v.resolutionValue || v.rejectionValue || v.refinedProps ||
+    v.ownKeyOf || v.forInOf || v.inBoundsOf || v.inBoundsNextOf);
+}
+
+function collectValObjIds(root, outSet, seen, stk) {
+  if (!root || typeof root !== 'object') return;
+  const rk = root.kind;
+  if (rk === D.V.BOTTOM) return;
+  if (rk === D.V.OBJECT || rk === D.V.KEY_LIST) {
+    if (root.objId) outSet.add(root.objId);
+    if (!hasExtraValIdFacets(root)) return;
+  } else if (rk !== D.V.DISJUNCT && rk !== D.V.CLOSURE) {
+    if (!hasExtraValIdFacets(root)) return;
+  } else if (rk === D.V.CLOSURE) {
+    if ((!root.captures || root.captures.length === 0) && !hasExtraValIdFacets(root)) return;
+  }
+  const vSeen = seen || new Set();
+  if (vSeen.has(root)) return;
+  const stack = stk || [];
+  const baseLen = stack.length;
+  stack.push(root);
+  while (stack.length > baseLen) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    const ck = cur.kind;
+    if (ck === D.V.BOTTOM) continue;
+    if (ck === D.V.OBJECT || ck === D.V.KEY_LIST) {
+      if (cur.objId) outSet.add(cur.objId);
+      if (!hasExtraValIdFacets(cur)) continue;
+    } else if (ck !== D.V.DISJUNCT && ck !== D.V.CLOSURE) {
+      if (!hasExtraValIdFacets(cur)) continue;
+    }
+    if (vSeen.has(cur)) continue;
+    vSeen.add(cur);
+    if (cur.fnCell) outSet.add(cur.fnCell);
+    if (cur.domCell) outSet.add(cur.domCell);
+    if (cur._promiseBox && cur._promiseBox.objId) outSet.add(cur._promiseBox.objId);
+    if (cur.ownKeyOf) for (const k of cur.ownKeyOf) outSet.add(k);
+    if (cur.forInOf) for (const k of cur.forInOf) outSet.add(k);
+    if (cur.inBoundsOf) for (const k of cur.inBoundsOf) outSet.add(k);
+    if (cur.inBoundsNextOf) for (const k of cur.inBoundsNextOf) outSet.add(k);
+    if (cur.refinedProps && typeof cur.refinedProps === 'object') {
+      for (const pk in cur.refinedProps) {
+        if (pk !== '_epoch' && cur.refinedProps[pk] && typeof cur.refinedProps[pk] === 'object') {
+          stack.push(cur.refinedProps[pk]);
+        }
+      }
+    }
+    if (ck === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+    } else if (ck === D.V.CLOSURE && Array.isArray(cur.captures)) {
+      for (let i = 0; i < cur.captures.length; i++) {
+        const cap = cur.captures[i];
+        if (!cap) continue;
+        if (cap.envCellId) outSet.add(cap.envCellId);
+        if (cap.envCellIds) for (const eid of cap.envCellIds) outSet.add(eid);
+        if (cap.value) stack.push(cap.value);
+      }
+    }
+    if (cur.resolutionValue) stack.push(cur.resolutionValue);
+    if (cur.rejectionValue) stack.push(cur.rejectionValue);
+    if (cur.boundCall) {
+      if (cur.boundCall.target) stack.push(cur.boundCall.target);
+      if (cur.boundCall.thisArg) stack.push(cur.boundCall.thisArg);
+      if (cur.boundCall.boundThis) stack.push(cur.boundCall.boundThis);
+      if (Array.isArray(cur.boundCall.args)) {
+        for (let i = 0; i < cur.boundCall.args.length; i++) stack.push(cur.boundCall.args[i]);
+      }
+      if (Array.isArray(cur.boundCall.boundArgs)) {
+        for (let i = 0; i < cur.boundCall.boundArgs.length; i++) stack.push(cur.boundCall.boundArgs[i]);
+      }
+    }
+  }
+}
+
+// Collect all objIds reachable from a HeapCell `rc`. Large or compound cells
+// (frozen cells with >= 8 visited slots or closure/disjunct children) are
+// cached as a shared Set in `_cellObjIdsCache` so repeatedly-read shared cells
+// (global env, namespace objects, prototypes) pay O(1) per summary store and
+// dead-GC negative filter.
+function visitCellObjIds(rc, onSet, onId) {
+  if (!rc) return true;
+  const frozen = Object.isFrozen(rc);
+  if (frozen) {
+    const cached = _cellObjIdsCache.get(rc);
+    if (cached !== undefined) {
+      return cached === _NO_OBJ_IDS ? true : onSet(cached);
+    }
+  }
+  const small = [];
+  let out = null;
+  let seen = null;
+  let stk = null;
+  let slots = 0;
+  const pushId = (id) => {
+    if (typeof id !== 'string') return;
+    if (out) { out.add(id); return; }
+    for (let i = 0; i < small.length; i++) if (small[i] === id) return;
+    if (small.length < 6) {
+      small.push(id);
+    } else {
+      out = new Set(small);
+      out.add(id);
+    }
+  };
+  const ps = D.cellProtos(rc);
+  for (let pi = 0; pi < ps.length; pi++) {
+    if (typeof ps[pi] === 'string') pushId(ps[pi]);
+  }
+  if (rc.copiedFrom && rc.copiedFrom.srcId) pushId(rc.copiedFrom.srcId);
+  if (rc.cwCopiedFrom && rc.cwCopiedFrom.srcId) pushId(rc.cwCopiedFrom.srcId);
+  if (Array.isArray(rc.classChain)) {
+    for (let ci = 0; ci < rc.classChain.length; ci++) pushId(rc.classChain[ci]);
+  }
+  if (rc.kind === 'Map' || rc.kind === 'WeakMap' || rc.kind === 'WeakSet') {
+    if (rc.entries) {
+      for (const ek in rc.entries) {
+        if (ek.startsWith('obj:')) pushId(ek.slice(4));
+        else if (ek.startsWith('fn:')) pushId(ek.slice(3));
+      }
+    }
+    if (rc.maybeAbsentEntries) {
+      for (const ek of rc.maybeAbsentEntries) {
+        if (ek.startsWith('obj:')) pushId(ek.slice(4));
+        else if (ek.startsWith('fn:')) pushId(ek.slice(3));
+      }
+    }
+  }
+  const maps = D.CELL_VALUE_MAPS;
+  for (let mi = 0; mi < maps.length; mi++) {
+    const cm = rc[maps[mi]];
+    if (!cm) continue;
+    for (const ck in cm) {
+      slots++;
+      const v = cm[ck];
+      if (!v || typeof v !== 'object') continue;
+      const vk = v.kind;
+      if (vk === D.V.BOTTOM) continue;
+      if (vk === D.V.OBJECT || vk === D.V.KEY_LIST) {
+        if (v.objId) pushId(v.objId);
+        if (!hasExtraValIdFacets(v)) continue;
+      } else if (vk !== D.V.DISJUNCT && vk !== D.V.CLOSURE) {
+        if (!hasExtraValIdFacets(v)) continue;
+      } else if (vk === D.V.CLOSURE && (!v.captures || v.captures.length === 0) && !hasExtraValIdFacets(v)) {
+        continue;
+      }
+      if (!out) out = new Set(small);
+      if (!seen) { seen = new Set(); stk = []; }
+      collectValObjIds(v, out, seen, stk);
+    }
+  }
+  const shouldCache = frozen && (out !== null || slots >= 8);
+  if (shouldCache) {
+    const finalSet = out || (small.length > 0 ? new Set(small) : null);
+    _cellObjIdsCache.set(rc, finalSet || _NO_OBJ_IDS);
+    return finalSet ? onSet(finalSet) : true;
+  }
+  if (out) return onSet(out);
+  for (let i = 0; i < small.length; i++) {
+    if (!onId(small[i])) return false;
+  }
+  return true;
+}
+
 function cellMentionsObjId(cell, objId, sharedSeen) {
   if (!cell || typeof cell !== 'object') return false;
   if (sharedSeen && sharedSeen.has(cell)) return false;
+  const cachedIds = _cellObjIdsCache.get(cell);
+  if (cachedIds !== undefined && (cachedIds === _NO_OBJ_IDS || !cachedIds.has(objId))) {
+    if (sharedSeen) sharedSeen.add(cell);
+    return false;
+  }
   if (cell.proto === objId) return true;
   if (cell.copiedFrom && cell.copiedFrom.srcId === objId) return true;
   if (cell.cwCopiedFrom && cell.cwCopiedFrom.srcId === objId) return true;
@@ -2610,6 +2831,70 @@ function cellMentionsObjId(cell, objId, sharedSeen) {
   return false;
 }
 
+// Diff-aware check for a cell `cell` against its `birthCell` snapshot taken
+// before `objId` existed: any field/compartment pointer-identical to `birthCell`
+// cannot mention `objId`.
+function cellDiffMentionsObjId(cell, birthCell, objId, sharedSeen) {
+  if (!birthCell) return cellMentionsObjId(cell, objId, sharedSeen);
+  if (!cell || typeof cell !== 'object' || cell === birthCell) return false;
+  if (sharedSeen && sharedSeen.has(cell)) return false;
+  const cachedIds = _cellObjIdsCache.get(cell);
+  if (cachedIds !== undefined && (cachedIds === _NO_OBJ_IDS || !cachedIds.has(objId))) {
+    if (sharedSeen) sharedSeen.add(cell);
+    return false;
+  }
+  if (cell.proto !== birthCell.proto && cell.proto === objId) return true;
+  if (cell.copiedFrom !== birthCell.copiedFrom && cell.copiedFrom && cell.copiedFrom.srcId === objId) return true;
+  if (cell.cwCopiedFrom !== birthCell.cwCopiedFrom && cell.cwCopiedFrom && cell.cwCopiedFrom.srcId === objId) return true;
+  if (cell.protos !== birthCell.protos && cell.protos) {
+    if (typeof cell.protos.has === 'function') {
+      if (cell.protos.has(objId)) return true;
+    } else if (Array.isArray(cell.protos)) {
+      for (let i = 0; i < cell.protos.length; i++) {
+        if (cell.protos[i] === objId) return true;
+      }
+    }
+  }
+  if (cell.classChain !== birthCell.classChain && Array.isArray(cell.classChain)) {
+    for (let i = 0; i < cell.classChain.length; i++) {
+      if (cell.classChain[i] === objId) return true;
+    }
+  }
+  const f = cell.fields;
+  const bf = birthCell.fields;
+  if (f && f !== bf) {
+    const diffKeys = bf ? D.findFieldMapDiffKeys(bf, f) : null;
+    if (diffKeys !== null) {
+      for (let di = 0; di < diffKeys.length; di++) {
+        const dk = diffKeys[di];
+        if (Object.prototype.hasOwnProperty.call(f, dk) && valueMentionsObjId(f[dk], objId, sharedSeen)) {
+          return true;
+        }
+      }
+    } else {
+      for (const k in f) {
+        const v = f[k];
+        if (bf && bf[k] === v) continue;
+        if (valueMentionsObjId(v, objId, sharedSeen)) return true;
+      }
+    }
+  }
+  const maps = D.CELL_VALUE_MAPS;
+  for (let mi = 1; mi < maps.length; mi++) {
+    const mName = maps[mi];
+    const m = cell[mName];
+    const bm = birthCell[mName];
+    if (!m || m === bm) continue;
+    for (const k in m) {
+      const v = m[k];
+      if (bm && bm[k] === v) continue;
+      if (valueMentionsObjId(v, objId, sharedSeen)) return true;
+    }
+  }
+  if (sharedSeen) sharedSeen.add(cell);
+  return false;
+}
+
 // Sound GC-unreachability check: returns true only when `objId` is provably
 // unreachable from current registers, every enclosing caller frame's registers /
 // `this` / arguments / callStack, pending throws, dynIdx entries, generator
@@ -2620,8 +2905,17 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
   if (!ctx || !state || !objId) return false;
   if (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(objId)) return false;
   if (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(objId)) return false;
-  if (state.callStack && stackHasObjId(state.callStack, objId)) return false;
   const seen = new Set();
+  let rawHeap = null;
+  const hint = (state.heap && ctx.alloc && ctx.alloc.lastLiveHolder)
+    ? ctx.alloc.lastLiveHolder.get(objId)
+    : null;
+  if (hint && hint !== objId) {
+    rawHeap = D.overlayWithoutReadLog(state.heap);
+    const hc = D.overlayGetRaw(rawHeap, hint);
+    if (hc && cellMentionsObjId(hc, objId, seen)) return false;
+  }
+  if (state.callStack && stackHasObjId(state.callStack, objId)) return false;
   if (state.regs) {
     if (D.overlaySome(state.regs, (reg, v) => (!excludeReg || reg !== excludeReg) && valueMentionsObjId(v, objId, seen))) {
       return false;
@@ -2688,24 +2982,23 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
     // Strip any active callee readLog: dead-GC validity is already tracked
     // explicitly via `deadGcObjIds` on call summaries and re-checked on replay,
     // so scanning the heap here must never poison `_readLog._fullScan`.
-    const rawHeap = D.overlayWithoutReadLog(state.heap);
-    const hint = ctx.alloc && ctx.alloc.lastLiveHolder ? ctx.alloc.lastLiveHolder.get(objId) : null;
-    if (hint && hint !== objId) {
-      const hc = D.overlayGetRaw(rawHeap, hint);
-      if (hc && cellMentionsObjId(hc, objId, seen)) return false;
-    }
+    if (!rawHeap) rawHeap = D.overlayWithoutReadLog(state.heap);
     const birth = ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
     if (birth) {
       // Every cell identical (by HAMT structural sharing) to the snapshot taken
       // before `objId` was first created cannot possibly contain `objId`.
-      const delta = D.overlaysDelta(birth, rawHeap);
-      for (const k of delta.keys) {
-        if (k === objId || k === hint) continue;
-        const c = D.overlayGetRaw(rawHeap, k);
-        if (c && cellMentionsObjId(c, objId, seen)) {
-          if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
+      let foundHolder = null;
+      D.trieForEachDiff(D.overlayToTrie(birth), D.overlayToTrie(rawHeap), (k, birthC, c) => {
+        if (k === objId || k === hint || !c) return true;
+        if (cellDiffMentionsObjId(c, birthC, objId, seen)) {
+          foundHolder = k;
           return false;
         }
+        return true;
+      });
+      if (foundHolder !== null) {
+        if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, foundHolder);
+        return false;
       }
     } else {
       let holder = null;
@@ -2737,14 +3030,18 @@ function findHeapCellMentioningObjId(ctx, rawHeap, objId) {
   }
   const birth = ctx && ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
   if (birth) {
-    const delta = D.overlaysDelta(birth, rawHeap);
-    for (const k of delta.keys) {
-      if (k === objId || k === hint) continue;
-      const c = D.overlayGetRaw(rawHeap, k);
-      if (c && cellMentionsObjId(c, objId, seen)) {
-        if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
-        return k;
+    let foundHolder = null;
+    D.trieForEachDiff(D.overlayToTrie(birth), D.overlayToTrie(rawHeap), (k, birthC, c) => {
+      if (k === objId || k === hint || !c) return true;
+      if (cellDiffMentionsObjId(c, birthC, objId, seen)) {
+        foundHolder = k;
+        return false;
       }
+      return true;
+    });
+    if (foundHolder !== null) {
+      if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, foundHolder);
+      return foundHolder;
     }
     return null;
   }
@@ -3017,6 +3314,9 @@ module.exports = {
   markEscapedObjIds,
   stateRegsMentionObjId,
   valueMentionsObjId,
+  hasExtraValIdFacets,
+  collectValObjIds,
+  visitCellObjIds,
   cellMentionsObjId,
   isObjIdDeadGarbage,
   findHeapCellMentioningObjId,

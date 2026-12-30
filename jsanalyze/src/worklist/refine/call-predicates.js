@@ -819,7 +819,10 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                       break;
                     }
                   }
-                  if (actId != null) ownTokens.push('reg:' + curFn.id + '#' + actId + ':' + curReg);
+                  if (actId != null) {
+                    ownTokens.push('reg:' + curFn.id + '#' + actId + ':' + curReg);
+                    if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
+                  }
                 }
               }
             }

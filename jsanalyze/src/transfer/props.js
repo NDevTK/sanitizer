@@ -259,6 +259,7 @@ function createProps(deps) {
         }
       }
       if (actId == null) return null;
+      if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
       return 'reg:' + curFn.id + '#' + actId + ':' + curReg;
     }
     return null;
@@ -340,6 +341,7 @@ function createProps(deps) {
       }
     }
     if (actId == null) return null;
+    if (ctx.epochs) ctx.epochs.actKeyOwnerMint = (ctx.epochs.actKeyOwnerMint || 0) + 1;
     return 'sreg:' + curFn.id + '#' + actId + ':' + cur;
   }
 

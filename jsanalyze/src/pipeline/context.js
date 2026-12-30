@@ -1322,6 +1322,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     siteAlloc: 0,
     forInKeyUsed: 0,
     domSubtreeInvalidated: 0,
+    actKeyOwnerMint: 0,
+    seTokMint: 0,
   });
 
   // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).
