@@ -962,7 +962,8 @@ function createObjectProtoMeta(deps, descHelpers) {
             const ySym = y.kind === D.V.OPAQUE && y.typeName === 'Symbol';
             if (xSym && ySym) {
               if (x.symbolName && y.symbolName && x.symbolName !== 'any' && y.symbolName !== 'any') {
-                return x.symbolName === y.symbolName;
+                if (x.symbolName !== y.symbolName) return false;
+                if (!x.symIsSummary && !y.symIsSummary) return true;
               }
               return null;
             }

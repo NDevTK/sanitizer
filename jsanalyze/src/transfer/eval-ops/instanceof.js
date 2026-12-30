@@ -97,6 +97,63 @@ function createInstanceof(deps) {
     const isPrimOpaque = (tn) => (
       tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol'
     );
+    const isDefPrimVal = (v) => {
+      if (!v) return false;
+      if (v.kind === D.V.CONCRETE) {
+        return v.value === null || (typeof v.value !== 'object' && typeof v.value !== 'function');
+      }
+      if (v.kind === D.V.ONE_OF) {
+        return Array.isArray(v.values) && v.values.length > 0 &&
+          v.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+      }
+      if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+      if (v.kind === D.V.OPAQUE) {
+        if (v.typeNames && v.typeNames.size > 1) {
+          for (const tn of v.typeNames) {
+            if (!isPrimOpaque(tn) && tn !== 'Undefined' && tn !== 'undefined' && tn !== 'Null' && tn !== 'null') {
+              return false;
+            }
+          }
+          return true;
+        }
+        return !!(v.typeName && (isPrimOpaque(v.typeName) ||
+          v.typeName === 'Undefined' || v.typeName === 'undefined' ||
+          v.typeName === 'Null' || v.typeName === 'null'));
+      }
+      return false;
+    };
+    const isDefObjVal = (v) => {
+      if (!v) return false;
+      if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return true;
+      if (v.kind === D.V.CONCRETE) return !!(v.value && (typeof v.value === 'object' || typeof v.value === 'function'));
+      if (v.kind === D.V.OPAQUE && v.typeName && !(v.typeNames && v.typeNames.size > 1)) {
+        return !isDefPrimVal(v);
+      }
+      return false;
+    };
+    const isDefNonCallableCtor = (cv) => {
+      if (isDefPrimVal(cv)) return true;
+      if (cv && cv.kind === D.V.OBJECT && cv.objId) {
+        const c = D.overlayGet(state.heap, cv.objId);
+        if (c && c.kind !== 'Class' && c.kind !== 'Proxy' && c.kind !== 'Function' &&
+            !D.cellMeta(c, 'ctor') && !D.cellMeta(c, 'opaqueSource')) {
+          return true;
+        }
+      }
+      if (cv && cv.kind === D.V.OPAQUE && cv.typeName &&
+          !(cv.typeNames && cv.typeNames.size > 1) && !cv.boundCall && db) {
+        if (cv.typeName === 'Object' || cv.typeName === 'Function' ||
+            cv.typeName === 'Window' || cv.typeName === 'NodeGlobal') {
+          return false;
+        }
+        if (builtinInstanceTypeOfCtor(db, cv)) return false;
+        const td = dbType(db, cv.typeName);
+        if (td && !td.call && !td.construct) {
+          return true;
+        }
+      }
+      return false;
+    };
     const evalPair = async (ov, cv, isDirectProto) => {
       let targetProto = null;
       let targetClass = null;
@@ -106,6 +163,11 @@ function createInstanceof(deps) {
         const fnCell = D.overlayGetField(state.heap, cv.fnCell, 'prototype');
         if (fnCell && fnCell.fields && hasOwn(fnCell.fields, 'prototype')) {
           const customP = fnCell.fields.prototype;
+          if (isDefPrimVal(customP)) {
+            if (isDefPrimVal(ov)) return D.concrete(false, 'boolean', loc);
+            if (isDefObjVal(ov)) return { __throwTypeError: true };
+            return { __mayThrowAndFalse: true };
+          }
           if (!customP || customP.kind !== D.V.OBJECT || !customP.objId) return null;
           const pc = D.overlayGetStruct(state.heap, customP.objId);
           if (pc && pc.kind === 'Proxy') return null;
@@ -120,6 +182,11 @@ function createInstanceof(deps) {
           targetProto = cv.objId + ':proto';
           if (clsCell.fields && hasOwn(clsCell.fields, 'prototype')) {
             const cp = clsCell.fields.prototype;
+            if (isDefPrimVal(cp)) {
+              if (isDefPrimVal(ov)) return D.concrete(false, 'boolean', loc);
+              if (isDefObjVal(ov)) return { __throwTypeError: true };
+              return { __mayThrowAndFalse: true };
+            }
             if (cp && cp.kind === D.V.OBJECT && cp.objId) targetProtoExtra = cp.objId;
           }
         } else {
@@ -620,54 +687,39 @@ function createInstanceof(deps) {
       }
       return null;
     };
-    const isDefPrimCtor = (cv) => {
-      if (!cv) return false;
-      if (cv.kind === D.V.CONCRETE) {
-        return cv.value === null || (typeof cv.value !== 'object' && typeof cv.value !== 'function');
-      }
-      if (cv.kind === D.V.ONE_OF) {
-        return Array.isArray(cv.values) && cv.values.length > 0 &&
-          cv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
-      }
-      if (cv.kind === D.V.INTERVAL || cv.kind === D.V.STR_PATTERN) return true;
-      if (cv.kind === D.V.OPAQUE) {
-        if (cv.typeNames && cv.typeNames.size > 1) {
-          for (const tn of cv.typeNames) {
-            if (!isPrimOpaque(tn) && tn !== 'Undefined' && tn !== 'undefined' && tn !== 'Null' && tn !== 'null') {
-              return false;
-            }
-          }
-          return true;
-        }
-        return !!(cv.typeName && (isPrimOpaque(cv.typeName) ||
-          cv.typeName === 'Undefined' || cv.typeName === 'undefined' ||
-          cv.typeName === 'Null' || cv.typeName === 'null'));
-      }
-      return false;
-    };
     let acc = null;
-    let anyPrimCtor = false;
+    let anyThrowCtor = false;
     let anyUnknown = false;
     for (let oi = 0; oi < expandedObjs.length; oi++) {
       const entry = expandedObjs[oi];
       for (let ci = 0; ci < ctorVars.length; ci++) {
         const cv = ctorVars[ci];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
-        if (isDefPrimCtor(cv)) {
-          anyPrimCtor = true;
+        if (isDefNonCallableCtor(cv)) {
+          anyThrowCtor = true;
           continue;
         }
         const r = await evalPair(entry.ov, cv, entry.isDirectProto);
         if (!r) { anyUnknown = true; break; }
+        if (r.__throwTypeError) {
+          anyThrowCtor = true;
+          continue;
+        }
+        if (r.__mayThrowAndFalse) {
+          anyThrowCtor = true;
+          const fv = D.concrete(false, 'boolean', loc);
+          acc = acc ? D.join(acc, fv) : fv;
+          continue;
+        }
         acc = acc ? D.join(acc, r) : r;
       }
       if (anyUnknown) break;
     }
     if (anyUnknown) {
-      if (anyPrimCtor) state = markMayThrow(state);
+      if (anyThrowCtor) state = markMayThrow(state);
       return { state, value: null };
     }
-    if (anyPrimCtor) {
+    if (anyThrowCtor) {
       if (!acc) {
         state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
         return { state, value: D.bottom(), threw: true };

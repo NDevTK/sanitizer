@@ -814,20 +814,20 @@ function createAlloc(deps) {
       }
     };
 
-    const setSymbolOrAccessor = (symName, valVal, accessorKind) => {
+    const setSymbolOrAccessor = (symName, valVal, accessorKind, weak) => {
+      const isWeak = !!weak || symName === 'any';
       if (accessorKind === 'get') {
-        symbolGetters[symName] = valVal;
+        symbolGetters[symName] = (isWeak && symbolGetters[symName] !== undefined) ? D.join(symbolGetters[symName], valVal) : valVal;
         hasSymbolGetters = true;
-        delete symbols[symName];
+        if (!isWeak) delete symbols[symName];
       } else if (accessorKind === 'set') {
-        symbolSetters[symName] = valVal;
+        symbolSetters[symName] = (isWeak && symbolSetters[symName] !== undefined) ? D.join(symbolSetters[symName], valVal) : valVal;
         hasSymbolSetters = true;
-        delete symbols[symName];
+        if (!isWeak) delete symbols[symName];
       } else {
-        symbols[symName] = valVal;
+        symbols[symName] = (isWeak && symbols[symName] !== undefined) ? D.join(symbols[symName], valVal) : valVal;
         hasSymbols = true;
-        delete symbolGetters[symName];
-        delete symbolSetters[symName];
+        if (!isWeak) { delete symbolGetters[symName]; delete symbolSetters[symName]; }
       }
     };
 
@@ -870,7 +870,7 @@ function createAlloc(deps) {
         if (keyVal && keyVal.kind === D.V.CONCRETE) {
           setFieldOrAccessor(String(keyVal.value), valVal, entry.accessorKind || null, false);
         } else if (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol') {
-          setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, entry.accessorKind || null);
+          setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, entry.accessorKind || null, !!keyVal.symIsSummary);
         } else if (keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
           for (let ki = 0; ki < keyVal.values.length; ki++) {
             setFieldOrAccessor(String(keyVal.values[ki]), valVal, entry.accessorKind || null, true);
@@ -937,7 +937,7 @@ function createAlloc(deps) {
           if (keyVal && keyVal.kind === D.V.CONCRETE) {
             setFieldOrAccessor(String(keyVal.value), valVal, pair.accessorKind || null, false);
           } else if (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol') {
-            setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, pair.accessorKind || null);
+            setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, pair.accessorKind || null, !!keyVal.symIsSummary);
           } else {
             meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
             if (keyVal && keyVal.kind !== D.V.BOTTOM) {

@@ -10,7 +10,7 @@ const TDB = require('../../typedb.js');
 
 const GLOBAL_BUILTIN_NAMES = D.freezeSet([
   'Function', 'AsyncFunction', 'GeneratorFunction', 'AsyncGeneratorFunction',
-  'import', 'Object', 'Boolean', 'String', 'Number',
+  'import', 'Object', 'Boolean', 'String', 'Number', 'Symbol',
   'parseInt', 'parseFloat', 'isNaN', 'isFinite',
   'structuredClone', 'atob', 'btoa',
   'decodeURI', 'decodeURIComponent', 'encodeURI', 'encodeURIComponent',
@@ -163,17 +163,22 @@ function createCoreGlobals(deps, hooks) {
               }
               bFields.length = D.concrete(srcVal.value.length, 'number', loc);
               bNonEnum = D.freezeSet(['length']);
+              bMeta = Object.freeze({ primitiveValue: srcVal });
             } else {
               bFields.length = D.interval(0, Infinity, loc, undefined, true);
               bNonEnum = D.freezeSet(['length']);
               bMeta = Object.freeze({
                 any: D.opaque((srcVal && srcVal.assumptionIds) || [], 'String', loc, srcVal && srcVal.labels),
                 widened: D.concrete(true, 'boolean', loc),
+                primitiveValue: srcVal || D.opaque([], 'String', loc),
               });
             }
+          } else if (srcVal) {
+            bMeta = Object.freeze({ primitiveValue: srcVal });
           }
           const cellObj = {
             kind: boxKind,
+            builtinBase: boxKind,
             fields: Object.freeze(bFields),
             proto: 'builtin:' + boxKind + '.prototype',
             typeName: boxKind,
@@ -333,8 +338,27 @@ function createCoreGlobals(deps, hooks) {
         if (!v || v.kind === D.V.BOTTOM) return null;
         const vVia = D.collectVia(v);
         if (v.kind === D.V.OPAQUE && v.typeName === 'Symbol' && !(v.typeNames && v.typeNames.size > 1)) {
-          if (v.symbolName && v.symbolName.startsWith('for:')) {
-            const s = 'Symbol(' + v.symbolName.slice(4) + ')';
+          if (v.symbolName && v.symbolName !== 'any') {
+            if (v.symbolName.startsWith('for:')) {
+              const s = 'Symbol(' + v.symbolName.slice(4) + ')';
+              let out = D.withFormula(D.concrete(s, 'string', loc, v.labels), SMT.mkConst(s));
+              if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+              if (vVia) out = D.withVia(out, vVia);
+              return out;
+            }
+            if (v.symbolName.startsWith('unique:')) {
+              if (v.hasExactDesc) {
+                const s = 'Symbol(' + (typeof v.symbolDesc === 'string' ? v.symbolDesc : '') + ')';
+                let out = D.withFormula(D.concrete(s, 'string', loc, v.labels), SMT.mkConst(s));
+                if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+                if (vVia) out = D.withVia(out, vVia);
+                return out;
+              }
+              let out = D.opaque(v.assumptionIds || [], 'String', loc, v.labels);
+              if (vVia) out = D.withVia(out, vVia);
+              return out;
+            }
+            const s = 'Symbol(Symbol.' + v.symbolName + ')';
             let out = D.withFormula(D.concrete(s, 'string', loc, v.labels), SMT.mkConst(s));
             if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
             if (vVia) out = D.withVia(out, vVia);
@@ -497,6 +521,78 @@ function createCoreGlobals(deps, hooks) {
         return { state, value: wrapNumResult(D.oneOf([0, 1], 'number', loc), [arg]) };
       }
       return { state, value: wrapNumResult(D.opaque([], 'Number', loc), [arg]) };
+    }
+
+    if (effectiveName === 'Symbol' && isDirectOrWin) {
+      let rawDesc = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      let hasExactDesc = false;
+      let symbolDesc = undefined;
+      let symLabels = D.EMPTY_LABELS;
+      let symChain = [];
+      let anyMayThrow = false;
+      if (!rawDesc || (rawDesc.kind === D.V.CONCRETE && rawDesc.value === undefined)) {
+        hasExactDesc = true;
+        symbolDesc = undefined;
+        if (rawDesc && rawDesc.labels && rawDesc.labels.size > 0) symLabels = rawDesc.labels;
+        if (rawDesc && rawDesc.assumptionIds && rawDesc.assumptionIds.length > 0) symChain = rawDesc.assumptionIds.slice();
+      } else {
+        const dVars = D.disjunctVariants(rawDesc);
+        let sawUndef = false;
+        const nonUndef = [];
+        for (let di = 0; di < dVars.length; di++) {
+          const dv = dVars[di];
+          if (!dv || dv.kind === D.V.BOTTOM) continue;
+          if (dv.kind === D.V.CONCRETE && dv.value === undefined) {
+            sawUndef = true;
+          } else {
+            nonUndef.push(dv);
+          }
+        }
+        if (nonUndef.length === 0) {
+          hasExactDesc = true;
+          symbolDesc = undefined;
+        } else {
+          const toCoerce = nonUndef.length === 1 ? nonUndef[0] : D.disjunct(nonUndef, loc);
+          const cr = await coerceToStringArg(ctx, state, instr, toCoerce, loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            if (!sawUndef) {
+              return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+            }
+            anyMayThrow = true;
+            hasExactDesc = true;
+            symbolDesc = undefined;
+          } else {
+            if (cr.mayThrow) anyMayThrow = true;
+            const sv = cr.value;
+            if (!sawUndef && sv && sv.kind === D.V.CONCRETE && typeof sv.value === 'string') {
+              hasExactDesc = true;
+              symbolDesc = sv.value;
+            }
+            const reached = collectReachableHeapTaint(state, sv && sv !== rawDesc ? [rawDesc, sv] : [rawDesc]);
+            symLabels = reached.labels;
+            symChain = reached.chainIds;
+          }
+        }
+      }
+      const symKey = 'unique:' + siteObjId(ctx, state, instr, 'sym');
+      let symIsSummary = false;
+      if (ctx && ctx.alloc && ctx.alloc.singletonSymIds) {
+        if (ctx.alloc.singletonSymIds.has(symKey)) {
+          ctx.alloc.multiAllocSymIds.add(symKey);
+          symIsSummary = true;
+        } else {
+          ctx.alloc.singletonSymIds.add(symKey);
+        }
+      }
+      const extra = { symbolName: symKey };
+      if (hasExactDesc) {
+        extra.hasExactDesc = true;
+        if (typeof symbolDesc === 'string') extra.symbolDesc = symbolDesc;
+      }
+      if (symIsSummary) extra.symIsSummary = true;
+      const out = Object.freeze(Object.assign({}, D.opaque(symChain, 'Symbol', loc, symLabels), extra));
+      return anyMayThrow ? { state, value: out, mayThrow: true } : { state, value: out };
     }
 
     if ((effectiveName === 'parseInt' || effectiveName === 'parseFloat' ||

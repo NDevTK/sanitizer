@@ -26,6 +26,18 @@ function createCast(deps) {
       return applyCastAsync(ctx, state, instr);
     }
     const rawSrc = D.getReg(state, instr.source);
+    if (ck === 'requireObjectCoercible') {
+      const loc = instrLoc(ctx, instr);
+      const s = unwrapPromiseValue(rawSrc);
+      if (!s || s.kind === D.V.BOTTOM) return D.setReg(state, instr.dest, D.bottom());
+      const nullThrow = receiverNullishThrowKind(s);
+      if (nullThrow === 'definite') {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return D.setReg(state, instr.dest, D.bottom());
+      }
+      if (nullThrow === 'may') state = markMayThrow(state);
+      return D.setReg(state, instr.dest, s);
+    }
     if (ck === 'withScope') {
       const loc = instrLoc(ctx, instr);
       const s = unwrapPromiseValue(rawSrc);

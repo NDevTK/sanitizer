@@ -1228,6 +1228,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     escapedArgsIds: new Set(),
     singletonObjIds: new Set(),
     multiAllocObjIds: new Set(),
+    singletonSymIds: new Set(),
+    multiAllocSymIds: new Set(),
     singletonFnCells: new Set(),
     multiAllocFnCells: new Set(),
     fnCellOwnerFrame: new Map(),

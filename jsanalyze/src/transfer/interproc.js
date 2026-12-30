@@ -380,16 +380,124 @@ function createInterproc(deps) {
     // Strict non-arrow functions receive `thisValue` verbatim (an omitted
     // receiver in a plain call binds `this` to `undefined`, never `globalThis`).
     // Non-strict functions coerce nullish `thisValue` (`null` / `undefined`)
-    // to `globalThis` (applied when `thisValue` is `null` downstream).
+    // to `globalThis` and box primitive `thisValue` via ToObject(thisArgument).
     if (calleeFn && !calleeFn.isArrow) {
       if (calleeFn._strict) {
         if (!thisValue) {
           thisValue = D.concrete(undefined, undefined, loc);
         }
-      } else if (thisValue && thisValue.kind === D.V.CONCRETE &&
-          (thisValue.value === null || thisValue.value === undefined) &&
-          (!thisValue.labels || thisValue.labels.size === 0)) {
-        thisValue = null;
+      } else if (thisValue) {
+        if (thisValue.kind === D.V.CONCRETE &&
+            (thisValue.value === null || thisValue.value === undefined) &&
+            (!thisValue.labels || thisValue.labels.size === 0)) {
+          thisValue = null;
+        } else {
+          if (calleeFn._usesThis === undefined) {
+            let usesThis = !!(calleeFn.thisReg != null || calleeFn.hasDirectEval);
+            if (!usesThis && calleeFn.cfg && calleeFn.cfg.blocks) {
+              for (const [, blk] of calleeFn.cfg.blocks) {
+                const ins = blk && blk.instructions;
+                if (!ins) continue;
+                for (let ii = 0; ii < ins.length; ii++) {
+                  const it = ins[ii];
+                  if (it && it.op === 'GetThis' && !it.isNewTarget) {
+                    usesThis = true;
+                    break;
+                  }
+                }
+                if (usesThis) break;
+              }
+            }
+            calleeFn._usesThis = usesThis;
+          }
+          if (calleeFn._usesThis) {
+            const primBoxKindOf = (v) => {
+              if (!v || v.kind === D.V.BOTTOM) return null;
+              if (v.kind === D.V.CONCRETE) {
+                if (typeof v.value === 'string') return 'String';
+                if (typeof v.value === 'number') return 'Number';
+                if (typeof v.value === 'boolean') return 'Boolean';
+                if (typeof v.value === 'bigint') return 'BigInt';
+                if (typeof v.value === 'symbol') return 'Symbol';
+                return null;
+              }
+              if (v.kind === D.V.INTERVAL) return 'Number';
+              if (v.kind === D.V.STR_PATTERN) return 'String';
+              if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+                if (v.typeName === 'string') return 'String';
+                if (v.typeName === 'number') return 'Number';
+                if (v.typeName === 'boolean') return 'Boolean';
+                if (v.typeName === 'bigint') return 'BigInt';
+                return null;
+              }
+              if (v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) &&
+                  (v.typeName === 'String' || v.typeName === 'Number' ||
+                   v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol')) {
+                return v.typeName;
+              }
+              return null;
+            };
+            const tVars = D.disjunctVariants(thisValue);
+            let anyBoxable = false;
+            for (let ti = 0; ti < tVars.length; ti++) {
+              if (primBoxKindOf(tVars[ti])) { anyBoxable = true; break; }
+            }
+            if (anyBoxable) {
+              const globalType = (ctx.typeDB && ctx.typeDB.types && ctx.typeDB.types.NodeGlobal && !ctx.typeDB.types.Window)
+                ? 'NodeGlobal' : 'Window';
+              let boxedAcc = null;
+              for (let ti = 0; ti < tVars.length; ti++) {
+                const tv = tVars[ti];
+                if (!tv || tv.kind === D.V.BOTTOM) continue;
+                let sub = tv;
+                const bk = primBoxKindOf(tv);
+                if (bk) {
+                  const bid = siteObjId(ctx, state, instr, 'tbox_' + bk);
+                  const bFields = Object.create(null);
+                  let bNonEnum = null;
+                  let bMeta;
+                  if (bk === 'String') {
+                    if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+                      for (let si = 0; si < tv.value.length; si++) {
+                        bFields[String(si)] = D.concrete(tv.value[si], 'string', loc, tv.labels);
+                      }
+                      bFields.length = D.concrete(tv.value.length, 'number', loc);
+                      bNonEnum = D.freezeSet(['length']);
+                      bMeta = Object.freeze({ primitiveValue: tv });
+                    } else {
+                      bFields.length = D.interval(0, Infinity, loc, undefined, true);
+                      bNonEnum = D.freezeSet(['length']);
+                      bMeta = Object.freeze({
+                        any: D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
+                        widened: D.concrete(true, 'boolean', loc),
+                        primitiveValue: tv,
+                      });
+                    }
+                  } else {
+                    bMeta = Object.freeze({ primitiveValue: tv });
+                  }
+                  const cellObj = {
+                    kind: bk,
+                    builtinBase: bk,
+                    fields: Object.freeze(bFields),
+                    proto: 'builtin:' + bk + '.prototype',
+                    typeName: bk,
+                    origin: loc,
+                    meta: bMeta,
+                  };
+                  if (bNonEnum) cellObj.nonEnum = bNonEnum;
+                  state = writeHeapCell(state, bid, Object.freeze(cellObj));
+                  sub = D.objectRef(bid, bk, loc, tv.labels);
+                  if (tv.assumptionIds && tv.assumptionIds.length > 0) sub = D.withAssumptionIds(sub, tv.assumptionIds);
+                } else if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
+                  sub = D.withDomCell(D.opaque([], globalType, loc), 'dom:global:window');
+                }
+                boxedAcc = boxedAcc ? D.join(boxedAcc, sub, ctx.typeDB) : sub;
+              }
+              if (boxedAcc) thisValue = boxedAcc;
+            }
+          }
+        }
       }
     }
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
@@ -460,7 +568,7 @@ function createInterproc(deps) {
         if (calleeFn._strict) {
           boundLexThis = D.concrete(undefined, undefined, loc);
         } else {
-          const globalType = (ctx.typeDB && TDB.lookupType(ctx.typeDB, 'NodeGlobal') && !TDB.lookupType(ctx.typeDB, 'Window'))
+          const globalType = (ctx.typeDB && ctx.typeDB.types && ctx.typeDB.types.NodeGlobal && !ctx.typeDB.types.Window)
             ? 'NodeGlobal' : 'Window';
           boundLexThis = D.withDomCell(D.opaque([], globalType, loc), 'dom:global:window');
         }

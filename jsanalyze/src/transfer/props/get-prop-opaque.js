@@ -191,6 +191,22 @@ function createGetPropOpaque(deps, hooks) {
     }
     if (obj.typeName === 'Symbol' && instr.propName === 'description' &&
         obj.symbolName && obj.symbolName !== 'any') {
+      if (obj.symbolName.startsWith('unique:')) {
+        if (obj.symbolDesc === undefined && obj.hasExactDesc) {
+          let dv = D.withFormula(D.concrete(undefined, undefined, loc, obj.labels), SMT.mkConst(undefined));
+          if (obj.assumptionIds && obj.assumptionIds.length > 0) dv = D.withAssumptionIds(dv, obj.assumptionIds);
+          return dv;
+        }
+        if (typeof obj.symbolDesc === 'string') {
+          let dv = D.withFormula(D.concrete(obj.symbolDesc, 'string', loc, obj.labels), SMT.mkConst(obj.symbolDesc));
+          if (obj.assumptionIds && obj.assumptionIds.length > 0) dv = D.withAssumptionIds(dv, obj.assumptionIds);
+          return dv;
+        }
+        return D.join(
+          D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
+          D.concrete(undefined, undefined, loc, obj.labels)
+        );
+      }
       const descStr = obj.symbolName.startsWith('for:')
         ? obj.symbolName.slice(4)
         : ('Symbol.' + obj.symbolName);

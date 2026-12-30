@@ -1638,12 +1638,12 @@ const tests = [
       const tGrowSym = await analyze([
         'function addSyms(n, acc) {',
         '  if (n <= 0) return acc;',
-        '  var s = Symbol("s" + n);',
+        '  var s = Symbol.for("s" + n);',
         '  acc[s] = location.hash.slice(1);',
         '  return addSyms(n - 1, acc);',
         '}',
         'var symBox = addSyms(window.depth, {});',
-        'document.body.innerHTML = symBox[Symbol("any")];',
+        'document.body.innerHTML = symBox[Symbol.for(window.pick)];',
       ].join('\n'), { z3: false, closedWorld: true, budget: { timeoutMs: 8000 } });
       assertEqual(tGrowSym.partial, false, 'growing symbol-key recursion must converge cleanly via 2-step symbol widening');
       assert(tGrowSym.taintFlows.length >= 1, 'widened anySymbol taint must flow');

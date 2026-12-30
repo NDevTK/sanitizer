@@ -324,6 +324,13 @@ function createExpr(hooks) {
       }
 
       if (target.type === 'ObjectPattern') {
+        const coercedReg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CAST,
+          dest: coercedReg,
+          source: srcReg,
+          castKind: 'requireObjectCoercible',
+        }, loc);
         const namedKeys = [];
         for (const prop of target.properties) {
           if (prop && prop.type === 'Property' && !prop.computed && prop.key) {
@@ -335,7 +342,7 @@ function createExpr(hooks) {
         for (let i = target.properties.length - 1; i >= 0; i--) {
           const prop = target.properties[i];
           if (!prop) continue;
-          work.push({ kind: 'obj_prop', prop, srcReg, namedKeys });
+          work.push({ kind: 'obj_prop', prop, srcReg: coercedReg, namedKeys });
         }
         continue;
       }

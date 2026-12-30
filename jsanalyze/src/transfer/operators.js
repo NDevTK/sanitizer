@@ -671,7 +671,9 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const isStrictOp = (op === '===' || op === '!==');
     if (aIsSym && bIsSym && a.symbolName && b.symbolName && a.symbolName !== 'any' && b.symbolName !== 'any') {
       const same = a.symbolName === b.symbolName;
-      return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
+      if (!same || (!a.symIsSummary && !b.symIsSummary)) {
+        return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
+      }
     }
     const isNonSymPrimType = (tn) => tn === 'String' || tn === 'string' ||
       tn === 'Number' || tn === 'number' ||

@@ -527,7 +527,7 @@ function createSetIndex(deps, hooks) {
         ? [key.symbolName || 'any']
         : extractStringCandidates(key);
       if (rawKeys.length > 0) {
-        const weak = rawKeys.length > 1 || (isSymKey && !key.symbolName);
+        const weak = rawKeys.length > 1 || (isSymKey && (!key.symbolName || !!key.symIsSummary));
         let propKind;
         if (instr.isProtoMethod) {
           if (isSymKey) {
@@ -973,7 +973,7 @@ function createSetIndex(deps, hooks) {
           }
         }
       }
-      return writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
+      return writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName || !!key.symIsSummary, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
     }
     if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants)) {
       const extractFiniteStrKeys = (vars) => {
@@ -1015,7 +1015,7 @@ function createSetIndex(deps, hooks) {
           const symWeak = nonSymVars.length > 0 || symVars.length > 1;
           for (let si = 0; si < symVars.length; si++) {
             const sv = symVars[si];
-            curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
+            curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName || !!sv.symIsSummary, 'symbol', undefined, defineOwnOnly);
           }
           if (nonSymVars.length === 0) return curSt;
           const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
