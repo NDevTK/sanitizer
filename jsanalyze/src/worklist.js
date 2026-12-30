@@ -2000,8 +2000,15 @@ class WorklistSession {
         maxLen = lenV.hi;
       }
       if (maxLen > MAX_EXACT_ITERS) exactLoopExceededBound = true;
-      const hasArrayKeyList = !!(keysV && D.disjunctVariants(keysV).some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
-      let exactOk = !hasArrayKeyList &&
+      const keyVars = keysV ? D.disjunctVariants(keysV) : null;
+      const hasArrayKeyList = !!(keyVars && keyVars.some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
+      const isWideDisjunctForIn = !!(
+        !exactForInIdx.isForOf &&
+        maxLen > BOUNDS.MAX_BLOCK_VARIANTS &&
+        ((keyVars && keyVars.length > 2) || (lenV && lenV.kind !== D.V.CONCRETE))
+      );
+      if (isWideDisjunctForIn) exactLoopExceededBound = true;
+      let exactOk = !hasArrayKeyList && !isWideDisjunctForIn &&
         idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
         Number.isInteger(idxV.value) && idxV.value >= 0 &&
         maxLen >= 0 && maxLen <= MAX_EXACT_ITERS && idxV.value <= maxLen;

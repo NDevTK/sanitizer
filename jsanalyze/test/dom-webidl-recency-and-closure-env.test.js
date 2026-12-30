@@ -604,6 +604,30 @@ const tests = [
         'tainted payload must flow through hoisted sibling chain entry -> applyAll -> wrapOne -> helper.render');
     },
   },
+  {
+    name: 'WHATWG DOM §4.9: Element.namespaceURI resolves exact XHTML/SVG namespaces and undefined on non-Elements',
+    async fn() {
+      const html = `<!doctype html><html><body>
+        <div id="root"></div>
+        <script>
+          var r = document.getElementById('root');
+          var d = document.createElement('div');
+          var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          var txt = document.createTextNode('hi');
+          if (r.namespaceURI !== 'http://www.w3.org/1999/xhtml') document.body.innerHTML = location.hash;
+          if (d.namespaceURI !== 'http://www.w3.org/1999/xhtml') document.body.innerHTML = location.hash;
+          if (document.body.namespaceURI !== 'http://www.w3.org/1999/xhtml') document.body.innerHTML = location.hash;
+          if (s.namespaceURI !== 'http://www.w3.org/2000/svg') document.body.innerHTML = location.hash;
+          if (document.namespaceURI !== undefined) document.body.innerHTML = location.hash;
+          if (txt.namespaceURI !== undefined) document.body.innerHTML = location.hash;
+        </script>
+      </body></html>`;
+      const trace = await api.analyze({ 'index.html': html }, { z3: false });
+      assert(trace.partial === false, 'Element.namespaceURI test must converge FULL');
+      assert(trace.taintFlows.length === 0, 'exact Element.namespaceURI resolution must suppress all unreachable branches');
+    },
+  },
 ];
 
 module.exports = { tests };
+

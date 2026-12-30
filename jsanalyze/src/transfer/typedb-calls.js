@@ -1871,11 +1871,25 @@ function createTypedbCalls(deps) {
     const db = ctx.typeDB;
     if (resultVal && (callName === 'createElement' || callName === 'createElementNS' ||
          callName === 'createDocumentFragment')) {
+      let nsFieldVal = null;
+      if (callName === 'createElementNS' && argValues && argValues.length >= 1) {
+        const nsArg = argValues[0];
+        if (nsArg && nsArg.kind === D.V.CONCRETE) {
+          if (nsArg.value === null || nsArg.value === undefined || nsArg.value === '') {
+            nsFieldVal = D.concrete(null, 'null', loc);
+          } else if (typeof nsArg.value === 'string') {
+            nsFieldVal = D.concrete(nsArg.value, 'string', loc, nsArg.labels);
+          }
+        }
+      }
       const rvs = D.disjunctVariants(resultVal);
       for (let ri = 0; ri < rvs.length; ri++) {
         const rv = rvs[ri];
         if (rv && rv.kind === D.V.OPAQUE && rv.domCell) {
           state = domSubtreeInitCell(state, rv.domCell, loc, rv.domSelfTag || null);
+          if (nsFieldVal) {
+            state = writeHeapField(state, rv.domCell, 'namespaceURI', nsFieldVal);
+          }
         }
       }
     }

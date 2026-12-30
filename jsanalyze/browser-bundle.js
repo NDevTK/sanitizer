@@ -31531,8 +31531,15 @@ class WorklistSession {
         maxLen = lenV.hi;
       }
       if (maxLen > MAX_EXACT_ITERS) exactLoopExceededBound = true;
-      const hasArrayKeyList = !!(keysV && D.disjunctVariants(keysV).some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
-      let exactOk = !hasArrayKeyList &&
+      const keyVars = keysV ? D.disjunctVariants(keysV) : null;
+      const hasArrayKeyList = !!(keyVars && keyVars.some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
+      const isWideDisjunctForIn = !!(
+        !exactForInIdx.isForOf &&
+        maxLen > BOUNDS.MAX_BLOCK_VARIANTS &&
+        ((keyVars && keyVars.length > 2) || (lenV && lenV.kind !== D.V.CONCRETE))
+      );
+      if (isWideDisjunctForIn) exactLoopExceededBound = true;
+      let exactOk = !hasArrayKeyList && !isWideDisjunctForIn &&
         idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
         Number.isInteger(idxV.value) && idxV.value >= 0 &&
         maxLen >= 0 && maxLen <= MAX_EXACT_ITERS && idxV.value <= maxLen;
@@ -118214,11 +118221,25 @@ function createTypedbCalls(deps) {
     const db = ctx.typeDB;
     if (resultVal && (callName === 'createElement' || callName === 'createElementNS' ||
          callName === 'createDocumentFragment')) {
+      let nsFieldVal = null;
+      if (callName === 'createElementNS' && argValues && argValues.length >= 1) {
+        const nsArg = argValues[0];
+        if (nsArg && nsArg.kind === D.V.CONCRETE) {
+          if (nsArg.value === null || nsArg.value === undefined || nsArg.value === '') {
+            nsFieldVal = D.concrete(null, 'null', loc);
+          } else if (typeof nsArg.value === 'string') {
+            nsFieldVal = D.concrete(nsArg.value, 'string', loc, nsArg.labels);
+          }
+        }
+      }
       const rvs = D.disjunctVariants(resultVal);
       for (let ri = 0; ri < rvs.length; ri++) {
         const rv = rvs[ri];
         if (rv && rv.kind === D.V.OPAQUE && rv.domCell) {
           state = domSubtreeInitCell(state, rv.domCell, loc, rv.domSelfTag || null);
+          if (nsFieldVal) {
+            state = writeHeapField(state, rv.domCell, 'namespaceURI', nsFieldVal);
+          }
         }
       }
     }
@@ -185353,19 +185374,42 @@ function createGetPropOpaque(deps, hooks) {
       // Evaluated before generic TypeDB prop fallback so concrete tag/nodeType
       // values take precedence over `Node.nodeType: Number` / `Element.tagName: String`.
       if (instr.propName === 'nodeType' || instr.propName === 'nodeName' ||
-          instr.propName === 'tagName' || instr.propName === 'localName') {
+          instr.propName === 'tagName' || instr.propName === 'localName' ||
+          instr.propName === 'namespaceURI') {
         let curT = obj.typeName;
         let isElement = false;
+        let isHtmlEl = false;
+        let isSvgEl = false;
+        let isMathEl = false;
         let isDocument = false;
         const seenT = new Set();
         while (curT && !seenT.has(curT)) {
           seenT.add(curT);
+          if (curT === 'HTMLElement') isHtmlEl = true;
+          else if (curT === 'SVGElement') isSvgEl = true;
+          else if (curT === 'MathMLElement') isMathEl = true;
           if (curT === 'Element') { isElement = true; break; }
           if (curT === 'Document') { isDocument = true; break; }
           const td = dbType(db, curT);
           curT = td && td.extends ? td.extends : null;
         }
-        if (instr.propName === 'nodeType') {
+        if (instr.propName === 'namespaceURI') {
+          if (isElement && (!obj.labels || obj.labels.size === 0)) {
+            if (isSvgEl) return D.concrete('http://www.w3.org/2000/svg', 'string', loc);
+            if (isMathEl) return D.concrete('http://www.w3.org/1998/Math/MathML', 'string', loc);
+            if (isHtmlEl ||
+                obj.domCell === 'dom:Document.documentElement' ||
+                obj.domCell === 'dom:Document.head' ||
+                obj.domCell === 'dom:Document.body') {
+              return D.concrete('http://www.w3.org/1999/xhtml', 'string', loc);
+            }
+          } else if (isDocument ||
+              obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot' ||
+              obj.typeName === 'Text' || obj.domSelfTag === '#text' ||
+              obj.typeName === 'Comment' || obj.domSelfTag === '#comment') {
+            return D.concrete(undefined, undefined, loc);
+          }
+        } else if (instr.propName === 'nodeType') {
           if (isElement) return D.concrete(1, 'number', loc);
           if (isDocument) return D.concrete(9, 'number', loc);
           if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') return D.concrete(11, 'number', loc);
