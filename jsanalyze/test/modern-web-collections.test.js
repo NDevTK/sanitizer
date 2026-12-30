@@ -152,7 +152,8 @@ const tests = [
         ['fn(...Set)', 'function sink(x){ document.body.innerHTML = x; } var s = new Set(); s.add(location.hash); sink(...s);'],
         ['for..of Set', 'var s = new Set(); s.add(location.hash); for (var x of s) { document.body.innerHTML = x; }'],
         ['Array.from(Set)', 'var a = Array.from(new Set([location.hash])); document.body.innerHTML = a[0];'],
-        ['Set.values()', 'var s = new Set([location.hash]); document.body.innerHTML = s.values()[0];'],
+        ['Set.values().next()', 'var s = new Set([location.hash]); document.body.innerHTML = s.values().next().value;'],
+        ['[...Set.values()]', 'var s = new Set([location.hash]); document.body.innerHTML = [...s.values()][0];'],
       ];
       for (const [label, code] of cases) {
         const t = await analyze(code);
