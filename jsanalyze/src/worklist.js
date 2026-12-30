@@ -1082,10 +1082,58 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
           }
         }
       }
+      const blkLive = liveAfterPhis.get(bid) || null;
+      const liveRegsHashed = blkLive ? D.compileKeyList(blkLive) : null;
+      let deadOnlyKeepHashed = null;
+      if (blockKeepDead instanceof Set) {
+        const deadKeys = [];
+        for (const r of blockKeepDead) {
+          if (!blkLive || !blkLive.has(r)) deadKeys.push(r);
+        }
+        const compiled = D.compileKeyList(deadKeys);
+        deadOnlyKeepHashed = {
+          keys: compiled.keys,
+          hashes: compiled.hashes,
+          set: deadKeys.length > 12 ? new Set(deadKeys) : null,
+        };
+      }
+      let phiByPred = null;
+      if (hasPhis) {
+        phiByPred = new Map();
+        for (let pi = 0; pi < ins.length; pi++) {
+          const instr = ins[pi];
+          if (instr.op !== OP.PHI) break;
+          const incoming = instr.incoming;
+          let seenPreds = null;
+          for (let ii = 0; ii < incoming.length; ii++) {
+            const inc = incoming[ii];
+            const pred = inc.pred;
+            let list = phiByPred.get(pred);
+            if (!list) { list = []; phiByPred.set(pred, list); }
+            let existing = seenPreds ? seenPreds.get(pred) : null;
+            if (!existing) {
+              existing = { dest: instr.dest, src: inc.value, srcs: null };
+              list.push(existing);
+              if (incoming.length > 1) {
+                if (!seenPreds) seenPreds = new Map();
+                seenPreds.set(pred, existing);
+              }
+            } else {
+              if (!existing.srcs) {
+                existing.srcs = [existing.src, inc.value];
+                existing.src = null;
+              } else {
+                existing.srcs.push(inc.value);
+              }
+            }
+          }
+        }
+      }
       const orderFallback = [0, blockOrder.get(bid) || 0];
       blockMeta.set(bid, Object.freeze({
         block: blk,
         hasPhis,
+        phiByPred,
         isMultiPred: !!(blk && blk.preds && blk.preds.length > 1),
         exactForInIdx: (blk && blk._exactForInIdx) || null,
         backPreds: bp,
@@ -1098,7 +1146,8 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
         inLoopBlock: allLoopBlocks.has(bid),
         exactForInLoop: exactForInLoopOfBlock.get(bid) || null,
         exactArrOfBlock: exactArrLoopOfBlock.get(bid) || null,
-        liveRegs: liveAfterPhis.get(bid) || null,
+        liveRegs: blkLive,
+        liveRegsHashed,
         dynLiveRegs: dynLiveAfterPhis.get(bid) || null,
         dynRel: (dynBlockRel && dynBlockRel.get(bid)) || null,
         ctrlRegs: ctrlAfterPhis.get(bid) || null,
@@ -1113,6 +1162,7 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
         wtoFwdKey: wtoFwdKey.get(bid) || orderFallback,
         wtoBackKey: wtoBackKey.get(bid) || orderFallback,
         blockKeepDead,
+        deadOnlyKeepHashed,
         isPureVoidReturn,
         ownPhiRegSet,
         finiteSetIndexKey,
@@ -1120,7 +1170,7 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
       }));
     }
   }
-  const meta = { isTopFn, keepDeadRegs, dynParamRegs, dynLiveAfterPhis, dynBlockRel, blockPerIterSlots, blockMeta, blockPruneKeep: new Map() };
+  const meta = { isTopFn, keepDeadRegs, dynParamRegs, dynLiveAfterPhis, dynBlockRel, blockPerIterSlots, blockMeta, blockPruneKeep: new Map(), blockPruneKeepHashed: new Map() };
   fn._wlMeta = meta;
   return meta;
 }
@@ -1333,6 +1383,7 @@ class WorklistSession {
     this.blockPerIterSlots = wlMeta.blockPerIterSlots;
     this.blockMeta = wlMeta.blockMeta;
     this.blockPruneKeep = wlMeta.blockPruneKeep;
+    this.blockPruneKeepHashed = wlMeta.blockPruneKeepHashed;
 
     this.sessJobStarted = false;
     this.sessJobInvalidated = null;
@@ -1371,6 +1422,7 @@ class WorklistSession {
     this.blockSliceSteps = null;
     this.blockSliceMs = null;
     this.blockPruneTemplates = null;
+    this.blockNoMergeCache = null;
 
     // Loop-narrowing containers — only allocated when the function has those loop shapes.
     this.loopBackEdgeStates = hasUniversalGuards ? new Map() : null;
@@ -1391,7 +1443,9 @@ class WorklistSession {
     this._insertOpts = {
       wideningJoin: false,
       liveRegs: null,
+      liveRegsHashed: null,
       keepDeadRegs: null,
+      deadOnlyKeepHashed: null,
       exactForInIdxReg: null,
       exactLatchJoin: false,
       exactLatchShrinkSpec: null,
@@ -1796,7 +1850,7 @@ class WorklistSession {
     const target = bm ? bm.block : cfg.blocks.get(blockId);
     let baked = state;
     if (bm ? (bm.hasPhis && fromBlock != null) : (target && fromBlock != null && target.instructions.length > 0 && target.instructions[0].op === OP.PHI)) {
-      baked = bakePhis(target, state, fromBlock);
+      baked = bakePhis(target, state, fromBlock, bm ? bm.phiByPred : null);
     }
     const backPredSet = bm ? bm.backPreds : null;
     const isBackEdge = !!(fromBlock != null && backPredSet && backPredSet.has(fromBlock));
@@ -2199,32 +2253,42 @@ class WorklistSession {
     }
     const extraNoMerge = bm ? bm.loopNoMerge : null;
     let blockNoMerge = noMergeRegs;
+    let nmExtra1 = null;
+    let nmExtraList = null;
     if (extraNoMerge || exactLoopIdxReg) {
-      let addedExtra = false;
       if (extraNoMerge) {
         for (const [r, lReg] of extraNoMerge) {
           const rv = D.getReg(baked, r);
           const lv = lReg ? D.getReg(baked, lReg) : null;
           if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'number' &&
               (!lReg || isBoundedLoopLen(lv))) {
-            if (!addedExtra) {
-              blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-              addedExtra = true;
+            if (!noMergeRegs || !noMergeRegs.has(r)) {
+              if (nmExtra1 === null) nmExtra1 = r;
+              else if (nmExtra1 !== r) {
+                if (!nmExtraList) nmExtraList = [nmExtra1, r];
+                else if (nmExtraList.indexOf(r) < 0) nmExtraList.push(r);
+              }
             }
-            blockNoMerge.add(r);
           }
         }
       }
-      if (exactLoopIdxReg) {
-        if (!addedExtra) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-        blockNoMerge.add(exactLoopIdxReg);
+      if (exactLoopIdxReg && (!noMergeRegs || !noMergeRegs.has(exactLoopIdxReg))) {
+        if (nmExtra1 === null) nmExtra1 = exactLoopIdxReg;
+        else if (nmExtra1 !== exactLoopIdxReg) {
+          if (!nmExtraList) nmExtraList = [nmExtra1, exactLoopIdxReg];
+          else if (nmExtraList.indexOf(exactLoopIdxReg) < 0) nmExtraList.push(exactLoopIdxReg);
+        }
       }
       if (isExactFiniteForInStep && exactForInIdx &&
           !exactForInIdx.isForOf && exactForInIdx.keysReg) {
         const kv = D.getReg(baked, exactForInIdx.keysReg);
-        if (kv && kv.kind === D.V.KEY_LIST) {
-          if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-          blockNoMerge.add(exactForInIdx.keysReg);
+        if (kv && kv.kind === D.V.KEY_LIST && (!noMergeRegs || !noMergeRegs.has(exactForInIdx.keysReg))) {
+          const kr = exactForInIdx.keysReg;
+          if (nmExtra1 === null) nmExtra1 = kr;
+          else if (nmExtra1 !== kr) {
+            if (!nmExtraList) nmExtraList = [nmExtra1, kr];
+            else if (nmExtraList.indexOf(kr) < 0) nmExtraList.push(kr);
+          }
         }
       }
     }
@@ -2345,9 +2409,13 @@ class WorklistSession {
               if (res.cand) {
                 shrinkHits++;
                 if (shrinkHits === 1) { uniqCand = res.cand; uniqLen = res.len; }
-                if (res.cand.kind === 'reg') {
-                  if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-                  blockNoMerge.add(res.cand.reg);
+                if (res.cand.kind === 'reg' && (!noMergeRegs || !noMergeRegs.has(res.cand.reg))) {
+                  const rr = res.cand.reg;
+                  if (nmExtra1 === null) nmExtra1 = rr;
+                  else if (nmExtra1 !== rr) {
+                    if (!nmExtraList) nmExtraList = [nmExtra1, rr];
+                    else if (nmExtraList.indexOf(rr) < 0) nmExtraList.push(rr);
+                  }
                 }
               }
             }
@@ -2369,9 +2437,20 @@ class WorklistSession {
         if (hdrIdxReg && !exactLoopIdxReg) {
           exactLoopIdxReg = hdrIdxReg;
           exactLatchJoin = true;
-          if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-          blockNoMerge.add(hdrIdxReg);
-          if (hdrKeysReg) blockNoMerge.add(hdrKeysReg);
+          if (!noMergeRegs || !noMergeRegs.has(hdrIdxReg)) {
+            if (nmExtra1 === null) nmExtra1 = hdrIdxReg;
+            else if (nmExtra1 !== hdrIdxReg) {
+              if (!nmExtraList) nmExtraList = [nmExtra1, hdrIdxReg];
+              else if (nmExtraList.indexOf(hdrIdxReg) < 0) nmExtraList.push(hdrIdxReg);
+            }
+          }
+          if (hdrKeysReg && (!noMergeRegs || !noMergeRegs.has(hdrKeysReg))) {
+            if (nmExtra1 === null) nmExtra1 = hdrKeysReg;
+            else if (nmExtra1 !== hdrKeysReg) {
+              if (!nmExtraList) nmExtraList = [nmExtra1, hdrKeysReg];
+              else if (nmExtraList.indexOf(hdrKeysReg) < 0) nmExtraList.push(hdrKeysReg);
+            }
+          }
         } else if (hdrShrinkLock && hdrShrinkLen !== null && !exactShrinkSpec) {
           exactLatchShrinkSpec = { cand: hdrShrinkLock, len: hdrShrinkLen };
         }
@@ -2474,8 +2553,14 @@ class WorklistSession {
               if (ecl !== null && ecl >= 0 && ecl <= encSls.locked.initLen) {
                 inExactShrinkBody = true;
                 if (!latchJoin && !isWideningJoin && !exactLatchShrinkSpec && encSls.locked.kind === 'reg') {
-                  if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-                  blockNoMerge.add(encSls.locked.reg);
+                  const er = encSls.locked.reg;
+                  if (!noMergeRegs || !noMergeRegs.has(er)) {
+                    if (nmExtra1 === null) nmExtra1 = er;
+                    else if (nmExtra1 !== er) {
+                      if (!nmExtraList) nmExtraList = [nmExtra1, er];
+                      else if (nmExtraList.indexOf(er) < 0) nmExtraList.push(er);
+                    }
+                  }
                 }
               }
             }
@@ -2492,6 +2577,26 @@ class WorklistSession {
           }
         }
       }
+    }
+    if (nmExtra1 !== null) {
+      const nmKeyStr = nmExtraList
+        ? (nmExtraList.length > 2
+            ? nmExtraList.sort().join('\0')
+            : (nmExtraList[0] < nmExtraList[1] ? nmExtraList[0] + '\0' + nmExtraList[1] : nmExtraList[1] + '\0' + nmExtraList[0]))
+        : nmExtra1;
+      let cache = this.blockNoMergeCache;
+      if (!cache) { cache = new Map(); this.blockNoMergeCache = cache; }
+      let cachedSet = cache.get(nmKeyStr);
+      if (!cachedSet) {
+        cachedSet = noMergeRegs ? new Set(noMergeRegs) : new Set();
+        if (nmExtraList) {
+          for (let ei = 0; ei < nmExtraList.length; ei++) cachedSet.add(nmExtraList[ei]);
+        } else {
+          cachedSet.add(nmExtra1);
+        }
+        cache.set(nmKeyStr, cachedSet);
+      }
+      blockNoMerge = cachedSet;
     }
     let ownLoopPhiRegs = null;
     if ((latchJoin || isWideningJoin) && blockNoMerge && blockNoMerge.size > 0) {
@@ -2559,6 +2664,7 @@ class WorklistSession {
           if (exactArrMeta.lenReg) baseKeep.add(exactArrMeta.lenReg);
         }
         this.blockPruneKeep.set(blockId, baseKeep);
+        this.blockPruneKeepHashed.set(blockId, D.compileKeyList(baseKeep));
       }
       let keepSet = baseKeep;
       if (exactLoopIdxReg) keepSet = addDynKeepReg(keepSet, baseKeep, exactLoopIdxReg);
@@ -2598,7 +2704,8 @@ class WorklistSession {
       if (isJoinOrHeader || D.overlaySize(baked.regs) > keepSet.size * 2 + 16) {
         const useBaseTmpl = keepSet === baseKeep;
         const tmpl = (useBaseTmpl && this.blockPruneTemplates) ? this.blockPruneTemplates.get(blockId) : null;
-        const prunedRegs = D.overlayPruneKeys(baked.regs, keepSet, tmpl || null);
+        const keepHashed = useBaseTmpl ? (this.blockPruneKeepHashed.get(blockId) || null) : null;
+        const prunedRegs = D.overlayPruneKeys(baked.regs, keepSet, tmpl || null, keepHashed);
         if (useBaseTmpl && !tmpl && prunedRegs) {
           if (!this.blockPruneTemplates) this.blockPruneTemplates = new Map();
           this.blockPruneTemplates.set(blockId, prunedRegs);
@@ -2630,7 +2737,9 @@ class WorklistSession {
     const insertOpts = this._insertOpts;
     insertOpts.wideningJoin = isWideningJoin;
     insertOpts.liveRegs = blkLiveRegs;
+    insertOpts.liveRegsHashed = (bm && blkLiveRegs === bm.liveRegs) ? bm.liveRegsHashed : null;
     insertOpts.keepDeadRegs = blockKeepDead;
+    insertOpts.deadOnlyKeepHashed = (bm && blockKeepDead === bm.blockKeepDead && blkLiveRegs === bm.liveRegs) ? bm.deadOnlyKeepHashed : null;
     insertOpts.exactForInIdxReg = exactLoopIdxReg;
     insertOpts.exactLatchJoin = exactLatchJoin;
     insertOpts.exactLatchShrinkSpec = exactLatchShrinkSpec;

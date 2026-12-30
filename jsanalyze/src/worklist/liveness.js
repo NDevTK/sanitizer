@@ -1613,46 +1613,85 @@ function computeReversePostorder(cfg) {
 // a well-formed CFG, but we stay total just in case), the phi
 // dest is left unchanged — the target's existing value (if any)
 // is preserved.
-function bakePhis(targetBlock, predState, fromBlock) {
-  const instrs = targetBlock.instructions;
-  if (!instrs || instrs.length === 0 || instrs[0].op !== OP.PHI) return predState;
+function bakePhis(targetBlock, predState, fromBlock, phiByPred) {
   let state = predState;
   let phiAliases = null;
   let singleDest = null;
   let singleVal = null;
   let batchMap = null;
   let anyRefProps = false;
-  for (let idx = 0; idx < instrs.length; idx++) {
-    const instr = instrs[idx];
-    if (instr.op !== OP.PHI) break;
-    let selected = null;
-    let selectedSrc = null;
-    let srcCount = 0;
-    const incoming = instr.incoming;
-    for (let i = 0; i < incoming.length; i++) {
-      const inc = incoming[i];
-      if (inc.pred !== fromBlock) continue;
-      const v = D.getReg(predState, inc.value);
-      selected = selected == null ? v : D.join(selected, v);
-      selectedSrc = inc.value;
-      srcCount++;
-    }
-    if (selected != null) {
-      if (selected && selected.refinedProps) anyRefProps = true;
-      if (batchMap) {
-        batchMap.set(instr.dest, selected);
-      } else if (singleDest === null) {
-        singleDest = instr.dest;
-        singleVal = selected;
+  const hasDynOrDense = !!(predState && (predState.dynIdx || predState.denseRel));
+  if (phiByPred) {
+    const entries = phiByPred.get(fromBlock);
+    if (!entries || entries.length === 0) return predState;
+    for (let ei = 0; ei < entries.length; ei++) {
+      const e = entries[ei];
+      let selected;
+      let selectedSrc = null;
+      let srcCount = 1;
+      if (e.src !== null) {
+        selected = D.getReg(predState, e.src);
+        selectedSrc = e.src;
       } else {
-        batchMap = new Map();
-        batchMap.set(singleDest, singleVal);
-        batchMap.set(instr.dest, selected);
+        const srcs = e.srcs;
+        srcCount = srcs.length;
+        selected = D.getReg(predState, srcs[0]);
+        for (let si = 1; si < srcCount; si++) {
+          selected = D.join(selected, D.getReg(predState, srcs[si]));
+        }
       }
-      if (srcCount === 1 && selectedSrc != null && selectedSrc !== instr.dest &&
-          predState && (predState.dynIdx || predState.denseRel)) {
-        if (!phiAliases) phiAliases = [];
-        phiAliases.push([selectedSrc, instr.dest]);
+      if (selected != null) {
+        if (selected && selected.refinedProps) anyRefProps = true;
+        if (batchMap) {
+          batchMap.set(e.dest, selected);
+        } else if (singleDest === null) {
+          singleDest = e.dest;
+          singleVal = selected;
+        } else {
+          batchMap = new Map();
+          batchMap.set(singleDest, singleVal);
+          batchMap.set(e.dest, selected);
+        }
+        if (srcCount === 1 && selectedSrc != null && selectedSrc !== e.dest && hasDynOrDense) {
+          if (!phiAliases) phiAliases = [];
+          phiAliases.push([selectedSrc, e.dest]);
+        }
+      }
+    }
+  } else {
+    const instrs = targetBlock.instructions;
+    if (!instrs || instrs.length === 0 || instrs[0].op !== OP.PHI) return predState;
+    for (let idx = 0; idx < instrs.length; idx++) {
+      const instr = instrs[idx];
+      if (instr.op !== OP.PHI) break;
+      let selected = null;
+      let selectedSrc = null;
+      let srcCount = 0;
+      const incoming = instr.incoming;
+      for (let i = 0; i < incoming.length; i++) {
+        const inc = incoming[i];
+        if (inc.pred !== fromBlock) continue;
+        const v = D.getReg(predState, inc.value);
+        selected = selected == null ? v : D.join(selected, v);
+        selectedSrc = inc.value;
+        srcCount++;
+      }
+      if (selected != null) {
+        if (selected && selected.refinedProps) anyRefProps = true;
+        if (batchMap) {
+          batchMap.set(instr.dest, selected);
+        } else if (singleDest === null) {
+          singleDest = instr.dest;
+          singleVal = selected;
+        } else {
+          batchMap = new Map();
+          batchMap.set(singleDest, singleVal);
+          batchMap.set(instr.dest, selected);
+        }
+        if (srcCount === 1 && selectedSrc != null && selectedSrc !== instr.dest && hasDynOrDense) {
+          if (!phiAliases) phiAliases = [];
+          phiAliases.push([selectedSrc, instr.dest]);
+        }
       }
     }
   }

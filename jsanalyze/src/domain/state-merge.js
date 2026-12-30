@@ -6,7 +6,10 @@
 'use strict';
 
 const {
+  hashOverlayKey,
   trieGet,
+  trieGetHashed,
+  trieGetDiffPairHashed,
   trieSize,
   trieForEachDiff,
   trieForEachLeftDiff,
@@ -192,24 +195,32 @@ function hasClosureRec(v) {
   return false;
 }
 
-const _normPathKeyMemo = new WeakMap();
+const _normPathAstMemo = new WeakMap();
 
-function normPathKeyForMerge(p) {
-  if (!p || !p.expr) return '';
-  const hit = _normPathKeyMemo.get(p);
+function normPathAstForMerge(p) {
+  if (!p) return null;
+  const hit = _normPathAstMemo.get(p);
   if (hit !== undefined) return hit;
-  let res = p.expr;
-  const ast = p.ast;
+  let ast = SMT.astOf(p);
   if (ast && ast.op === 'or' && Array.isArray(ast.args) && ast.args.length === 2) {
     const a = ast.args[0], b = ast.args[1];
     const eq = SMT.astEquals;
     if (eq && ((a && a.op === 'not' && a.args && a.args.length === 1 && eq(a.args[0], b)) ||
                (b && b.op === 'not' && b.args && b.args.length === 1 && eq(b.args[0], a)))) {
-      res = '';
+      ast = null;
     }
   }
-  if (Object.isFrozen(p)) _normPathKeyMemo.set(p, res);
-  return res;
+  if (Object.isFrozen(p)) _normPathAstMemo.set(p, ast);
+  return ast;
+}
+
+function sameNormPathForMerge(pA, pB) {
+  if (pA === pB) return true;
+  const astA = normPathAstForMerge(pA);
+  const astB = normPathAstForMerge(pB);
+  if (astA === astB) return true;
+  if (!astA || !astB) return false;
+  return SMT.astEquals(astA, astB);
 }
 
 function pathsCollapseCleanly(a, b) {
@@ -843,11 +854,13 @@ function hasConcretePrimVal(v, ignoreUndef) {
 }
 
 function sameTopFormula(a, b) {
-  return !!(
-    a && b && a.formula && b.formula &&
-    a.formula.expr === b.formula.expr &&
-    !!a.formula.witnessOnly === !!b.formula.witnessOnly
-  );
+  if (!a || !b || !a.formula || !b.formula) return false;
+  if (!!a.formula.witnessOnly !== !!b.formula.witnessOnly) return false;
+  if (a.formula === b.formula) return true;
+  const astA = SMT.astOf(a.formula);
+  const astB = SMT.astOf(b.formula);
+  if (astA && astB) return SMT.astEquals(astA, astB);
+  return a.formula.expr === b.formula.expr;
 }
 
 function isFalsyPrimOneOf(v) {
@@ -978,10 +991,14 @@ function cellsHaveDiffObjRefForWitness(ca, cb) {
   return false;
 }
 
+const _mergeDiffPair = [undefined, undefined];
+
 function tryMergeVariantStates(existing, incoming, opts) {
   const {
     liveRegs = null,
+    liveRegsHashed = null,
     keepDeadRegs = null,
+    deadOnlyKeepHashed = null,
     noMergeRegs = null,
     ctrlRegs = null,
     ctrlProps = null,
@@ -1063,9 +1080,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       prevElemSpecialMask(existing.denseRel) !== prevElemSpecialMask(incoming.denseRel)) {
     return reject('prevElemSpecial', null);
   }
-  const pcA = normPathKeyForMerge(existing.path);
-  const pcB = normPathKeyForMerge(incoming.path);
-  const samePath = (pcA === pcB);
+  const samePath = sameNormPathForMerge(existing.path, incoming.path);
   const exThrows = existing.throws || EMPTY_THROWS;
   const inThrows = incoming.throws || EMPTY_THROWS;
   if (exThrows !== inThrows && exThrows.definite !== inThrows.definite && !samePath) {
@@ -1514,8 +1529,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
     const haW = overlayToTrie(existing.heap);
     const hbW = overlayToTrie(incoming.heap);
     if (haW !== hbW) {
-      const caW = trieGet(haW, wc);
-      const cbW = trieGet(hbW, wc);
+      const caW = trieGetHashed(haW, wc, mergeWitness.cellH !== undefined ? mergeWitness.cellH : hashOverlayKey(wc));
+      const cbW = trieGetHashed(hbW, wc, mergeWitness.cellH !== undefined ? mergeWitness.cellH : hashOverlayKey(wc));
       if (caW && cbW && caW !== cbW) {
         const byB = mergeWitness.unmergeable.get(caW);
         if (byB && byB.get(cbW) === true && !isDeadLocalHeapCell(wc, caW, cbW)) {
@@ -1529,15 +1544,19 @@ function tryMergeVariantStates(existing, incoming, opts) {
     const ta = overlayToTrie(existing.regs);
     const tb = overlayToTrie(incoming.regs);
     if (ta !== tb) {
+      const pair = _mergeDiffPair;
       // Fast O(1) rejection: any differing concrete exact-loop register in
       // `noMergeRegs` (such as `idx = 0..N` or `KEY_LIST`) forbids merging
       // immediately. Once either side widens to an Interval, merging is allowed.
       if (noMergeRegs && noMergeRegs.size > 0) {
         for (const k of noMergeRegs) {
           if (!liveRegs.has(k)) continue;
-          const va = trieGet(ta, k) || bottom();
-          const vb = trieGet(tb, k) || bottom();
+          if (!trieGetDiffPairHashed(ta, tb, k, hashOverlayKey(k), pair)) continue;
+          const va = pair[0] || bottom();
+          const vb = pair[1] || bottom();
           if (va !== vb && !valueEquivalentForMerge(va, vb) && regBlocksMerge(k, va, vb)) {
+            pair[0] = undefined;
+            pair[1] = undefined;
             return reject('noMergeReg', k, va, vb);
           }
         }
@@ -1557,10 +1576,41 @@ function tryMergeVariantStates(existing, incoming, opts) {
         if (va.strPattern !== vb.strPattern) return false;
         return true;
       };
+      const noteRegWitness = (k1, k2) => {
+        if (!mergeWitness) return;
+        if (k1 && mergeWitness.reg1 !== k1) {
+          mergeWitness.reg1 = k1;
+          mergeWitness.reg1H = hashOverlayKey(k1);
+        }
+        if (k2 && k2 !== k1 && mergeWitness.reg2 !== k2) {
+          mergeWitness.reg2 = k2;
+          mergeWitness.reg2H = hashOverlayKey(k2);
+        }
+      };
       const checkLiveRegDiff = (k, va, vb) => {
         if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
-          if (regBlocksMerge(k, va, vb)) return rejectBool('noMergeReg', k, va, vb);
+          if (regBlocksMerge(k, va, vb)) {
+            noteRegWitness(k, null);
+            return rejectBool('noMergeReg', k, va, vb);
+          }
+          // Unconditionally fatal register conflicts (rejected for both 1-diff and multi-diff).
+          if (!samePath && (!ctrlRegs || ctrlRegs.has(k))) {
+            noteRegWitness(k, null);
+            return rejectBool('regPathMismatch', k, va, vb);
+          }
+          if (hasClosureRec(va) && hasClosureRec(vb)) {
+            noteRegWitness(k, null);
+            return rejectBool('regClosure', k, va, vb);
+          }
+          if (hasSpecialProtoKeyConflict(va, vb)) {
+            noteRegWitness(k, null);
+            return rejectBool('regSpecialProtoKey', k, va, vb);
+          }
+          if (!(samePath && singleUseReadRegs && singleUseReadRegs.has(k)) && hasCallabilityConflict(va, vb, typeDB)) {
+            noteRegWitness(k, null);
+            return rejectBool('regCallability', k, va, vb);
+          }
           if (isNonCorrelatingPureDataRegDiff(k, va, vb)) {
             if (!extraDiffRegs) extraDiffRegs = [];
             extraDiffRegs.push({ key: k, va, vb });
@@ -1574,31 +1624,79 @@ function tryMergeVariantStates(existing, incoming, opts) {
               if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
                   !ctrlRegs ||
                   !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
+                noteRegWitness(diffReg.key, k);
                 return rejectBool('multiRegDiff', diffReg.key + ',' + k, diffReg.va, diffReg.vb);
               }
             }
             if (!ctrlRegs || !canJoinRegInMultiMerge(k, va, vb)) {
+              noteRegWitness(diffReg ? diffReg.key : k, k);
               return rejectBool('multiRegDiff', k, va, vb);
             }
-            if (!canMultiMerge()) return rejectBool('multiRegPath', k, va, vb);
+            if (!canMultiMerge()) {
+              noteRegWitness(diffReg ? diffReg.key : k, k);
+              return rejectBool('multiRegPath', k, va, vb);
+            }
             if (!extraDiffRegs) extraDiffRegs = [];
             extraDiffRegs.push({ key: k, va, vb });
           }
         }
         return true;
       };
+      // Probe witness registers first in O(1) so repeated rejections across
+      // multiple variants short-circuit before scanning all live registers.
+      let wReg1 = null;
+      let wReg2 = null;
+      if (mergeWitness) {
+        if (mergeWitness.reg1 && liveRegs.has(mergeWitness.reg1)) {
+          wReg1 = mergeWitness.reg1;
+          if (trieGetDiffPairHashed(ta, tb, wReg1, mergeWitness.reg1H, pair)) {
+            const ok1 = checkLiveRegDiff(wReg1, pair[0] || bottom(), pair[1] || bottom());
+            if (!ok1) { pair[0] = undefined; pair[1] = undefined; return null; }
+          }
+        }
+        if (mergeWitness.reg2 && mergeWitness.reg2 !== wReg1 && liveRegs.has(mergeWitness.reg2)) {
+          wReg2 = mergeWitness.reg2;
+          if (trieGetDiffPairHashed(ta, tb, wReg2, mergeWitness.reg2H, pair)) {
+            const ok2 = checkLiveRegDiff(wReg2, pair[0] || bottom(), pair[1] || bottom());
+            if (!ok2) { pair[0] = undefined; pair[1] = undefined; return null; }
+          }
+        }
+      }
       if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
         const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
-          if (!liveRegs.has(k)) return true;
+          if (k === wReg1 || k === wReg2 || !liveRegs.has(k)) return true;
           return checkLiveRegDiff(k, rawA || bottom(), rawB || bottom());
         });
+        pair[0] = undefined;
+        pair[1] = undefined;
         if (!okRegs) return null;
+      } else if (liveRegsHashed) {
+        const keys = liveRegsHashed.keys;
+        const hashes = liveRegsHashed.hashes;
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (k === wReg1 || k === wReg2) continue;
+          if (!trieGetDiffPairHashed(ta, tb, k, hashes[i], pair)) continue;
+          if (!checkLiveRegDiff(k, pair[0] || bottom(), pair[1] || bottom())) {
+            pair[0] = undefined;
+            pair[1] = undefined;
+            return null;
+          }
+        }
+        pair[0] = undefined;
+        pair[1] = undefined;
       } else {
         for (const k of liveRegs) {
-          const va = trieGet(ta, k) || bottom();
-          const vb = trieGet(tb, k) || bottom();
-          if (!checkLiveRegDiff(k, va, vb)) return null;
+          if (k === wReg1 || k === wReg2) continue;
+          if (!trieGetDiffPairHashed(ta, tb, k, hashOverlayKey(k), pair)) continue;
+          if (!checkLiveRegDiff(k, pair[0] || bottom(), pair[1] || bottom())) {
+            pair[0] = undefined;
+            pair[1] = undefined;
+            return null;
+          }
         }
+        pair[0] = undefined;
+        pair[1] = undefined;
       }
     }
   }
@@ -1974,6 +2072,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         !cellHasFormulaRec(ca) && !cellHasFormulaRec(cb) &&
         !cellsHaveDiffObjRefForWitness(ca, cb)) {
       mergeWitness.cell = k;
+      mergeWitness.cellH = hashOverlayKey(k);
       if (!mergeWitness.unmergeable) mergeWitness.unmergeable = new WeakMap();
       let ma = mergeWitness.unmergeable.get(ca);
       if (!ma) { ma = new WeakMap(); mergeWitness.unmergeable.set(ca, ma); }
@@ -2719,7 +2818,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
             }
           }
         }
-        if ((totalDiffs >= 1 && !allowMultiDyn) || pcA !== pcB) return reject('dynIdxDiff', null);
+        if ((totalDiffs >= 1 && !allowMultiDyn) || !samePath) return reject('dynIdxDiff', null);
         mergedDynIdx = joinedD;
         dynChanged = true;
       }
@@ -2741,13 +2840,13 @@ function tryMergeVariantStates(existing, incoming, opts) {
   if (extraDiffRegs) {
     for (let i = 0; i < extraDiffRegs.length; i++) applyRegMerge(extraDiffRegs[i]);
   }
-  const deadMerge = keepDeadRegs
-    ? mergeDeadRegs(existing, incoming, liveRegs, keepDeadRegs)
-    : { regs: existing.regs, changed: false };
-  let mergedRegs = deadMerge.changed ? deadMerge.regs : existing.regs;
-  if (regsOwn) {
-    mergedRegs = overlayMergeMap(mergedRegs, regsOwn);
+  let deadChanged = false;
+  if (keepDeadRegs) {
+    const dm = collectDeadRegMerges(existing.regs, incoming.regs, liveRegs, keepDeadRegs, deadOnlyKeepHashed, regsOwn);
+    regsOwn = dm.own;
+    deadChanged = dm.changed;
   }
+  const mergedRegs = regsOwn ? overlayMergeMap(existing.regs, regsOwn) : existing.regs;
 
   let heapOwn = null;
   const applyFieldMerge = (entry) => {
@@ -2823,19 +2922,20 @@ function tryMergeVariantStates(existing, incoming, opts) {
     dynIdx: mergedDynIdx,
     denseRel: mergedDenseRel,
     changed: liveChanged,
-    deadChanged: deadMerge.changed,
+    deadChanged,
   };
 }
 
-function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
-  if (existing.regs === incoming.regs) {
-    return { regs: existing.regs, changed: false };
-  }
-  let own = null;
+const _deadDiffPair = [undefined, undefined];
+
+function collectDeadRegMerges(existingRegs, incomingRegs, liveRegs, deadFilter, deadOnlyKeepHashed, targetOwn) {
+  let own = targetOwn || null;
+  if (existingRegs === incomingRegs) return { own, changed: false };
+  if (deadOnlyKeepHashed && deadOnlyKeepHashed.keys.length === 0) return { own, changed: false };
+  const ta = overlayToTrie(existingRegs);
+  const tb = overlayToTrie(incomingRegs);
+  if (ta === tb) return { own, changed: false };
   let changed = false;
-  const ta = overlayToTrie(existing.regs);
-  const tb = overlayToTrie(incoming.regs);
-  if (ta === tb) return { regs: existing.regs, changed: false };
   const mergeKey = (k, va, vb) => {
     if (va === vb || !vb || vb.kind === V.BOTTOM) return;
     if (!va || va.kind === V.BOTTOM) {
@@ -2852,6 +2952,28 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
       }
     }
   };
+  if (deadOnlyKeepHashed) {
+    const keys = deadOnlyKeepHashed.keys;
+    const hashes = deadOnlyKeepHashed.hashes;
+    const pair = _deadDiffPair;
+    if (keys.length > 12 && keys.length * 2 > Math.max(trieSize(ta), trieSize(tb))) {
+      const deadSet = deadOnlyKeepHashed.set;
+      trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
+        if (!deadSet.has(k)) return true;
+        mergeKey(k, rawA, rawB);
+        return true;
+      });
+    } else {
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!trieGetDiffPairHashed(ta, tb, k, hashes[i], pair)) continue;
+        mergeKey(k, pair[0], pair[1]);
+      }
+      pair[0] = undefined;
+      pair[1] = undefined;
+    }
+    return { own, changed };
+  }
   if (deadFilter instanceof Set) {
     if (deadFilter.size > 12 && deadFilter.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
       trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
@@ -2860,21 +2982,32 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
         return true;
       });
     } else {
+      const pair = _deadDiffPair;
       for (const k of deadFilter) {
         if (liveRegs && liveRegs.has(k)) continue;
-        mergeKey(k, trieGet(ta, k), trieGet(tb, k));
+        if (!trieGetDiffPairHashed(ta, tb, k, hashOverlayKey(k), pair)) continue;
+        mergeKey(k, pair[0], pair[1]);
       }
+      pair[0] = undefined;
+      pair[1] = undefined;
     }
-    if (!own) return { regs: existing.regs, changed: false };
-    return { regs: overlayMergeMap(existing.regs, own), changed };
+    return { own, changed };
   }
   trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
     if (liveRegs && liveRegs.has(k)) return true;
     mergeKey(k, rawA, rawB);
     return true;
   });
-  if (!own) return { regs: existing.regs, changed: false };
-  return { regs: overlayMergeMap(existing.regs, own), changed };
+  return { own, changed };
+}
+
+function mergeDeadRegs(existing, incoming, liveRegs, deadFilter, deadOnlyKeepHashed) {
+  if (existing.regs === incoming.regs) {
+    return { regs: existing.regs, changed: false };
+  }
+  const res = collectDeadRegMerges(existing.regs, incoming.regs, liveRegs, deadFilter, deadOnlyKeepHashed, null);
+  if (!res.own) return { regs: existing.regs, changed: false };
+  return { regs: overlayMergeMap(existing.regs, res.own), changed: res.changed };
 }
 
 // Strictly iterative check: true iff every symbolic formula carried by `a`
@@ -3096,9 +3229,12 @@ function cellPreservesOpaqueTypes(ca, cb) {
   return ok;
 }
 
+const _subDiffPair = [undefined, undefined];
+
 function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pathKnownEqual, allowFormulaDrop, deadCtx) {
   const subWitness = (deadCtx && deadCtx.subWitness) || null;
   if (subWitness) subWitness.disjoint = false;
+  if (bigger === smaller) return true;
   if (!pathKnownEqual && smaller.path !== bigger.path) {
     if (!smaller.path || !bigger.path) return false;
     const astA = SMT.astOf(smaller.path);
@@ -3107,7 +3243,12 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   }
   const noteRegFail = (k, va, vb) => {
     if (!subWitness) return false;
-    subWitness.reg = k;
+    if (subWitness.reg !== k) {
+      subWitness.reg2 = subWitness.reg || null;
+      subWitness.reg2H = subWitness.regH || 0;
+      subWitness.reg = k;
+      subWitness.regH = hashOverlayKey(k);
+    }
     if (va && vb && (
         (va.kind === V.CONCRETE && vb.kind === V.CONCRETE && !Object.is(va.value, vb.value)) ||
         (va.kind === V.OBJECT && vb.kind === V.OBJECT && va.objId !== vb.objId) ||
@@ -3119,12 +3260,32 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   const hasRegDiff = smaller.regs !== bigger.regs && liveRegs && liveRegs.size > 0;
   const ta = hasRegDiff ? overlayToTrie(smaller.regs) : null;
   const tb = hasRegDiff ? overlayToTrie(bigger.regs) : null;
-  if (subWitness && subWitness.reg && ta !== tb && liveRegs.has(subWitness.reg)) {
-    const wk = subWitness.reg;
-    const va = trieGet(ta, wk) || bottom();
-    const vb = trieGet(tb, wk) || bottom();
-    if (va !== vb && (!leq(va, vb, db, null, ignoreAssumptions) || !valuePreservesOpaqueTypes(va, vb))) {
-      return noteRegFail(wk, va, vb);
+  const pair = _subDiffPair;
+  if (subWitness && ta !== tb) {
+    if (subWitness.reg && liveRegs.has(subWitness.reg)) {
+      const wk = subWitness.reg;
+      const wh = subWitness.regH !== undefined ? subWitness.regH : hashOverlayKey(wk);
+      if (trieGetDiffPairHashed(ta, tb, wk, wh, pair)) {
+        const va = pair[0] || bottom();
+        const vb = pair[1] || bottom();
+        if (va !== vb && (!leq(va, vb, db, null, ignoreAssumptions) || !valuePreservesOpaqueTypes(va, vb))) {
+          pair[0] = undefined;
+          pair[1] = undefined;
+          return noteRegFail(wk, va, vb);
+        }
+      }
+    }
+    if (subWitness.reg2 && subWitness.reg2 !== subWitness.reg && liveRegs.has(subWitness.reg2)) {
+      const wk2 = subWitness.reg2;
+      if (trieGetDiffPairHashed(ta, tb, wk2, subWitness.reg2H, pair)) {
+        const va = pair[0] || bottom();
+        const vb = pair[1] || bottom();
+        if (va !== vb && (!leq(va, vb, db, null, ignoreAssumptions) || !valuePreservesOpaqueTypes(va, vb))) {
+          pair[0] = undefined;
+          pair[1] = undefined;
+          return noteRegFail(wk2, va, vb);
+        }
+      }
     }
   }
   if (!throwsSubsume(bigger.throws, smaller.throws, db, ignoreAssumptions)) return false;
@@ -3171,29 +3332,50 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   };
   const noteCellFail = (k, ca, cb) => {
     if (subWitness) {
-      subWitness.cell = k;
-      if (ca && cb && !objectCellLeq(cb, ca, db, ignoreAssumptions)) {
+      if (subWitness.cell !== k) {
+        subWitness.cell2 = subWitness.cell || null;
+        subWitness.cell2H = subWitness.cellH || 0;
+        subWitness.cell = k;
+        subWitness.cellH = hashOverlayKey(k);
+      }
+      if (ca && cb && (
+          (ca.kind && cb.kind && !cellKindsMatch(ca.kind, cb.kind)) ||
+          (ca.typeName && cb.typeName !== ca.typeName) ||
+          !objectCellLeq(cb, ca, db, ignoreAssumptions))) {
         subWitness.disjoint = true;
       }
     }
     return false;
   };
-  if (subWitness && subWitness.cell && ha !== hb) {
-    const wc = subWitness.cell;
-    const ca = trieGet(ha, wc);
-    const cb = trieGet(hb, wc);
-    if (ca && ca !== cb) {
-      const cellBad = !cb ||
-        (ca.kind && cb.kind && !cellKindsMatch(ca.kind, cb.kind)) ||
-        (cb.typeName && ca.typeName !== cb.typeName) ||
-        !objectCellLeq(ca, cb, db, ignoreAssumptions) ||
-        !cellPreservesOpaqueTypes(ca, cb);
-      if (cellBad && !isDeadSubCell(wc, ca, cb)) {
-        return noteCellFail(wc, ca, cb);
+  if (subWitness && ha !== hb) {
+    const checkWitnessCell = (wc, wh) => {
+      if (!trieGetDiffPairHashed(ha, hb, wc, wh, pair)) return true;
+      const ca = pair[0];
+      const cb = pair[1];
+      pair[0] = undefined;
+      pair[1] = undefined;
+      if (ca && ca !== cb) {
+        const cellBad = !cb ||
+          (ca.kind && cb.kind && !cellKindsMatch(ca.kind, cb.kind)) ||
+          (cb.typeName && ca.typeName !== cb.typeName) ||
+          !objectCellLeq(ca, cb, db, ignoreAssumptions) ||
+          !cellPreservesOpaqueTypes(ca, cb);
+        if (cellBad && !isDeadSubCell(wc, ca, cb)) {
+          return noteCellFail(wc, ca, cb);
+        }
       }
+      return true;
+    };
+    if (subWitness.cell) {
+      const wh1 = subWitness.cellH !== undefined ? subWitness.cellH : hashOverlayKey(subWitness.cell);
+      if (!checkWitnessCell(subWitness.cell, wh1)) return false;
+    }
+    if (subWitness.cell2 && subWitness.cell2 !== subWitness.cell) {
+      if (!checkWitnessCell(subWitness.cell2, subWitness.cell2H)) return false;
     }
   }
   if (ta !== tb) {
+    const liveRegsHashed = (deadCtx && deadCtx.liveRegsHashed) || null;
     if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
       const okRegs = trieForEachLeftDiff(ta, tb, (k, rawA, rawB) => {
         if (!liveRegs.has(k)) return true;
@@ -3206,15 +3388,41 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
         return true;
       });
       if (!okRegs) return false;
+    } else if (liveRegsHashed) {
+      const keys = liveRegsHashed.keys;
+      const hashes = liveRegsHashed.hashes;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!trieGetDiffPairHashed(ta, tb, k, hashes[i], pair)) continue;
+        const va = pair[0] || bottom();
+        const vb = pair[1] || bottom();
+        if (va === vb) continue;
+        if (!leq(va, vb, db, null, ignoreAssumptions) ||
+            !valuePreservesOpaqueTypes(va, vb) ||
+            !formulaOkForSub(va, vb)) {
+          pair[0] = undefined;
+          pair[1] = undefined;
+          return noteRegFail(k, va, vb);
+        }
+      }
+      pair[0] = undefined;
+      pair[1] = undefined;
     } else {
       for (const k of liveRegs) {
-        const va = trieGet(ta, k) || bottom();
-        const vb = trieGet(tb, k) || bottom();
+        if (!trieGetDiffPairHashed(ta, tb, k, hashOverlayKey(k), pair)) continue;
+        const va = pair[0] || bottom();
+        const vb = pair[1] || bottom();
         if (va === vb) continue;
-        if (!leq(va, vb, db, null, ignoreAssumptions)) return noteRegFail(k, va, vb);
-        if (!valuePreservesOpaqueTypes(va, vb)) return noteRegFail(k, va, vb);
-        if (!formulaOkForSub(va, vb)) return noteRegFail(k, va, vb);
+        if (!leq(va, vb, db, null, ignoreAssumptions) ||
+            !valuePreservesOpaqueTypes(va, vb) ||
+            !formulaOkForSub(va, vb)) {
+          pair[0] = undefined;
+          pair[1] = undefined;
+          return noteRegFail(k, va, vb);
+        }
       }
+      pair[0] = undefined;
+      pair[1] = undefined;
     }
   }
   if (ha !== hb) {
@@ -3257,11 +3465,11 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
       }
     }
     if (renamedSyms) {
-      const ta = overlayToTrie(smaller.regs);
-      const tb = overlayToTrie(bigger.regs);
+      const ta2 = overlayToTrie(smaller.regs);
+      const tb2 = overlayToTrie(bigger.regs);
       for (const k of liveRegs) {
-        const va = trieGet(ta, k);
-        if (!va || va !== trieGet(tb, k)) continue;
+        const va = trieGet(ta2, k);
+        if (!va || va !== trieGet(tb2, k)) continue;
         const stk = [va];
         while (stk.length > 0) {
           const cur = stk.pop();
@@ -3280,7 +3488,9 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   return true;
 }
 
-function scoreVariantSimilarity(a, b, liveRegs) {
+const _simDiffPair = [undefined, undefined];
+
+function scoreVariantSimilarity(a, b, liveRegs, liveRegsHashed) {
   if (!liveRegs || liveRegs.size === 0) return 0;
   if (a.regs === b.regs) return liveRegs.size * 4;
   const ta = overlayToTrie(a.regs);
@@ -3307,13 +3517,27 @@ function scoreVariantSimilarity(a, b, liveRegs) {
     });
     return score;
   }
-  let score = 0;
-  for (const rName of liveRegs) {
-    const va = trieGet(ta, rName) || bottom();
-    const vb = trieGet(tb, rName) || bottom();
-    if (va === vb) score += 4;
-    else score += scoreDiffPair(va, vb);
+  const pair = _simDiffPair;
+  let score = liveRegs.size * 4;
+  if (liveRegsHashed) {
+    const keys = liveRegsHashed.keys;
+    const hashes = liveRegsHashed.hashes;
+    for (let i = 0; i < keys.length; i++) {
+      if (!trieGetDiffPairHashed(ta, tb, keys[i], hashes[i], pair)) continue;
+      const va = pair[0] || bottom();
+      const vb = pair[1] || bottom();
+      if (va !== vb) score += scoreDiffPair(va, vb) - 4;
+    }
+  } else {
+    for (const rName of liveRegs) {
+      if (!trieGetDiffPairHashed(ta, tb, rName, hashOverlayKey(rName), pair)) continue;
+      const va = pair[0] || bottom();
+      const vb = pair[1] || bottom();
+      if (va !== vb) score += scoreDiffPair(va, vb) - 4;
+    }
   }
+  pair[0] = undefined;
+  pair[1] = undefined;
   return score;
 }
 

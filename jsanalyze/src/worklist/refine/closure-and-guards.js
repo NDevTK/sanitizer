@@ -1794,6 +1794,246 @@ function refineIndexKeyByCellValues(state, defs, d, objVal, keyVal, refinedVal, 
   return state;
 }
 
+function heapObjVariantPropStatus(st, v, prop) {
+  if (!v || v.kind !== D.V.OBJECT || !v.objId || !st || !st.heap || typeof prop !== 'string') return null;
+  const cell = D.overlayGetField(st.heap, v.objId, prop);
+  if (cell) D.noteAuxMetaRead(st.heap, v.objId, D.AUX_META_ARRAY_ANY);
+  if (!cell || cell.kind === 'Proxy' || cell.kind === 'ClosureCell') return null;
+  if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+      D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'opaqueSource') ||
+      D.cellMeta(cell, 'hasAccessor') || D.cellMeta(cell, 'hasDeletedProp') ||
+      cell.copiedFrom || cell.cwCopiedFrom ||
+      (cell.deleted && cell.deleted.has(prop)) ||
+      (cell.getters && Object.keys(cell.getters).length > 0)) {
+    return null;
+  }
+  const isPlainOrArgs = cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Arguments';
+  const isArr = cell.kind === 'Array';
+  if (!isPlainOrArgs && !isArr) return null;
+  if (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, prop)) {
+    if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(prop)) return null;
+    return { kind: 'exact', value: cell.fields[prop] };
+  }
+  if (cell.protoUnknown) return null;
+  if (cell.kind === 'Arguments' && (prop === 'callee' || prop === 'length' || /^\d+$/.test(prop))) return null;
+  if (isArr && (prop === 'length' || /^\d+$/.test(prop))) return null;
+  if (isArr && ARRAY_PROTO_TRUTHY_KEYS.has(prop) && !cell.nullProto) {
+    const pIds = D.cellProtoIds(cell);
+    const usesStdArrProto = pIds.length === 0 || (pIds.length === 1 && pIds[0] === 'builtin:Array.prototype');
+    if (usesStdArrProto) {
+      const ap = D.overlayGet(st.heap, 'builtin:Array.prototype');
+      const apClean = !ap || !(
+        D.cellMeta(ap, 'any') || D.cellMeta(ap, 'widened') ||
+        D.cellMeta(ap, 'computedWrite') || D.cellMeta(ap, 'opaqueSource') ||
+        D.cellMeta(ap, 'hasAccessor') || D.cellMeta(ap, 'hasDeletedProp') ||
+        ap.copiedFrom || ap.cwCopiedFrom || (ap.deleted && ap.deleted.has(prop)) ||
+        (ap.getters && Object.keys(ap.getters).length > 0) ||
+        (ap.fields && Object.prototype.hasOwnProperty.call(ap.fields, prop)) ||
+        ap.protoUnknown || ap.protos || ap.proto !== undefined
+      );
+      if (apClean) return { kind: 'truthy' };
+    }
+    return null;
+  }
+  if (isPlainOrArgs) {
+    const seen = new Set([v.objId]);
+    const queue = D.cellProtoIds(cell).slice();
+    if (queue.length === 0 && !cell.nullProto) queue.push('builtin:Object.prototype');
+    for (let qi = 0; qi < queue.length; qi++) {
+      const pid = queue[qi];
+      if (pid === null || seen.has(pid)) continue;
+      seen.add(pid);
+      if (pid === 'builtin:Object.prototype') {
+        if (prop === '__proto__' || OBJECT_PROTO_KEY_SET.has(prop)) return null;
+        const op = D.overlayGetField(st.heap, pid, prop);
+        if (op) {
+          D.noteAuxMetaRead(st.heap, pid, D.AUX_META_ARRAY_ANY);
+          if (D.cellMeta(op, 'any') || D.cellMeta(op, 'widened') ||
+              D.cellMeta(op, 'computedWrite') || D.cellMeta(op, 'opaqueSource') ||
+              D.cellMeta(op, 'hasAccessor') || op.copiedFrom || op.cwCopiedFrom ||
+              (op.getters && Object.keys(op.getters).length > 0) ||
+              (op.fields && Object.prototype.hasOwnProperty.call(op.fields, prop)) ||
+              op.protoUnknown || op.protos || (op.proto !== undefined && op.proto !== null)) {
+            return null;
+          }
+        }
+        continue;
+      }
+      if (typeof pid === 'string' && pid.startsWith('builtin:')) return null;
+      const pc = D.overlayGetField(st.heap, pid, prop);
+      if (pc) D.noteAuxMetaRead(st.heap, pid, D.AUX_META_ARRAY_ANY);
+      if (!pc || pc.kind === 'Proxy' || pc.protoUnknown || pc.copiedFrom || pc.cwCopiedFrom ||
+          D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') ||
+          D.cellMeta(pc, 'computedWrite') || D.cellMeta(pc, 'opaqueSource') ||
+          D.cellMeta(pc, 'hasAccessor') || (pc.getters && Object.keys(pc.getters).length > 0) ||
+          (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, prop))) {
+        return null;
+      }
+      const subIds = D.cellProtoIds(pc);
+      if (subIds.length > 0) {
+        for (let si = 0; si < subIds.length; si++) queue.push(subIds[si]);
+      } else if (!pc.nullProto) {
+        queue.push('builtin:Object.prototype');
+      }
+    }
+    return { kind: 'absent' };
+  }
+  return null;
+}
+
+function refineReceiverPropFallback(st, rctx, objReg, recvVal, prop, val, opaqueOnly) {
+  if (!recvVal || !rctx) return st;
+  if (recvVal.kind === D.V.OPAQUE || (!opaqueOnly && recvVal.kind === D.V.OBJECT)) {
+    const nextRecv = attachRefinedProp(st, rctx, recvVal, prop, val);
+    return nextRecv !== recvVal ? D.refineReg(st, objReg, nextRecv) : st;
+  }
+  if (recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants) && recvVal.variants.length > 0) {
+    let changed = false;
+    const valTruth = D.truthiness(val);
+    const valCanUndef = canValBeUndefined(val);
+    const nextVars = [];
+    for (let vi = 0; vi < recvVal.variants.length; vi++) {
+      const vv = recvVal.variants[vi];
+      if (!opaqueOnly && vv && vv.kind === D.V.OBJECT) {
+        const pStat = heapObjVariantPropStatus(st, vv, prop);
+        if (pStat) {
+          if (pStat.kind === 'absent' && (valTruth === true || !valCanUndef)) {
+            changed = true;
+            continue;
+          }
+          if (pStat.kind === 'truthy' && valTruth === false) {
+            changed = true;
+            continue;
+          }
+          if (pStat.kind === 'exact' && pStat.value) {
+            const fTruth = D.truthiness(pStat.value);
+            if ((valTruth === true && fTruth === false) || (valTruth === false && fTruth === true)) {
+              changed = true;
+              continue;
+            }
+            if (val && val.kind === D.V.CONCRETE && pStat.value.kind === D.V.CONCRETE &&
+                !(typeof val.value === 'number' && Number.isNaN(val.value)) &&
+                !(typeof pStat.value.value === 'number' && Number.isNaN(pStat.value.value)) &&
+                val.value !== pStat.value.value) {
+              changed = true;
+              continue;
+            }
+            if (isRefinedPropRedundant(pStat.value, val, rctx.typeDB)) {
+              nextVars.push(vv);
+              continue;
+            }
+          }
+        }
+      }
+      const nv = (vv && (vv.kind === D.V.OPAQUE || (!opaqueOnly && vv.kind === D.V.OBJECT)))
+        ? attachRefinedProp(st, rctx, vv, prop, val)
+        : vv;
+      if (nv !== vv) changed = true;
+      nextVars.push(nv);
+    }
+    if (changed && nextVars.length > 0) {
+      return D.refineReg(st, objReg, D.joinMany(nextVars, rctx.typeDB));
+    }
+  }
+  return st;
+}
+
+function getBlockTailCcWriteRegs(defs, blks, bid) {
+  let cache = defs._tailCcWriteRegs;
+  if (!cache) {
+    cache = new Map();
+    defs._tailCcWriteRegs = cache;
+  }
+  const hit = cache.get(bid);
+  if (hit !== undefined) return hit;
+  const blk = blks.get(bid);
+  let regs = null;
+  if (blk && Array.isArray(blk.instructions) && blk.instructions.length > 0) {
+    const insList = blk.instructions;
+    for (let i = insList.length - 1; i >= 0; i--) {
+      const ins = insList[i];
+      if (!ins) continue;
+      if (ins.op === OP.CALL || ins.op === OP.CONSTRUCT || ins.op === OP.AWAIT ||
+          ins.op === OP.YIELD || ins.op === OP.EVAL || ins.op === OP.SET_INDEX ||
+          ins.op === OP.GET_INDEX || ins.op === OP.DELETE_PROP) {
+        break;
+      }
+      if (ins.op === OP.SET_PROP) {
+        if (ins.propName === 'v' && ins.object != null) {
+          if (ins.value != null) {
+            if (!regs) regs = new Set();
+            regs.add(ins.value);
+          }
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  cache.set(bid, regs);
+  return regs;
+}
+
+function refineClosureCellWrittenFromReg(defs, st, r, refinedVal) {
+  const blks = defs._refineBlocks;
+  const bid = defs._refineCurBlockId;
+  if (!blks || !bid || !st || !st.heap) return st;
+  const tailRegs = getBlockTailCcWriteRegs(defs, blks, bid);
+  if (!tailRegs || !tailRegs.has(r)) return st;
+  const blk = blks.get(bid);
+  if (!blk || !Array.isArray(blk.instructions) || blk.instructions.length === 0) return st;
+  const overwrittenCc = new Set();
+  let out = st;
+  for (let i = blk.instructions.length - 1; i >= 0; i--) {
+    const ins = blk.instructions[i];
+    if (!ins) continue;
+    if (ins.op === OP.CALL || ins.op === OP.CONSTRUCT || ins.op === OP.AWAIT ||
+        ins.op === OP.YIELD || ins.op === OP.EVAL || ins.op === OP.SET_INDEX ||
+        ins.op === OP.GET_INDEX || ins.op === OP.DELETE_PROP) {
+      break;
+    }
+    if (ins.op === OP.GET_PROP) {
+      const gv = ins.object != null ? D.getReg(out, ins.object) : null;
+      const gc = (gv && gv.kind === D.V.OBJECT && gv.objId && out.heap)
+        ? D.overlayGetStruct(out.heap, gv.objId)
+        : null;
+      const pureRead = !!(
+        (gc && gc.kind === 'ClosureCell' && ins.propName === 'v') ||
+        (gc && gc.kind === 'Array' && ins.propName === 'length' && !D.cellMeta(gc, 'hasAccessor')) ||
+        (gv && gv.kind === D.V.CONCRETE && typeof gv.value === 'string' && ins.propName === 'length')
+      );
+      if (!pureRead) break;
+      continue;
+    }
+    if (ins.op === OP.SET_PROP) {
+      if (ins.propName === 'v' && ins.object != null) {
+        if (ins.value === r && !overwrittenCc.has(ins.object)) {
+          const ccVal = D.getReg(out, ins.object);
+          if (ccVal && ccVal.kind === D.V.OBJECT && ccVal.objId && out.heap) {
+            const cell = D.overlayGetField(out.heap, ccVal.objId, 'v');
+            if (cell && cell.kind === 'ClosureCell' && cell.fields) {
+              D.noteAuxMetaRead(out.heap, ccVal.objId, D.AUX_META_IS_SUMMARY);
+              if (!cell.isSummary) {
+                const curV = cell.fields.v;
+                if (!curV || !D.leq(curV, refinedVal)) {
+                  const nf = Object.assign(Object.create(null), cell.fields);
+                  nf.v = refinedVal;
+                  const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+                  out = D.withHeap(out, D.overlaySet(out.heap, ccVal.objId, nextCell));
+                }
+              }
+            }
+          }
+        }
+        overwrittenCc.add(ins.object);
+        continue;
+      }
+      break;
+    }
+  }
+  return out;
+}
+
 function refineClosureCellIfRead(state, defs, reg, refinedVal) {
   if (!state || !defs) return state;
   const d = defs.get(reg);
@@ -1838,12 +2078,16 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     if (fb && fb !== '__backedge__') {
       let inCurBlock = !defs._refineBlocks || defs._refineCurBlockId == null;
       if (!inCurBlock) {
-        const cb = defs._refineBlocks.get(defs._refineCurBlockId);
-        if (cb && cb.instructions) {
-          for (let i = 0; i < cb.instructions.length; i++) {
-            const ins = cb.instructions[i];
-            if (ins === d) { inCurBlock = true; break; }
-            if (ins.op !== OP.PHI) break;
+        if (defs._phiBlockByDest) {
+          inCurBlock = defs._phiBlockByDest.get(d.dest) === defs._refineCurBlockId;
+        } else {
+          const cb = defs._refineBlocks.get(defs._refineCurBlockId);
+          if (cb && cb.instructions) {
+            for (let i = 0; i < cb.instructions.length; i++) {
+              const ins = cb.instructions[i];
+              if (ins === d) { inCurBlock = true; break; }
+              if (ins.op !== OP.PHI) break;
+            }
           }
         }
       }
@@ -1991,150 +2235,6 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     return outState;
   }
-  const heapObjVariantPropStatus = (st, v, prop) => {
-    if (!v || v.kind !== D.V.OBJECT || !v.objId || !st || !st.heap || typeof prop !== 'string') return null;
-    const cell = D.overlayGetField(st.heap, v.objId, prop);
-    if (cell) D.noteAuxMetaRead(st.heap, v.objId, D.AUX_META_ARRAY_ANY);
-    if (!cell || cell.kind === 'Proxy' || cell.kind === 'ClosureCell') return null;
-    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
-        D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'opaqueSource') ||
-        D.cellMeta(cell, 'hasAccessor') || D.cellMeta(cell, 'hasDeletedProp') ||
-        cell.copiedFrom || cell.cwCopiedFrom ||
-        (cell.deleted && cell.deleted.has(prop)) ||
-        (cell.getters && Object.keys(cell.getters).length > 0)) {
-      return null;
-    }
-    const isPlainOrArgs = cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Arguments';
-    const isArr = cell.kind === 'Array';
-    if (!isPlainOrArgs && !isArr) return null;
-    if (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, prop)) {
-      if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(prop)) return null;
-      return { kind: 'exact', value: cell.fields[prop] };
-    }
-    if (cell.protoUnknown) return null;
-    if (cell.kind === 'Arguments' && (prop === 'callee' || prop === 'length' || /^\d+$/.test(prop))) return null;
-    if (isArr && (prop === 'length' || /^\d+$/.test(prop))) return null;
-    // Check Array.prototype inherited methods when `cell` is a standard Array.
-    if (isArr && ARRAY_PROTO_TRUTHY_KEYS.has(prop) && !cell.nullProto) {
-      const pIds = D.cellProtoIds(cell);
-      const usesStdArrProto = pIds.length === 0 || (pIds.length === 1 && pIds[0] === 'builtin:Array.prototype');
-      if (usesStdArrProto) {
-        const ap = D.overlayGet(st.heap, 'builtin:Array.prototype');
-        const apClean = !ap || !(
-          D.cellMeta(ap, 'any') || D.cellMeta(ap, 'widened') ||
-          D.cellMeta(ap, 'computedWrite') || D.cellMeta(ap, 'opaqueSource') ||
-          D.cellMeta(ap, 'hasAccessor') || D.cellMeta(ap, 'hasDeletedProp') ||
-          ap.copiedFrom || ap.cwCopiedFrom || (ap.deleted && ap.deleted.has(prop)) ||
-          (ap.getters && Object.keys(ap.getters).length > 0) ||
-          (ap.fields && Object.prototype.hasOwnProperty.call(ap.fields, prop)) ||
-          ap.protoUnknown || ap.protos || ap.proto !== undefined
-        );
-        if (apClean) return { kind: 'truthy' };
-      }
-      return null;
-    }
-    // Check provably absent property on closed plain Object / Arguments prototype chain.
-    if (isPlainOrArgs) {
-      const seen = new Set([v.objId]);
-      const queue = D.cellProtoIds(cell).slice();
-      if (queue.length === 0 && !cell.nullProto) queue.push('builtin:Object.prototype');
-      for (let qi = 0; qi < queue.length; qi++) {
-        const pid = queue[qi];
-        if (pid === null || seen.has(pid)) continue;
-        seen.add(pid);
-        if (pid === 'builtin:Object.prototype') {
-          if (prop === '__proto__' || OBJECT_PROTO_KEY_SET.has(prop)) return null;
-          const op = D.overlayGetField(st.heap, pid, prop);
-          if (op) {
-            D.noteAuxMetaRead(st.heap, pid, D.AUX_META_ARRAY_ANY);
-            if (D.cellMeta(op, 'any') || D.cellMeta(op, 'widened') ||
-                D.cellMeta(op, 'computedWrite') || D.cellMeta(op, 'opaqueSource') ||
-                D.cellMeta(op, 'hasAccessor') || op.copiedFrom || op.cwCopiedFrom ||
-                (op.getters && Object.keys(op.getters).length > 0) ||
-                (op.fields && Object.prototype.hasOwnProperty.call(op.fields, prop)) ||
-                op.protoUnknown || op.protos || (op.proto !== undefined && op.proto !== null)) {
-              return null;
-            }
-          }
-          continue;
-        }
-        if (typeof pid === 'string' && pid.startsWith('builtin:')) return null;
-        const pc = D.overlayGetField(st.heap, pid, prop);
-        if (pc) D.noteAuxMetaRead(st.heap, pid, D.AUX_META_ARRAY_ANY);
-        if (!pc || pc.kind === 'Proxy' || pc.protoUnknown || pc.copiedFrom || pc.cwCopiedFrom ||
-            D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') ||
-            D.cellMeta(pc, 'computedWrite') || D.cellMeta(pc, 'opaqueSource') ||
-            D.cellMeta(pc, 'hasAccessor') || (pc.getters && Object.keys(pc.getters).length > 0) ||
-            (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, prop))) {
-          return null;
-        }
-        const subIds = D.cellProtoIds(pc);
-        if (subIds.length > 0) {
-          for (let si = 0; si < subIds.length; si++) queue.push(subIds[si]);
-        } else if (!pc.nullProto) {
-          queue.push('builtin:Object.prototype');
-        }
-      }
-      return { kind: 'absent' };
-    }
-    return null;
-  };
-  const refineReceiverPropFallback = (st, rctx, objReg, recvVal, prop, val, opaqueOnly) => {
-    if (!recvVal || !rctx) return st;
-    if (recvVal.kind === D.V.OPAQUE || (!opaqueOnly && recvVal.kind === D.V.OBJECT)) {
-      const nextRecv = attachRefinedProp(st, rctx, recvVal, prop, val);
-      return nextRecv !== recvVal ? D.refineReg(st, objReg, nextRecv) : st;
-    }
-    if (recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants) && recvVal.variants.length > 0) {
-      let changed = false;
-      const valTruth = D.truthiness(val);
-      const valCanUndef = canValBeUndefined(val);
-      const nextVars = [];
-      for (let vi = 0; vi < recvVal.variants.length; vi++) {
-        const vv = recvVal.variants[vi];
-        if (!opaqueOnly && vv && vv.kind === D.V.OBJECT) {
-          const pStat = heapObjVariantPropStatus(st, vv, prop);
-          if (pStat) {
-            if (pStat.kind === 'absent' && (valTruth === true || !valCanUndef)) {
-              changed = true;
-              continue;
-            }
-            if (pStat.kind === 'truthy' && valTruth === false) {
-              changed = true;
-              continue;
-            }
-            if (pStat.kind === 'exact' && pStat.value) {
-              const fTruth = D.truthiness(pStat.value);
-              if ((valTruth === true && fTruth === false) || (valTruth === false && fTruth === true)) {
-                changed = true;
-                continue;
-              }
-              if (val && val.kind === D.V.CONCRETE && pStat.value.kind === D.V.CONCRETE &&
-                  !(typeof val.value === 'number' && Number.isNaN(val.value)) &&
-                  !(typeof pStat.value.value === 'number' && Number.isNaN(pStat.value.value)) &&
-                  val.value !== pStat.value.value) {
-                changed = true;
-                continue;
-              }
-              if (isRefinedPropRedundant(pStat.value, val, rctx.typeDB)) {
-                nextVars.push(vv);
-                continue;
-              }
-            }
-          }
-        }
-        const nv = (vv && (vv.kind === D.V.OPAQUE || (!opaqueOnly && vv.kind === D.V.OBJECT)))
-          ? attachRefinedProp(st, rctx, vv, prop, val)
-          : vv;
-        if (nv !== vv) changed = true;
-        nextVars.push(nv);
-      }
-      if (changed && nextVars.length > 0) {
-        return D.refineReg(st, objReg, D.joinMany(nextVars, rctx.typeDB));
-      }
-    }
-    return st;
-  };
   if (d.op === OP.GET_INDEX && !d.superProp && d.object != null && d.key != null) {
     const rctx = defs._ctx || null;
     const objVal = D.getReg(state, d.object);
@@ -2225,68 +2325,11 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     return outState;
   }
-  const refineClosureCellWrittenFromReg = (st, r) => {
-    const blks = defs._refineBlocks;
-    const bid = defs._refineCurBlockId;
-    if (!blks || !bid || !st || !st.heap) return st;
-    const blk = blks.get(bid);
-    if (!blk || !Array.isArray(blk.instructions) || blk.instructions.length === 0) return st;
-    const overwrittenCc = new Set();
-    let out = st;
-    for (let i = blk.instructions.length - 1; i >= 0; i--) {
-      const ins = blk.instructions[i];
-      if (!ins) continue;
-      if (ins.op === OP.CALL || ins.op === OP.CONSTRUCT || ins.op === OP.AWAIT ||
-          ins.op === OP.YIELD || ins.op === OP.EVAL || ins.op === OP.SET_INDEX ||
-          ins.op === OP.GET_INDEX || ins.op === OP.DELETE_PROP) {
-        break;
-      }
-      if (ins.op === OP.GET_PROP) {
-        const gv = ins.object != null ? D.getReg(out, ins.object) : null;
-        const gc = (gv && gv.kind === D.V.OBJECT && gv.objId && out.heap)
-          ? D.overlayGetStruct(out.heap, gv.objId)
-          : null;
-        const pureRead = !!(
-          (gc && gc.kind === 'ClosureCell' && ins.propName === 'v') ||
-          (gc && gc.kind === 'Array' && ins.propName === 'length' && !D.cellMeta(gc, 'hasAccessor')) ||
-          (gv && gv.kind === D.V.CONCRETE && typeof gv.value === 'string' && ins.propName === 'length')
-        );
-        if (!pureRead) break;
-        continue;
-      }
-      if (ins.op === OP.SET_PROP) {
-        if (ins.propName === 'v' && ins.object != null) {
-          if (ins.value === r && !overwrittenCc.has(ins.object)) {
-            const ccVal = D.getReg(out, ins.object);
-            if (ccVal && ccVal.kind === D.V.OBJECT && ccVal.objId && out.heap) {
-              const cell = D.overlayGetField(out.heap, ccVal.objId, 'v');
-              if (cell && cell.kind === 'ClosureCell' && cell.fields) {
-                D.noteAuxMetaRead(out.heap, ccVal.objId, D.AUX_META_IS_SUMMARY);
-                if (!cell.isSummary) {
-                  const curV = cell.fields.v;
-                  if (!curV || !D.leq(curV, refinedVal)) {
-                    const nf = Object.assign(Object.create(null), cell.fields);
-                    nf.v = refinedVal;
-                    const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-                    out = D.withHeap(out, D.overlaySet(out.heap, ccVal.objId, nextCell));
-                  }
-                }
-              }
-            }
-          }
-          overwrittenCc.add(ins.object);
-          continue;
-        }
-        break;
-      }
-    }
-    return out;
-  };
   if (d.op !== OP.GET_PROP || typeof d.propName !== 'string') {
-    return refineClosureCellWrittenFromReg(state, reg);
+    return refineClosureCellWrittenFromReg(defs, state, reg, refinedVal);
   }
   const recvVal = D.getReg(state, d.object);
-  if (!recvVal) return refineClosureCellWrittenFromReg(state, reg);
+  if (!recvVal) return refineClosureCellWrittenFromReg(defs, state, reg, refinedVal);
   if (recvVal.kind === D.V.OBJECT && recvVal.objId && state.heap) {
     const cell = D.overlayGetField(state.heap, recvVal.objId, d.propName);
     if (!cell || !cell.fields) return state;

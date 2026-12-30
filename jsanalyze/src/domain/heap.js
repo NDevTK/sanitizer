@@ -768,12 +768,21 @@ function symbolicDenotation(v) {
   return null;
 }
 
+function formulasEqual(fa, fb) {
+  if (fa === fb) return true;
+  if (!fa || !fb) return false;
+  const astA = SMT.astOf(fa);
+  const astB = SMT.astOf(fb);
+  if (astA && astB) return SMT.astEquals(astA, astB);
+  return fa.expr === fb.expr;
+}
+
 // Build the `ite` formula for a heap field that two merging states disagree
 // on. Handles both `(pathA != null)` and the symmetric `(pathA == null &&
 // pathB != null)` case. Skipped during widening merges so `ite` chains stay
 // structurally bounded by acyclic merge depth.
 function guardedFieldFormula(fa, fb, pathA, pathB) {
-  if (!pathA || !pathB || pathA === pathB || pathA.expr === pathB.expr) return null;
+  if (!pathA || !pathB || formulasEqual(pathA, pathB)) return null;
   const da = symbolicDenotation(fa);
   const db = symbolicDenotation(fb);
   if (!da || !db) return null;
@@ -832,7 +841,7 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
     if (!anyA) return alwaysReturn ? EMPTY_FROZEN_VAL_MAP : undefined;
     if (allTruthy) return ma;
   }
-  const canGuardPath = !isWidening && !!(pathA && pathB && pathA !== pathB && pathA.expr !== pathB.expr);
+  const canGuardPath = !isWidening && !!(pathA && pathB && !formulasEqual(pathA, pathB));
   const preferSym = !!(opts && opts.preferSymbolic);
   let out = null;
   let sameAsA = !!ma;
@@ -876,7 +885,7 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
       } else {
         merged = isWidening ? widen(fa, fb, db) : comb(fa, fb, db);
         if (!merged.formula) {
-          const sameFormulaExpr = !!(fa.formula && fb.formula && fa.formula.expr === fb.formula.expr);
+          const sameFormulaExpr = !!(fa.formula && fb.formula && formulasEqual(fa.formula, fb.formula));
           const maybeGuard = canGuardPath && symbolicDenotation(fa) && symbolicDenotation(fb);
           const maybePreferSym = preferSym && !!(fa.formula || fb.formula);
           if (sameFormulaExpr || maybeGuard || maybePreferSym) {
@@ -996,7 +1005,7 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
       } else {
         merged = isWidening ? widen(fa, fb, db) : comb(fa, fb, db);
         if (!merged.formula) {
-          const sameFormulaExpr = !!(fa.formula && fb.formula && fa.formula.expr === fb.formula.expr);
+          const sameFormulaExpr = !!(fa.formula && fb.formula && formulasEqual(fa.formula, fb.formula));
           const maybeGuard = canGuardPath && symbolicDenotation(fa) && symbolicDenotation(fb);
           const maybePreferSym = preferSym && !!(fa.formula || fb.formula);
           if (sameFormulaExpr || maybeGuard || maybePreferSym) {
@@ -1237,7 +1246,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const cacheable = Object.isFrozen(a) && Object.isFrozen(b) &&
     (isWidening || comb === join) &&
     !(opts && opts.preferSymbolic) &&
-    (isWidening || !(pathA && pathB && pathA !== pathB && pathA.expr !== pathB.expr));
+    (isWidening || !(pathA && pathB && !formulasEqual(pathA, pathB)));
   let objByA = null;
   if (cacheable) {
     objByA = _objCacheMap(isWidening ? _widenObjCacheByDb : _joinObjCacheByDb, db);

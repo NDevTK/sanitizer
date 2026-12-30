@@ -98,13 +98,133 @@ function syncSiblingPhis(st, baseState, phis, blocks, defs, db) {
   return st;
 }
 
+function getPhiBlockMap(defs, blocks) {
+  let map = defs && defs._phiBlockByDest;
+  if (map) return map;
+  map = new Map();
+  if (blocks) {
+    for (const [bid, blk] of blocks) {
+      if (!blk || !blk.instructions) continue;
+      for (let ii = 0; ii < blk.instructions.length; ii++) {
+        const ins = blk.instructions[ii];
+        if (!ins || ins.op !== OP.PHI) break;
+        if (ins.dest != null) map.set(ins.dest, bid);
+      }
+    }
+  }
+  if (defs) defs._phiBlockByDest = map;
+  return map;
+}
+
+function refineOwnFieldPresenceByTruthiness(curState, objVal, propName, branchTaken) {
+  if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !curState.heap) return curState;
+  if (typeof propName !== 'string') return curState;
+  const cell = D.overlayGetField(curState.heap, objVal.objId, propName);
+  if (!cell || !cell.fields || cell.isDomCell) return curState;
+  if (!cell.maybeAbsentFields || !cell.maybeAbsentFields.has(propName)) return curState;
+  if (!Object.prototype.hasOwnProperty.call(cell.fields, propName)) return curState;
+  if (cell.kind !== 'Array' && cell.kind !== 'Object' && cell.kind !== 'object') return curState;
+  if (cell.proto !== undefined || cell.protos || cell.protoUnknown) return curState;
+  if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+      D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) {
+    return curState;
+  }
+  if (OBJECT_PROTO_KEY_SET.has(propName)) return curState;
+  if (cell.kind === 'Array' && typeof Array.prototype[propName] !== 'undefined') return curState;
+  if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName)) return curState;
+  const objProto = D.overlayGetField(curState.heap, 'builtin:Object.prototype', propName);
+  if (objProto && (D.cellMeta(objProto, 'any') || D.cellMeta(objProto, 'widened') ||
+      D.cellMeta(objProto, 'opaqueSource') || D.cellMeta(objProto, 'computedWrite') ||
+      (objProto.fields && Object.prototype.hasOwnProperty.call(objProto.fields, propName)) ||
+      (objProto.getters && Object.prototype.hasOwnProperty.call(objProto.getters, propName)))) {
+    return curState;
+  }
+  if (cell.kind === 'Array') {
+    const arrProto = D.overlayGetField(curState.heap, 'builtin:Array.prototype', propName);
+    if (arrProto && (D.cellMeta(arrProto, 'any') || D.cellMeta(arrProto, 'widened') ||
+        D.cellMeta(arrProto, 'opaqueSource') || D.cellMeta(arrProto, 'computedWrite') ||
+        (arrProto.fields && Object.prototype.hasOwnProperty.call(arrProto.fields, propName)) ||
+        (arrProto.getters && Object.prototype.hasOwnProperty.call(arrProto.getters, propName)))) {
+      return curState;
+    }
+  }
+  D.noteAuxMetaRead(curState.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
+  if (cell.isSummary) return curState;
+  const fv = cell.fields[propName];
+  if (branchTaken) {
+    const narrowedFv = narrowValByTruthiness(fv, true);
+    if (narrowedFv && narrowedFv.kind === D.V.BOTTOM) return curState;
+    let nextCell = D.cellWithMap(cell, 'fields', propName, narrowedFv || fv);
+    if (cell.kind === 'Array' && /^(?:0|[1-9]\d*)$/.test(propName)) {
+      const idx = Number(propName);
+      if (idx < 0xffffffff) {
+        const lv = nextCell.fields.length;
+        if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values)) {
+          const keptLens = lv.values.filter(n => typeof n === 'number' && n > idx);
+          if (keptLens.length > 0 && keptLens.length < lv.values.length) {
+            const nextLen = keptLens.length === 1
+              ? D.concrete(keptLens[0], 'number', lv.provenance)
+              : D.oneOf(keptLens, 'number', lv.provenance);
+            nextCell = D.cellWithMap(nextCell, 'fields', 'length', nextLen);
+          }
+        }
+      }
+    }
+    if (cell.denseUpToLength && !nextCell.denseUpToLength) {
+      nextCell = Object.freeze(Object.assign({}, nextCell, { denseUpToLength: true }));
+    }
+    return D.deriveState(curState, {
+      heap: D.overlaySet(curState.heap, objVal.objId, nextCell),
+      denseRel: curState.denseRel,
+    });
+  }
+  if (D.truthiness(fv) === true) {
+    const nextCell = D.cellDeleteMap(cell, 'fields', propName);
+    return D.withHeap(curState, D.overlaySet(curState.heap, objVal.objId, nextCell));
+  }
+  return curState;
+}
+
+const _rootProvenPhisScratch = [];
+
 function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
   const prevFrom = defs ? defs._refineFromBlock : undefined;
   const prevCur = defs ? defs._refineCurBlockId : undefined;
   const prevBlocks = defs ? defs._refineBlocks : undefined;
-  const operands = [state];
-  const ops = [{ k: 'eval', reg: condReg, taken, from: fromBlock, cur: curBlockId, sub: false }];
+  if (defs) {
+    defs._refineFromBlock = fromBlock;
+    defs._refineCurBlockId = curBlockId;
+    defs._refineBlocks = blocks;
+  }
   try {
+    _rootProvenPhisScratch.length = 0;
+    const r0 = refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx, false, _rootProvenPhisScratch);
+    if (!r0 || r0.__refineSplit !== true) {
+      if (_rootProvenPhisScratch.length > 0) {
+        const phisCopy = _rootProvenPhisScratch.slice();
+        _rootProvenPhisScratch.length = 0;
+        return syncSiblingPhis(r0, state, phisCopy, blocks, defs, db);
+      }
+      return r0;
+    }
+    const initPhis = _rootProvenPhisScratch.slice();
+    _rootProvenPhisScratch.length = 0;
+    const operands = [];
+    const ops = [];
+    if (r0.syncPhi) initPhis.push(r0.syncPhi);
+    if (initPhis.length > 0) {
+      ops.push({ k: 'syncPhi', base: state, phis: initPhis });
+    }
+    if (r0.mode === 'seq') {
+      operands.push(r0.state);
+      ops.push({ k: 'eval', reg: r0.rhsReg, taken: r0.taken, from: null, cur: r0.rhsBlock, sub: true });
+      ops.push({ k: 'eval', reg: r0.lhsReg, taken: r0.taken, from: null, cur: r0.lhsBlock, sub: true });
+    } else {
+      operands.push(r0.state);
+      ops.push({ k: 'join', base: r0.state });
+      ops.push({ k: 'evalWith', base: r0.state, reg: r0.rhsReg, taken: r0.taken, cur: r0.rhsBlock });
+      ops.push({ k: 'eval', reg: r0.lhsReg, taken: r0.taken, from: null, cur: r0.lhsBlock, sub: true });
+    }
     while (ops.length > 0) {
       const op = ops.pop();
       if (op.k === 'eval') {
@@ -182,24 +302,25 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       state = refineClosureCellIfRead(state, defs, condReg, narrowed);
     }
   }
-  const seen = new Set();
-  while (curReg != null && !seen.has(curReg)) {
-    seen.add(curReg);
+  let seenFirst = null;
+  let seen = null;
+  while (curReg != null) {
+    if (seenFirst === null) {
+      seenFirst = curReg;
+    } else if (curReg === seenFirst) {
+      break;
+    } else {
+      if (!seen) seen = new Set([seenFirst]);
+      if (seen.has(curReg)) break;
+      seen.add(curReg);
+    }
     const d = defs.get(curReg);
     if (!d) break;
     if (d.op === OP.PHI) {
+      const phiBlockMap = blocks ? getPhiBlockMap(defs, blocks) : null;
+      const dBlockId = phiBlockMap ? (phiBlockMap.get(d.dest) ?? null) : null;
       if (fromBlock != null) {
-        let inCurBlock = !blocks || curBlockId == null;
-        if (!inCurBlock) {
-          const cb = blocks.get(curBlockId);
-          if (cb && cb.instructions) {
-            for (let i = 0; i < cb.instructions.length; i++) {
-              const ins = cb.instructions[i];
-              if (ins === d) { inCurBlock = true; break; }
-              if (ins.op !== OP.PHI) break;
-            }
-          }
-        }
+        const inCurBlock = !blocks || curBlockId == null || dBlockId === curBlockId;
         if (inCurBlock) {
           let matched = null;
           for (const inc of d.incoming || []) {
@@ -234,28 +355,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       // `curBlockId` when the boolean result was stored in a local variable or
       // flowed through a nested short-circuit expression).
       if (blocks && Array.isArray(d.incoming) && d.incoming.length === 2) {
-        let phiBlockId = null;
-        if (curBlockId != null) {
-          const cb = blocks.get(curBlockId);
-          if (cb && cb.instructions) {
-            for (let ii = 0; ii < cb.instructions.length; ii++) {
-              const ins = cb.instructions[ii];
-              if (ins === d) { phiBlockId = curBlockId; break; }
-              if (ins.op !== OP.PHI) break;
-            }
-          }
-        }
-        if (phiBlockId == null) {
-          for (const [bid, blk] of blocks) {
-            if (!blk || !blk.instructions) continue;
-            for (let ii = 0; ii < blk.instructions.length; ii++) {
-              const ins = blk.instructions[ii];
-              if (ins === d) { phiBlockId = bid; break; }
-              if (ins.op !== OP.PHI) break;
-            }
-            if (phiBlockId != null) break;
-          }
-        }
+        const phiBlockId = dBlockId;
         if (phiBlockId != null) {
           let stepped = false;
           for (let idx = 0; idx < 2; idx++) {
@@ -379,9 +479,10 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   } else if (curTaken && curVal && curVal.kind !== D.V.BOTTOM && extractStrictNumRange(curVal)) {
     state = propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx, db, curReg, origCurVal || curVal, curVal);
   }
-  // Narrow DISJUNCT / ONE_OF condition register by branch truthiness
-  // (e.g. `RegExp.exec` returning `Array | null`, or boolean flag `OneOf(false, true)`).
-  if (curVal && curVal.kind === D.V.DISJUNCT && Array.isArray(curVal.variants)) {
+  // Narrow DISJUNCT / ONE_OF condition register by branch truthiness when
+  // `sub` suppressed BOTTOM narrowing above (`narrowValByTruthiness` already
+  // performed the exact narrowing for `!sub`).
+  if (sub && curVal && curVal.kind === D.V.DISJUNCT && Array.isArray(curVal.variants)) {
     const kept = [];
     for (let i = 0; i < curVal.variants.length; i++) {
       const v = curVal.variants[i];
@@ -394,7 +495,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       state = D.refineReg(state, curReg, narrowed);
       state = refineClosureCellIfRead(state, defs, curReg, narrowed);
     }
-  } else if (curVal && curVal.kind === D.V.ONE_OF && Array.isArray(curVal.values)) {
+  } else if (sub && curVal && curVal.kind === D.V.ONE_OF && Array.isArray(curVal.values)) {
     const kept = [];
     for (let i = 0; i < curVal.values.length; i++) {
       const v = curVal.values[i];
@@ -422,75 +523,6 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   }
   const def = defs.get(curReg);
   if (!def) return state;
-
-  function refineOwnFieldPresenceByTruthiness(curState, objVal, propName, branchTaken) {
-    if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !curState.heap) return curState;
-    if (typeof propName !== 'string') return curState;
-    const cell = D.overlayGetField(curState.heap, objVal.objId, propName);
-    if (!cell || !cell.fields || cell.isDomCell) return curState;
-    if (cell.kind !== 'Array' && cell.kind !== 'Object' && cell.kind !== 'object') return curState;
-    if (cell.proto !== undefined || cell.protos || cell.protoUnknown) return curState;
-    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
-        D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) {
-      return curState;
-    }
-    if (OBJECT_PROTO_KEY_SET.has(propName)) return curState;
-    if (cell.kind === 'Array' && typeof Array.prototype[propName] !== 'undefined') return curState;
-    const objProto = D.overlayGetField(curState.heap, 'builtin:Object.prototype', propName);
-    if (objProto && (D.cellMeta(objProto, 'any') || D.cellMeta(objProto, 'widened') ||
-        D.cellMeta(objProto, 'opaqueSource') || D.cellMeta(objProto, 'computedWrite') ||
-        (objProto.fields && Object.prototype.hasOwnProperty.call(objProto.fields, propName)) ||
-        (objProto.getters && Object.prototype.hasOwnProperty.call(objProto.getters, propName)))) {
-      return curState;
-    }
-    if (cell.kind === 'Array') {
-      const arrProto = D.overlayGetField(curState.heap, 'builtin:Array.prototype', propName);
-      if (arrProto && (D.cellMeta(arrProto, 'any') || D.cellMeta(arrProto, 'widened') ||
-          D.cellMeta(arrProto, 'opaqueSource') || D.cellMeta(arrProto, 'computedWrite') ||
-          (arrProto.fields && Object.prototype.hasOwnProperty.call(arrProto.fields, propName)) ||
-          (arrProto.getters && Object.prototype.hasOwnProperty.call(arrProto.getters, propName)))) {
-        return curState;
-      }
-    }
-    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName)) return curState;
-    if (!Object.prototype.hasOwnProperty.call(cell.fields, propName)) return curState;
-    if (!cell.maybeAbsentFields || !cell.maybeAbsentFields.has(propName)) return curState;
-    D.noteAuxMetaRead(curState.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
-    if (cell.isSummary) return curState;
-    const fv = cell.fields[propName];
-    if (branchTaken) {
-      const narrowedFv = narrowValByTruthiness(fv, true);
-      if (narrowedFv && narrowedFv.kind === D.V.BOTTOM) return curState;
-      let nextCell = D.cellWithMap(cell, 'fields', propName, narrowedFv || fv);
-      if (cell.kind === 'Array' && /^(?:0|[1-9]\d*)$/.test(propName)) {
-        const idx = Number(propName);
-        if (idx < 0xffffffff) {
-          const lv = nextCell.fields.length;
-          if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values)) {
-            const keptLens = lv.values.filter(n => typeof n === 'number' && n > idx);
-            if (keptLens.length > 0 && keptLens.length < lv.values.length) {
-              const nextLen = keptLens.length === 1
-                ? D.concrete(keptLens[0], 'number', lv.provenance)
-                : D.oneOf(keptLens, 'number', lv.provenance);
-              nextCell = D.cellWithMap(nextCell, 'fields', 'length', nextLen);
-            }
-          }
-        }
-      }
-      if (cell.denseUpToLength && !nextCell.denseUpToLength) {
-        nextCell = Object.freeze(Object.assign({}, nextCell, { denseUpToLength: true }));
-      }
-      return D.deriveState(curState, {
-        heap: D.overlaySet(curState.heap, objVal.objId, nextCell),
-        denseRel: curState.denseRel,
-      });
-    }
-    if (D.truthiness(fv) === true) {
-      const nextCell = D.cellDeleteMap(cell, 'fields', propName);
-      return D.withHeap(curState, D.overlaySet(curState.heap, objVal.objId, nextCell));
-    }
-    return curState;
-  }
 
   // --- Dictionary truthiness allowlist (`if (OK[k])`) and memoization
   //     exclusion (`if (!cache[k]) cache[k] = ...`): when `cache[k]` is falsy

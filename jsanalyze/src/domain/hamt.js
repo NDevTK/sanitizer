@@ -21,7 +21,6 @@ const TAG_LEAF = 0;
 const TAG_COLLISION = 1;
 const TAG_BRANCH = 2;
 
-const EMPTY_OVERLAY_MAP = new Map();
 const EMPTY_KEY_SET = new Set();
 
 // --- Hashing & bit manipulation -------------------------------------------
@@ -68,23 +67,16 @@ function nodeSize(node) {
 
 /**
  * @typedef {object} Overlay
- * @property {Map<string, *>} own
+ * @property {Map<string, *> | null} own
  * @property {Overlay | null} parent
  * @property {TrieNode | null} _trie
  * @property {number} _ver
  * @property {boolean} _mutable
  */
 
-/**
- * Look up `key` in persistent 32-way HAMT `root` in O(log_32 N) (at most 7 steps).
- * @param {TrieNode | null} root
- * @param {string} key
- * @returns {*}
- */
-function trieGet(root, key) {
+function trieGetHashed(root, key, h) {
   let node = root;
   if (!node) return undefined;
-  const h = hashOverlayKey(key);
   let shift = 0;
   while (node) {
     if (node.tag === TAG_LEAF) {
@@ -105,10 +97,20 @@ function trieGet(root, key) {
   return undefined;
 }
 
-function trieHas(root, key) {
+/**
+ * Look up `key` in persistent 32-way HAMT `root` in O(log_32 N) (at most 7 steps).
+ * @param {TrieNode | null} root
+ * @param {string} key
+ * @returns {*}
+ */
+function trieGet(root, key) {
+  if (!root) return undefined;
+  return trieGetHashed(root, key, hashOverlayKey(key));
+}
+
+function trieHasHashed(root, key, h) {
   let node = root;
   if (!node) return false;
-  const h = hashOverlayKey(key);
   let shift = 0;
   while (node) {
     if (node.tag === TAG_LEAF) return node.key === key;
@@ -125,6 +127,66 @@ function trieHas(root, key) {
     shift += 5;
   }
   return false;
+}
+
+function trieHas(root, key) {
+  if (!root) return false;
+  return trieHasHashed(root, key, hashOverlayKey(key));
+}
+
+// Lockstep lookup of pre-hashed `key` across two persistent HAMTs.
+// Short-circuits immediately (`return false`) the moment `a === b` at any
+// shared subtree or both branches omit `bit`. When the values differ
+// (`va !== vb`), stores `[va, vb]` into caller-supplied `out` and returns true.
+function trieGetDiffPairHashed(rootA, rootB, key, h, out) {
+  if (rootA === rootB) return false;
+  let a = rootA;
+  let b = rootB;
+  let shift = 0;
+  while (a && b) {
+    if (a === b) return false;
+    if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+      const bit = 1 << ((h >>> shift) & 31);
+      const hasA = (a.bitmap & bit) !== 0;
+      const hasB = (b.bitmap & bit) !== 0;
+      if (!hasA && !hasB) return false;
+      if (!hasA) {
+        const vb = trieGetFromNode(b.children[bitIndex(b.bitmap, bit)], key, h, shift + 5);
+        if (vb === undefined) return false;
+        out[0] = undefined;
+        out[1] = vb;
+        return true;
+      }
+      if (!hasB) {
+        const va = trieGetFromNode(a.children[bitIndex(a.bitmap, bit)], key, h, shift + 5);
+        if (va === undefined) return false;
+        out[0] = va;
+        out[1] = undefined;
+        return true;
+      }
+      a = a.children[bitIndex(a.bitmap, bit)];
+      b = b.children[bitIndex(b.bitmap, bit)];
+      shift += 5;
+      continue;
+    }
+    break;
+  }
+  const va = a ? trieGetFromNode(a, key, h, shift) : undefined;
+  const vb = b ? trieGetFromNode(b, key, h, shift) : undefined;
+  if (va === vb) return false;
+  out[0] = va;
+  out[1] = vb;
+  return true;
+}
+
+// Build a pre-hashed `{ keys, hashes }` descriptor for a static key Set/iterable.
+function compileKeyList(keyIterable) {
+  if (!keyIterable) return { keys: [], hashes: new Uint32Array(0) };
+  const keys = Array.isArray(keyIterable) ? keyIterable : Array.from(keyIterable);
+  const len = keys.length;
+  const hashes = new Uint32Array(len);
+  for (let i = 0; i < len; i++) hashes[i] = hashOverlayKey(keys[i]);
+  return { keys, hashes };
 }
 
 function trieSize(root) {
@@ -165,6 +227,9 @@ function splitTwoNodes(existing, newLeaf, startShift) {
   }
   return sub;
 }
+
+// Non-reentrant 2-slot scratch array used by `overlayPruneKeys` lockstep diffs.
+const _pruneDiffPair = [undefined, undefined];
 
 // Fixed-size non-reentrant path buffers for `trieSet` and `trieDelete`
 // (32-bit hash / 5-bit branching => max depth strictly ceil(32 / 5) = 7).
@@ -370,9 +435,11 @@ function trieDelete(root, key) {
         cur = null;
       } else if (oldCh.length === 2) {
         const sole = oldCh[idx === 0 ? 1 : 0];
-        cur = sole.tag !== TAG_BRANCH
-          ? sole
-          : { tag: TAG_BRANCH, bitmap: nextBitmap, children: [sole], size: parent.size - 1 };
+        if (sole.tag !== TAG_BRANCH) {
+          cur = sole;
+        } else {
+          cur = { tag: TAG_BRANCH, bitmap: nextBitmap, children: [sole], size: parent.size - 1 };
+        }
       } else {
         const len = oldCh.length;
         const nextCh = new Array(len - 1);
@@ -409,7 +476,8 @@ function trieSetMany(root, mapOrEntries) {
   }
   const keys = Object.keys(mapOrEntries);
   for (let i = 0; i < keys.length; i++) {
-    cur = trieSet(cur, keys[i], mapOrEntries[keys[i]]);
+    const k = keys[i];
+    cur = trieSet(cur, k, mapOrEntries[k]);
   }
   return cur;
 }
@@ -904,9 +972,43 @@ function trieForEachLeftDiff(rootA, rootB, visitor) {
   }
   const base = _diffTop;
   let top = base;
-  _diffStack[top++] = rootA;
-  _diffStack[top++] = rootB;
-  _diffStack[top++] = 0;
+  if (rootA.tag === TAG_BRANCH && rootB.tag === TAG_BRANCH && rootA.bitmap === rootB.bitmap) {
+    const ca = rootA.children;
+    const cb = rootB.children;
+    for (let i = 0; i < ca.length; i++) {
+      const childA = ca[i];
+      const childB = cb[i];
+      if (childA === childB) continue;
+      if (childA.tag === TAG_LEAF) {
+        if (childB.tag === TAG_LEAF) {
+          if (childA.key === childB.key) {
+            if (childA.val !== childB.val && visitor(childA.key, childA.val, childB.val) === false) return false;
+          } else {
+            if (visitor(childA.key, childA.val, undefined) === false) return false;
+          }
+        } else {
+          const vb = trieGetFromNode(childB, childA.key, childA.hash, 5);
+          if (childA.val !== vb && visitor(childA.key, childA.val, vb) === false) return false;
+        }
+      } else {
+        for (let j = i; j < ca.length; j++) {
+          const ja = ca[j];
+          const jb = cb[j];
+          if (ja !== jb) {
+            _diffStack[top++] = ja;
+            _diffStack[top++] = jb;
+            _diffStack[top++] = 5;
+          }
+        }
+        break;
+      }
+    }
+    if (top === base) return true;
+  } else {
+    _diffStack[top++] = rootA;
+    _diffStack[top++] = rootB;
+    _diffStack[top++] = 0;
+  }
   try {
     while (top > base) {
       const shift = _diffStack[--top];
@@ -1171,11 +1273,11 @@ class Overlay {
   }
 }
 
-const EMPTY_FROZEN_OVERLAY = new Overlay(EMPTY_OVERLAY_MAP, null, null, false, undefined);
+const EMPTY_FROZEN_OVERLAY = new Overlay(null, null, null, false, undefined);
 
 function makeFrozenOverlay(trie, readLog) {
   if (!trie && readLog === undefined) return EMPTY_FROZEN_OVERLAY;
-  return new Overlay(EMPTY_OVERLAY_MAP, null, trie || null, false, readLog);
+  return new Overlay(null, null, trie || null, false, readLog);
 }
 
 function overlayWithReadLog(overlay, readLog) {
@@ -1190,21 +1292,24 @@ function overlayWithoutReadLog(overlay) {
 
 function overlayToTrie(overlay) {
   if (!overlay) return null;
-  if (!overlay.own || overlay.own.size === 0) return overlay._trie;
-  return trieSetMany(overlay._trie, overlay.own);
+  const own = overlay.own;
+  if (!own || own.size === 0) return overlay._trie;
+  return trieSetMany(overlay._trie, own);
 }
 
 function overlayTrieOrNull(overlay) {
   if (!overlay) return null;
-  return (!overlay.own || overlay.own.size === 0) ? (overlay._trie || null) : null;
+  const own = overlay.own;
+  return (!own || own.size === 0) ? (overlay._trie || null) : null;
 }
 
 function freezeOverlay(overlay) {
   if (!overlay) return EMPTY_FROZEN_OVERLAY;
-  if (overlay._trie !== undefined && !overlay._mutable && (!overlay.own || overlay.own.size === 0)) {
+  const own = overlay.own;
+  if (!overlay._mutable && (!own || own.size === 0)) {
     return overlay;
   }
-  if (overlay._mutable && (!overlay.own || overlay.own.size === 0) && overlay.parent && overlay.parent._readLog === overlay._readLog) {
+  if (overlay._mutable && (!own || own.size === 0) && overlay.parent && overlay.parent._readLog === overlay._readLog) {
     return overlay.parent;
   }
   return makeFrozenOverlay(overlayToTrie(overlay), overlay._readLog);
@@ -1221,9 +1326,10 @@ function overlayChild(parent) {
 
 function flushMutableOverlayInPlace(overlay) {
   if (!overlay) return EMPTY_FROZEN_OVERLAY;
-  if (overlay._mutable && overlay.own && overlay.own.size > 0) {
-    overlay._trie = trieSetMany(overlay._trie, overlay.own);
-    overlay.own.clear();
+  const own = overlay.own;
+  if (overlay._mutable && own && own.size > 0) {
+    overlay._trie = trieSetMany(overlay._trie, own);
+    own.clear();
     overlay.parent = makeFrozenOverlay(overlay._trie, overlay._readLog);
   }
   return overlay._mutable
@@ -1234,7 +1340,7 @@ function flushMutableOverlayInPlace(overlay) {
 function overlaySet(overlay, key, value) {
   const baseTrie = overlayToTrie(overlay);
   const nextTrie = trieSet(baseTrie, key, value);
-  if (overlay && overlay._trie !== undefined && !overlay._mutable &&
+  if (overlay && !overlay._mutable &&
       (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
     return overlay;
   }
@@ -1246,7 +1352,7 @@ function overlayDelete(overlay, key) {
   if (overlay._readLog !== undefined) noteFieldWritePoison(overlay, key, null);
   const baseTrie = overlayToTrie(overlay);
   const nextTrie = trieDelete(baseTrie, key);
-  if (overlay._trie !== undefined && !overlay._mutable &&
+  if (!overlay._mutable &&
       (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
     return overlay;
   }
@@ -1257,7 +1363,7 @@ function overlayMergeMap(overlay, map) {
   if (!map || (map instanceof Map && map.size === 0)) return freezeOverlay(overlay);
   const baseTrie = overlayToTrie(overlay);
   const nextTrie = trieSetMany(baseTrie, map);
-  if (overlay && overlay._trie !== undefined && !overlay._mutable &&
+  if (overlay && !overlay._mutable &&
       (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
     return overlay;
   }
@@ -1269,18 +1375,19 @@ function overlayFromMap(map) {
 }
 
 // Prune an overlay to retain only keys present in `keepSet`.
-// Preserves structural HAMT sharing by deleting individual dead keys when
-// dead keys are fewer than kept keys, patching `templateOverlay` (guaranteed
-// to hold only keys in `keepSet`) when supplied, or rebuilding directly from
-// `keepSet` when dead keys outnumber kept keys. Returns the frozen overlay
-// unchanged when no dead keys are present.
-function overlayPruneKeys(overlay, keepSet, templateOverlay) {
+// Preserves structural HAMT sharing by patching `templateOverlay` (guaranteed
+// to hold only keys in `keepSet`) via lockstep diff when supplied, deleting
+// individual dead keys in a single transient batch when dead keys are fewer
+// than kept keys, or rebuilding directly from `keepSet`. Returns the frozen
+// overlay unchanged when no dead keys are present.
+function overlayPruneKeys(overlay, keepSet, templateOverlay, keepHashed) {
   if (!overlay || !keepSet) return overlay;
   const t = overlayToTrie(overlay);
   if (!t) return overlay;
   const curSize = trieSize(t);
   if (curSize === 0) return overlay;
-  if (keepSet.size === 0) {
+  const keepSize = keepHashed ? keepHashed.keys.length : keepSet.size;
+  if (keepSize === 0) {
     return overlay._readLog !== undefined
       ? makeFrozenOverlay(null, overlay._readLog)
       : EMPTY_FROZEN_OVERLAY;
@@ -1291,33 +1398,61 @@ function overlayPruneKeys(overlay, keepSet, templateOverlay) {
   const patchFromTemplate = () => {
     const baseT = overlayToTrie(templateOverlay);
     let next = baseT;
-    for (const k of keepSet) {
-      const v = trieGet(t, k);
-      const tv = trieGet(baseT, k);
-      if (v === tv) continue;
-      next = (v === undefined && !trieHas(t, k)) ? trieDelete(next, k) : trieSet(next, k, v);
+    const pair = _pruneDiffPair;
+    if (keepHashed) {
+      const keys = keepHashed.keys;
+      const hashes = keepHashed.hashes;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const h = hashes[i];
+        if (!trieGetDiffPairHashed(t, baseT, k, h, pair)) continue;
+        const v = pair[0];
+        next = (v === undefined && !trieHasHashed(t, k, h))
+          ? trieDelete(next, k)
+          : trieSet(next, k, v);
+      }
+    } else {
+      for (const k of keepSet) {
+        const h = hashOverlayKey(k);
+        if (!trieGetDiffPairHashed(t, baseT, k, h, pair)) continue;
+        const v = pair[0];
+        next = (v === undefined && !trieHasHashed(t, k, h))
+          ? trieDelete(next, k)
+          : trieSet(next, k, v);
+      }
     }
+    pair[0] = undefined;
+    pair[1] = undefined;
     if (next === baseT && templateOverlay._readLog === overlay._readLog) {
       return templateOverlay;
     }
     return makeFrozenOverlay(next, overlay._readLog);
   };
-  if (curSize > keepSet.size * 2) {
+  if (curSize > keepSize * 2) {
     if (templateOverlay) return patchFromTemplate();
-    let kept = null;
-    for (const k of keepSet) {
-      const v = trieGet(t, k);
-      if (v !== undefined) {
-        if (!kept) kept = new Map();
-        kept.set(k, v);
+    let next = null;
+    if (keepHashed) {
+      const keys = keepHashed.keys;
+      const hashes = keepHashed.hashes;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const h = hashes[i];
+        const v = trieGetHashed(t, k, h);
+        if (v !== undefined) next = trieSet(next, k, v);
+      }
+    } else {
+      for (const k of keepSet) {
+        const h = hashOverlayKey(k);
+        const v = trieGetHashed(t, k, h);
+        if (v !== undefined) next = trieSet(next, k, v);
       }
     }
-    if (!kept) {
+    if (!next) {
       return overlay._readLog !== undefined
         ? makeFrozenOverlay(null, overlay._readLog)
         : EMPTY_FROZEN_OVERLAY;
     }
-    return makeFrozenOverlay(trieSetMany(null, kept), overlay._readLog);
+    return makeFrozenOverlay(next, overlay._readLog);
   }
   let deadKeys = null;
   trieForEach(t, (_v, k) => {
@@ -1335,40 +1470,25 @@ function overlayPruneKeys(overlay, keepSet, templateOverlay) {
   const keptCount = curSize - deadKeys.length;
   if (deadKeys.length < keptCount) {
     let next = t;
-    for (let i = 0; i < deadKeys.length; i++) {
-      next = trieDelete(next, deadKeys[i]);
-    }
+    for (let i = 0; i < deadKeys.length; i++) next = trieDelete(next, deadKeys[i]);
     return makeFrozenOverlay(next, overlay._readLog);
   }
   if (templateOverlay) return patchFromTemplate();
-  const kept = new Map();
+  let next = null;
   trieForEach(t, (v, k) => {
-    if (keepSet.has(k)) kept.set(k, v);
+    if (keepSet.has(k)) next = trieSet(next, k, v);
   });
-  return makeFrozenOverlay(trieSetMany(null, kept), overlay._readLog);
+  return makeFrozenOverlay(next, overlay._readLog);
 }
 
 function overlayGetRaw(overlay, key) {
   if (!overlay) return undefined;
   const own = overlay.own;
-  if (own && own.size > 0) {
+  if (own !== null && own.size > 0) {
     const v = own.get(key);
     if (v !== undefined || own.has(key)) return v;
   }
-  if (overlay._trie !== undefined) {
-    return trieGet(overlay._trie, key);
-  }
-  let o = overlay.parent;
-  while (o) {
-    const oo = o.own;
-    if (oo && oo.size > 0) {
-      const v = oo.get(key);
-      if (v !== undefined || oo.has(key)) return v;
-    }
-    if (o._trie !== undefined) return trieGet(o._trie, key);
-    o = o.parent;
-  }
-  return undefined;
+  return trieGet(overlay._trie, key);
 }
 
 const AUX_META_DOM_SUBTREE = 1;
@@ -1526,24 +1646,11 @@ function overlayGetField(overlay, key, propName) {
     }
   }
   const own = overlay.own;
-  if (own && own.size > 0) {
+  if (own !== null && own.size > 0) {
     const v = own.get(key);
     if (v !== undefined || own.has(key)) return v;
   }
-  if (overlay._trie !== undefined) {
-    return trieGet(overlay._trie, key);
-  }
-  let o = overlay.parent;
-  while (o) {
-    const oo = o.own;
-    if (oo && oo.size > 0) {
-      const v = oo.get(key);
-      if (v !== undefined || oo.has(key)) return v;
-    }
-    if (o._trie !== undefined) return trieGet(o._trie, key);
-    o = o.parent;
-  }
-  return undefined;
+  return trieGet(overlay._trie, key);
 }
 
 function overlayGetStruct(overlay, key) {
@@ -1556,24 +1663,11 @@ function overlayGetStruct(overlay, key) {
     }
   }
   const own = overlay.own;
-  if (own && own.size > 0) {
+  if (own !== null && own.size > 0) {
     const v = own.get(key);
     if (v !== undefined || own.has(key)) return v;
   }
-  if (overlay._trie !== undefined) {
-    return trieGet(overlay._trie, key);
-  }
-  let o = overlay.parent;
-  while (o) {
-    const oo = o.own;
-    if (oo && oo.size > 0) {
-      const v = oo.get(key);
-      if (v !== undefined || oo.has(key)) return v;
-    }
-    if (o._trie !== undefined) return trieGet(o._trie, key);
-    o = o.parent;
-  }
-  return undefined;
+  return trieGet(overlay._trie, key);
 }
 
 function overlayGet(overlay, key) {
@@ -1583,24 +1677,11 @@ function overlayGet(overlay, key) {
     if (overlay._readLog._full) overlay._readLog._full.add(key);
   }
   const own = overlay.own;
-  if (own && own.size > 0) {
+  if (own !== null && own.size > 0) {
     const v = own.get(key);
     if (v !== undefined || own.has(key)) return v;
   }
-  if (overlay._trie !== undefined) {
-    return trieGet(overlay._trie, key);
-  }
-  let o = overlay.parent;
-  while (o) {
-    const oo = o.own;
-    if (oo && oo.size > 0) {
-      const v = oo.get(key);
-      if (v !== undefined || oo.has(key)) return v;
-    }
-    if (o._trie !== undefined) return trieGet(o._trie, key);
-    o = o.parent;
-  }
-  return undefined;
+  return trieGet(overlay._trie, key);
 }
 
 function overlayHas(overlay, key) {
@@ -1609,20 +1690,9 @@ function overlayHas(overlay, key) {
     overlay._readLog.add(key);
     if (overlay._readLog._full) overlay._readLog._full.add(key);
   }
-  if (overlay._trie !== undefined) {
-    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) return true;
-    return trieHas(overlay._trie, key);
-  }
-  let o = overlay;
-  while (o) {
-    if (o._trie !== undefined) {
-      if (o.own && o.own.size > 0 && o.own.has(key)) return true;
-      return trieHas(o._trie, key);
-    }
-    if (o.own && o.own.has(key)) return true;
-    o = o.parent;
-  }
-  return false;
+  const own = overlay.own;
+  if (own !== null && own.size > 0 && own.has(key)) return true;
+  return trieHas(overlay._trie, key);
 }
 
 // Iterate every key->value pair in an overlay, yielding the topmost write
@@ -1630,45 +1700,16 @@ function overlayHas(overlay, key) {
 function* overlayEntries(overlay) {
   if (!overlay) return;
   if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
-  if (overlay._trie !== undefined) {
-    if (!overlay.own || overlay.own.size === 0) {
-      yield* trieEntries(overlay._trie);
-      return;
-    }
-    const seen = new Set();
-    for (const [k, v] of overlay.own) {
-      seen.add(k);
-      yield [k, v];
-    }
-    for (const entry of trieEntries(overlay._trie)) {
-      if (!seen.has(entry[0])) yield entry;
-    }
+  const own = overlay.own;
+  if (own === null || own.size === 0) {
+    yield* trieEntries(overlay._trie);
     return;
   }
-  const seen = new Set();
-  let o = overlay;
-  while (o) {
-    if (o._trie !== undefined) {
-      if (o.own && o.own.size > 0) {
-        for (const [k, v] of o.own) {
-          if (seen.has(k)) continue;
-          seen.add(k);
-          yield [k, v];
-        }
-      }
-      for (const entry of trieEntries(o._trie)) {
-        if (!seen.has(entry[0])) { seen.add(entry[0]); yield entry; }
-      }
-      return;
-    }
-    if (o.own) {
-      for (const [k, v] of o.own) {
-        if (seen.has(k)) continue;
-        seen.add(k);
-        yield [k, v];
-      }
-    }
-    o = o.parent;
+  for (const [k, v] of own) {
+    yield [k, v];
+  }
+  for (const entry of trieEntries(overlay._trie)) {
+    if (!own.has(entry[0])) yield entry;
   }
 }
 
@@ -1681,55 +1722,41 @@ function overlayKeys(overlay) {
 function overlayForEach(overlay, fn) {
   if (!overlay) return;
   if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
-  if (overlay._trie !== undefined) {
-    const own = overlay.own;
-    if (!own || own.size === 0) {
-      trieForEach(overlay._trie, (v, k) => fn(v, k, overlay));
-      return;
-    }
-    for (const [k, v] of own) fn(v, k, overlay);
-    trieForEach(overlay._trie, (v, k) => {
-      if (!own.has(k)) fn(v, k, overlay);
-    });
+  const own = overlay.own;
+  if (own === null || own.size === 0) {
+    trieForEach(overlay._trie, (v, k) => fn(v, k, overlay));
     return;
   }
-  for (const [k, v] of overlayEntries(overlay)) fn(v, k, overlay);
+  for (const [k, v] of own) fn(v, k, overlay);
+  trieForEach(overlay._trie, (v, k) => {
+    if (!own.has(k)) fn(v, k, overlay);
+  });
 }
 
 function overlaySome(overlay, pred) {
   if (!overlay) return false;
   if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
-  if (overlay._trie !== undefined) {
-    const own = overlay.own;
-    if (!own || own.size === 0) {
-      return trieSome(overlay._trie, pred);
-    }
-    for (const [k, v] of own) {
-      if (pred(k, v)) return true;
-    }
-    return trieSome(overlay._trie, (k, v) => !own.has(k) && pred(k, v));
+  const own = overlay.own;
+  if (own === null || own.size === 0) {
+    return trieSome(overlay._trie, pred);
   }
-  for (const [k, v] of overlayEntries(overlay)) {
+  for (const [k, v] of own) {
     if (pred(k, v)) return true;
   }
-  return false;
+  return trieSome(overlay._trie, (k, v) => !own.has(k) && pred(k, v));
 }
 
 function overlaySize(overlay) {
   if (!overlay) return 0;
   if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
-  if (overlay._trie !== undefined) {
-    const base = trieSize(overlay._trie);
-    if (!overlay.own || overlay.own.size === 0) return base;
-    let added = 0;
-    for (const k of overlay.own.keys()) {
-      if (!trieHas(overlay._trie, k)) added++;
-    }
-    return base + added;
+  const base = trieSize(overlay._trie);
+  const own = overlay.own;
+  if (own === null || own.size === 0) return base;
+  let added = 0;
+  for (const k of own.keys()) {
+    if (!trieHas(overlay._trie, k)) added++;
   }
-  let n = 0;
-  for (const _ of overlayEntries(overlay)) n++;
-  return n;
+  return base + added;
 }
 
 // Collapse an overlay into a single flat Map.
@@ -1898,7 +1925,11 @@ function overlayMatchingDiffKeys(baseOverlay, curOverlay, valPredicate, nodeCach
 }
 
 module.exports = {
+  hashOverlayKey,
+  compileKeyList,
   trieGet,
+  trieGetHashed,
+  trieGetDiffPairHashed,
   trieSize,
   trieForEachDiff,
   trieForEachLeftDiff,

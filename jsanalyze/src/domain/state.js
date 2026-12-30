@@ -6,7 +6,8 @@
 'use strict';
 
 const {
-  trieGet,
+  hashOverlayKey,
+  trieGetDiffPairHashed,
   trieSize,
   trieForEachLeftDiff,
   overlayEmpty,
@@ -14,7 +15,6 @@ const {
   overlayChild,
   flushMutableOverlayInPlace,
   overlayToTrie,
-  overlayGet,
   overlayGetRaw,
   overlayWithReadLog,
   overlayWithoutReadLog,
@@ -278,10 +278,12 @@ function withHeap(state, newHeap) {
 }
 
 function withPath(state, newPath) {
+  const np = newPath || null;
+  if (state._frozen && (state.path || null) === np) return state;
   return new State(
     overlayFreeze(state.regs),
     overlayFreeze(state.heap),
-    newPath || null,
+    np,
     state.effects || EMPTY_EFFECTS,
     state.assumptionIds,
     state.callStack,
@@ -1167,6 +1169,13 @@ function setReg(state, register, value) {
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
+  const nextDyn = invalidateDynIdxForReg(state.dynIdx, register);
+  const nextDr = invalidateDenseRelForReg(state.denseRel, register);
+  const nextHasRef = !!(state._hasRefProps || (value && value.refinedProps));
+  if (newRegs === state.regs && nextDyn === (state.dynIdx || null) &&
+      nextDr === (state.denseRel || null) && nextHasRef === !!state._hasRefProps) {
+    return state;
+  }
   return new State(
     newRegs,
     state.heap,
@@ -1176,9 +1185,9 @@ function setReg(state, register, value) {
     state.callStack,
     state.throws || EMPTY_THROWS,
     state.mutationEpoch || null,
-    invalidateDynIdxForReg(state.dynIdx, register),
-    invalidateDenseRelForReg(state.denseRel, register),
-    !!(state._hasRefProps || (value && value.refinedProps)),
+    nextDyn,
+    nextDr,
+    nextHasRef,
     true,
     undefined
   );
@@ -1245,6 +1254,10 @@ function refineReg(state, register, value) {
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
+  const nextHasRef = !!(state._hasRefProps || (value && value.refinedProps));
+  if (newRegs === state.regs && nextDr === (state.denseRel || null) && nextHasRef === !!state._hasRefProps) {
+    return state;
+  }
   return new State(
     newRegs,
     state.heap,
@@ -1256,7 +1269,7 @@ function refineReg(state, register, value) {
     state.mutationEpoch || null,
     state.dynIdx || null,
     nextDr,
-    !!(state._hasRefProps || (value && value.refinedProps)),
+    nextHasRef,
     true,
     undefined
   );
@@ -1264,7 +1277,7 @@ function refineReg(state, register, value) {
 
 function getReg(state, register) {
   if (!register) return bottom();
-  return overlayGet(state.regs, register) || bottom();
+  return overlayGetRaw(state.regs, register) || bottom();
 }
 
 // --- First-class exception & mutation-epoch state fields ------------------
@@ -1708,11 +1721,14 @@ function throwsLeq(a, b, db) {
   return true;
 }
 
+const _joinDiffPair = [undefined, undefined];
+
 function joinStatesCore(a, b, combine, opts) {
   const isWidening = combine === widen;
   const db = (opts && (opts.typeDB || opts.db)) || null;
 
   const liveRegs = opts && opts.liveRegs ? opts.liveRegs : null;
+  const liveRegsHashed = opts && opts.liveRegsHashed ? opts.liveRegsHashed : null;
   const thresholdsByReg = (isWidening && opts && opts.thresholdsByReg) ? opts.thresholdsByReg : null;
   let newRegs = overlayFreeze(a.regs);
   if (a.regs !== b.regs) {
@@ -1735,10 +1751,15 @@ function joinStatesCore(a, b, combine, opts) {
             }
             return true;
           });
-        } else {
-          for (const name of liveRegs) {
-            const va = trieGet(ta, name) || bottom();
-            const vb = trieGet(tb, name) || bottom();
+        } else if (liveRegsHashed) {
+          const keys = liveRegsHashed.keys;
+          const hashes = liveRegsHashed.hashes;
+          const pair = _joinDiffPair;
+          for (let i = 0; i < keys.length; i++) {
+            const name = keys[i];
+            if (!trieGetDiffPairHashed(ta, tb, name, hashes[i], pair)) continue;
+            const va = pair[0] || bottom();
+            const vb = pair[1] || bottom();
             if (va === vb) continue;
             const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
             const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
@@ -1747,6 +1768,24 @@ function joinStatesCore(a, b, combine, opts) {
               newRegsOwn.set(name, joined);
             }
           }
+          pair[0] = undefined;
+          pair[1] = undefined;
+        } else {
+          const pair = _joinDiffPair;
+          for (const name of liveRegs) {
+            if (!trieGetDiffPairHashed(ta, tb, name, hashOverlayKey(name), pair)) continue;
+            const va = pair[0] || bottom();
+            const vb = pair[1] || bottom();
+            if (va === vb) continue;
+            const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+            const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
+            if (joined !== va) {
+              if (!newRegsOwn) newRegsOwn = new Map();
+              newRegsOwn.set(name, joined);
+            }
+          }
+          pair[0] = undefined;
+          pair[1] = undefined;
         }
       }
     } else {
@@ -1774,8 +1813,8 @@ function joinStatesCore(a, b, combine, opts) {
   if (a.heap !== b.heap) {
     const ha = overlayToTrie(a.heap);
     const hb = overlayToTrie(b.heap);
-    let newHeapOwn = null;
     if (ha !== hb) {
+      let newHeapOwn = null;
       trieForEachLeftDiff(hb, ha, (id, ob, oa) => {
         const joined = !oa ? ob : joinObject(oa, ob, a.path, b.path, opts, combine);
         if (joined !== oa) {
@@ -1784,8 +1823,8 @@ function joinStatesCore(a, b, combine, opts) {
         }
         return true;
       });
+      if (newHeapOwn) newHeap = overlayMergeMap(newHeap, newHeapOwn);
     }
-    if (newHeapOwn) newHeap = overlayMergeMap(newHeap, newHeapOwn);
     if (newHeap._readLog === undefined && b.heap && b.heap._readLog !== undefined) {
       newHeap = overlayWithReadLog(newHeap, b.heap._readLog);
     }
@@ -1859,8 +1898,8 @@ function widenStates(a, b, opts) {
   return joinStatesCore(a, b, widen, opts);
 }
 
-function joinStates(a, b, db, liveRegs) {
-  if (liveRegs) return joinStatesCore(a, b, join, { typeDB: db || null, liveRegs });
+function joinStates(a, b, db, liveRegs, liveRegsHashed) {
+  if (liveRegs) return joinStatesCore(a, b, join, { typeDB: db || null, liveRegs, liveRegsHashed });
   return joinStatesCore(a, b, join, db ? { typeDB: db } : undefined);
 }
 
