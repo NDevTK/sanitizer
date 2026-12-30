@@ -201165,6 +201165,53 @@ function computeBlockLiveIn(fn, defs) {
     return { words, regToIdx, regList, liveBits, notPhiDefBits, edgePhis };
   };
 
+  const entryLiveIdx = lBidToIdx.get(cfg.entry);
+  let rpoPos = null;
+  let rpoOrder = null;
+  let rpoLen = 0;
+  const ensureRpo = () => {
+    if (rpoPos !== null) return;
+    rpoPos = new Int32Array(numLiveBlocks);
+    rpoPos.fill(-1);
+    rpoOrder = new Int32Array(numLiveBlocks);
+    rpoLen = 0;
+    if (entryLiveIdx === undefined) return;
+    const seenDfs = new Uint8Array(numLiveBlocks);
+    const dfsNode = new Int32Array(numLiveBlocks);
+    const dfsChild = new Int32Array(numLiveBlocks);
+    const postBuf = new Int32Array(numLiveBlocks);
+    let postLen = 0;
+    seenDfs[entryLiveIdx] = 1;
+    dfsNode[0] = entryLiveIdx;
+    dfsChild[0] = 0;
+    let sp = 1;
+    while (sp > 0) {
+      const top = sp - 1;
+      const cur = dfsNode[top];
+      const sc = succIndices[cur];
+      const ci = dfsChild[top];
+      if (sc && ci < sc.length) {
+        dfsChild[top] = ci + 1;
+        const nxt = sc[ci];
+        if (!seenDfs[nxt]) {
+          seenDfs[nxt] = 1;
+          dfsNode[sp] = nxt;
+          dfsChild[sp] = 0;
+          sp++;
+        }
+      } else {
+        postBuf[postLen++] = cur;
+        sp--;
+      }
+    }
+    rpoLen = postLen;
+    for (let i = 0; i < postLen; i++) {
+      const b = postBuf[postLen - 1 - i];
+      rpoOrder[i] = b;
+      rpoPos[b] = i;
+    }
+  };
+
   let finalSolved = null;
   if (blockSliceRoots.size > 0) {
     // Pass 1: pure direct liveness (real instruction/terminator uses only) so
@@ -201221,6 +201268,85 @@ function computeBlockLiveIn(fn, defs) {
       return false;
     };
 
+    const phiBlockMap = new Map();
+    for (const [pbid, phis] of blockPhis) {
+      if (!phis) continue;
+      for (let pi = 0; pi < phis.length; pi++) {
+        const phi = phis[pi];
+        if (phi && phi.dest != null) phiBlockMap.set(phi.dest, pbid);
+      }
+    }
+    ensureRpo();
+    const isBackEdgeBid = (predBid, targetBid) => {
+      const pIdx = lBidToIdx.get(predBid);
+      const tIdx = lBidToIdx.get(targetBid);
+      if (pIdx === undefined || tIdx === undefined) return false;
+      const pp = rpoPos[pIdx];
+      const tp = rpoPos[tIdx];
+      return pp !== -1 && tp !== -1 && pp >= tp;
+    };
+    const isConstFalsyOrNonPos = (reg) => {
+      const dd = defs.get(reg);
+      if (!dd || dd.op !== OP.CONST) return false;
+      return !dd.value || (typeof dd.value === 'number' && dd.value <= 0);
+    };
+    // Return the exact incoming entries of `phiInstr` that `refine.js` /
+    // `refine/*.js` can step through:
+    //   1. Same-block PHI (`phiBid === curUseBid` when `allowSameBlock`),
+    //   2. Acyclic 2-incoming short-circuit `&&` / `||` PHI,
+    //   3. Single non-self / single non-const-falsy incoming PHI (`[entry, self]`
+    //      or `cond ? arr.length : 0`).
+    // Arbitrary loop-carried or multi-branch assignment PHIs are never walked by
+    // `refineStep`, so skipping them prevents bloating `_branchPhiRefRegs` with
+    // hundreds of dead loop registers.
+    const getRefinablePhiIncoming = (phiInstr, curUseBid, allowSameBlock) => {
+      const incs = phiInstr && phiInstr.incoming;
+      if (!Array.isArray(incs) || incs.length === 0) return null;
+      const phiBid = phiBlockMap.get(phiInstr.dest);
+      if (allowSameBlock && phiBid === curUseBid) {
+        return incs;
+      }
+      if (incs.length === 2 && phiBid != null &&
+          !isBackEdgeBid(incs[0].pred, phiBid) && !isBackEdgeBid(incs[1].pred, phiBid)) {
+        for (let idx = 0; idx < 2; idx++) {
+          const shortInc = incs[idx];
+          const rhsInc = incs[1 - idx];
+          const predBlk = cfg.blocks.get(shortInc.pred);
+          const pt = predBlk && predBlk.terminator;
+          if (!pt || pt.op !== OP.BRANCH) continue;
+          const lhsReg = pt.cond;
+          const sd = defs.get(shortInc.value);
+          const isConstBool = !!(sd && sd.op === OP.CONST && typeof sd.value === 'boolean');
+          if ((pt.trueTarget === phiBid || pt.falseTarget === phiBid) &&
+              (shortInc.value === lhsReg || isConstBool)) {
+            if (typeof lhsReg === 'string' && lhsReg !== shortInc.value) {
+              return [shortInc, rhsInc, { pred: shortInc.pred, value: lhsReg }];
+            }
+            return incs;
+          }
+          if (lhsReg === shortInc.value && pt.trueTarget === rhsInc.pred) {
+            return incs;
+          }
+        }
+      }
+      let cand = null;
+      let multi = false;
+      for (let i = 0; i < incs.length; i++) {
+        const iv = incs[i] && incs[i].value;
+        if (iv == null || iv === phiInstr.dest || isConstFalsyOrNonPos(iv)) continue;
+        if (cand === null) cand = iv;
+        else if (cand !== iv) { multi = true; break; }
+      }
+      if (!multi && cand !== null) {
+        const filtered = [];
+        for (let i = 0; i < incs.length; i++) {
+          if (incs[i] && incs[i].value === cand) filtered.push(incs[i]);
+        }
+        return filtered.length > 0 ? filtered : null;
+      }
+      return null;
+    };
+
     for (const [bid, sliceRoot] of blockSliceRoots) {
       const bi = lBidToIdx.get(bid);
       const use = bodyUse.get(bid);
@@ -201271,13 +201397,16 @@ function computeBlockLiveIn(fn, defs) {
         const d = defs.get(r);
         if (!d) continue;
         if (d.op === OP.PHI) {
+          const topIncs = getRefinablePhiIncoming(d, bid, true);
+          if (!topIncs) continue;
           let refSet = branchPhiRefRegs.get(bid);
           if (!refSet) { refSet = new Set(); branchPhiRefRegs.set(bid, refSet); }
           const phiVisited = new Set([r]);
-          const phiQueue = [d];
+          const phiQueue = [topIncs];
           while (phiQueue.length > 0) {
-            const curPhi = phiQueue.pop();
-            for (const inc of curPhi.incoming || []) {
+            const curIncs = phiQueue.pop();
+            for (let ci = 0; ci < curIncs.length; ci++) {
+              const inc = curIncs[ci];
               if (inc && inc.pred != null && typeof inc.value === 'string') {
                 let ps = branchPhiPredUses.get(inc.pred);
                 if (!ps) { ps = new Set(); branchPhiPredUses.set(inc.pred, ps); }
@@ -201293,7 +201422,8 @@ function computeBlockLiveIn(fn, defs) {
                   if (pd.op === OP.PHI) {
                     if (!phiVisited.has(pr)) {
                       phiVisited.add(pr);
-                      phiQueue.push(pd);
+                      const subIncs = getRefinablePhiIncoming(pd, bid, false);
+                      if (subIncs) phiQueue.push(subIncs);
                     }
                     continue;
                   }
@@ -201418,151 +201548,219 @@ function computeBlockLiveIn(fn, defs) {
     for (const [bid, pset] of phiDefs) {
       for (const r of pset) defBlockOf.set(r, bid);
     }
-    const numBlocks = cfg.blocks.size;
-    const bidList = new Array(numBlocks);
-    const bidToIdx = new Map();
-    let idxSeq = 0;
-    for (const [bid] of cfg.blocks) {
-      bidList[idxSeq] = bid;
-      bidToIdx.set(bid, idxSeq++);
-    }
-    const succIdx = new Array(numBlocks);
-    const predIdx = new Array(numBlocks);
+    const numBlocks = numLiveBlocks;
     const liveArr = new Array(numBlocks);
     for (let i = 0; i < numBlocks; i++) {
-      const bid = bidList[i];
-      const blk = cfg.blocks.get(bid);
-      liveArr[i] = liveAfterPhis.get(bid) || null;
-      const sc = blk && blk.succs;
-      if (sc && sc.length > 0) {
-        const arr = [];
-        for (let j = 0; j < sc.length; j++) {
-          const si = bidToIdx.get(sc[j]);
-          if (si !== undefined) arr.push(si);
-        }
-        succIdx[i] = arr;
-      } else {
-        succIdx[i] = null;
-      }
-      const pr = blk && blk.preds;
-      if (pr && pr.length > 0) {
-        const arr = [];
-        for (let j = 0; j < pr.length; j++) {
-          const pi = bidToIdx.get(pr[j]);
-          if (pi !== undefined) arr.push(pi);
-        }
-        predIdx[i] = arr;
-      } else {
-        predIdx[i] = null;
-      }
+      liveArr[i] = liveAfterPhis.get(lBidList[i]) || null;
     }
-    const entryIdx = bidToIdx.get(cfg.entry);
-    const qBuf = new Int32Array(numBlocks);
-    const fwdCache = new Array(numBlocks);
-    const fwdReach = (startIdx) => {
-      let reach = fwdCache[startIdx];
-      if (reach) return reach;
-      reach = new Uint8Array(numBlocks);
-      reach[startIdx] = 1;
-      let qh = 0, qt = 0;
-      qBuf[qt++] = startIdx;
-      while (qh < qt) {
-        const sc = succIdx[qBuf[qh++]];
-        if (!sc) continue;
-        for (let si = 0; si < sc.length; si++) {
-          const nxt = sc[si];
-          if (!reach[nxt]) { reach[nxt] = 1; qBuf[qt++] = nxt; }
+    const entryIdx = entryLiveIdx;
+    ensureRpo();
+    // Cooper-Harvey-Kennedy immediate dominators in O(E) reusing `rpoOrder` / `rpoPos`.
+    const idom = new Int32Array(numBlocks);
+    idom.fill(-1);
+    if (entryIdx !== undefined && rpoLen > 0) {
+      idom[entryIdx] = entryIdx;
+      const intersect = (a, b) => {
+        let f1 = a;
+        let f2 = b;
+        while (f1 !== f2) {
+          while (rpoPos[f1] > rpoPos[f2]) f1 = idom[f1];
+          while (rpoPos[f2] > rpoPos[f1]) f2 = idom[f2];
         }
-      }
-      fwdCache[startIdx] = reach;
-      return reach;
-    };
-    const reachWithoutDefCache = new Array(numBlocks);
-    const doesDom = (defIdx, useIdx) => {
-      if (defIdx === entryIdx || defIdx === useIdx) return true;
-      let without = reachWithoutDefCache[defIdx];
-      if (!without) {
-        without = new Uint8Array(numBlocks);
-        if (entryIdx !== undefined && entryIdx !== defIdx) {
-          without[entryIdx] = 1;
-          let qh = 0, qt = 0;
-          qBuf[qt++] = entryIdx;
-          while (qh < qt) {
-            const sc = succIdx[qBuf[qh++]];
-            if (!sc) continue;
-            for (let si = 0; si < sc.length; si++) {
-              const nxt = sc[si];
-              if (nxt !== defIdx && !without[nxt]) { without[nxt] = 1; qBuf[qt++] = nxt; }
-            }
+        return f1;
+      };
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let ri = 1; ri < rpoLen; ri++) {
+          const b = rpoOrder[ri];
+          const pr = predIndices[b];
+          if (!pr) continue;
+          let newIdom = -1;
+          for (let pi = 0; pi < pr.length; pi++) {
+            const p = pr[pi];
+            if (idom[p] === -1) continue;
+            newIdom = (newIdom === -1) ? p : intersect(p, newIdom);
+          }
+          if (newIdom !== -1 && idom[b] !== newIdom) {
+            idom[b] = newIdom;
+            changed = true;
           }
         }
-        reachWithoutDefCache[defIdx] = without;
       }
-      return !without[useIdx];
+    }
+    const doesDom = (defIdx, useIdx) => {
+      if (defIdx === useIdx) return true;
+      if (rpoPos[useIdx] === -1) return false;
+      if (defIdx === entryIdx) return true;
+      if (rpoPos[defIdx] === -1 || rpoPos[defIdx] > rpoPos[useIdx]) return false;
+      let cur = useIdx;
+      while (cur !== defIdx && cur !== entryIdx && cur !== -1) {
+        const next = idom[cur];
+        if (next === cur) break;
+        cur = next;
+      }
+      return cur === defIdx;
     };
-    const fwdStamp = new Uint32Array(numBlocks);
-    const bwdStamp = new Uint32Array(numBlocks);
-    let curFwdStamp = 0;
-    let curBwdStamp = 0;
+
+    const domRegToIdx = new Map();
+    const domRegList = [];
+    const domRegDefIdx = [];
+    const domSeeds = []; // flat [useIdx, rid]
+    const nonDomGroups = []; // { useIdx, defIdx, regs }
+
     const origEntries = Array.from(branchPhiRefRegs.entries());
     for (let ei = 0; ei < origEntries.length; ei++) {
       const [useBid, refSet] = origEntries[ei];
-      const useIdx = bidToIdx.get(useBid);
-      if (useIdx === undefined) continue;
-      // Group registers by `defIdx` so each (defIdx, useIdx) reachability runs once.
-      const byDef = new Map();
+      const useIdx = lBidToIdx.get(useBid);
+      if (useIdx === undefined || rpoPos[useIdx] === -1) continue;
+      const nonDomByDef = new Map();
       for (const r of refSet) {
         const defBid = defBlockOf.get(r) || cfg.entry;
         if (!defBid || defBid === useBid) continue;
-        const defIdx = bidToIdx.get(defBid);
-        if (defIdx === undefined) continue;
-        let arr = byDef.get(defIdx);
-        if (!arr) { arr = []; byDef.set(defIdx, arr); }
-        arr.push(r);
-      }
-      for (const [defIdx, regs] of byDef) {
-        const doms = doesDom(defIdx, useIdx);
-        // Forward reachability from `defIdx`: for non-dominating defs (e.g.
-        // short-circuit RHS blocks inside a loop), do not expand past `useIdx`
-        // so the temporary never leaks across the enclosing loop back-edge.
-        let reachMask = null;
-        let reachStampVal = 0;
-        if (doms) {
-          reachMask = fwdReach(defIdx);
-          if (!reachMask[useIdx]) continue;
+        const defIdx = lBidToIdx.get(defBid);
+        if (defIdx === undefined || rpoPos[defIdx] === -1) continue;
+        if (doesDom(defIdx, useIdx)) {
+          let rid = domRegToIdx.get(r);
+          if (rid === undefined) {
+            rid = domRegList.length;
+            domRegToIdx.set(r, rid);
+            domRegList.push(r);
+            domRegDefIdx.push(defIdx);
+          }
+          domSeeds.push(useIdx, rid);
         } else {
-          reachStampVal = ++curFwdStamp;
-          fwdStamp[defIdx] = reachStampVal;
-          let qh = 0, qt = 0;
-          qBuf[qt++] = defIdx;
-          while (qh < qt) {
-            const cur = qBuf[qh++];
-            if (cur === useIdx) continue;
-            const sc = succIdx[cur];
-            if (!sc) continue;
-            for (let si = 0; si < sc.length; si++) {
-              const nxt = sc[si];
-              if (fwdStamp[nxt] !== reachStampVal) {
-                fwdStamp[nxt] = reachStampVal;
-                qBuf[qt++] = nxt;
-              }
+          let arr = nonDomByDef.get(defIdx);
+          if (!arr) { arr = []; nonDomByDef.set(defIdx, arr); }
+          arr.push(r);
+        }
+      }
+      for (const [defIdx, regs] of nonDomByDef) {
+        nonDomGroups.push({ useIdx, defIdx, regs });
+      }
+    }
+
+    // Single-pass bitset backward fixpoint for all dominating (defIdx, useIdx) pairs:
+    // every block reached backward from `useIdx` without crossing `defIdx` is
+    // guaranteed dominated by (and forward-reachable from) `defIdx`.
+    if (domRegList.length > 0) {
+      const domWords = (domRegList.length + 31) >>> 5;
+      const domBits = new Int32Array(numBlocks * domWords);
+      const domNotKill = new Int32Array(numBlocks * domWords);
+      domNotKill.fill(-1);
+      for (let rid = 0; rid < domRegList.length; rid++) {
+        const dIdx = domRegDefIdx[rid];
+        domNotKill[dIdx * domWords + (rid >>> 5)] &= ~(1 << (rid & 31));
+      }
+      const wl = new Int32Array(numBlocks);
+      const inWl = new Uint8Array(numBlocks);
+      let wlTop = 0;
+      for (let si = 0; si < domSeeds.length; si += 2) {
+        const uIdx = domSeeds[si];
+        const rid = domSeeds[si + 1];
+        const w = rid >>> 5;
+        const mask = 1 << (rid & 31);
+        const pr = predIndices[uIdx];
+        if (!pr) continue;
+        for (let pi = 0; pi < pr.length; pi++) {
+          const pIdx = pr[pi];
+          if (rpoPos[pIdx] === -1) continue;
+          const pOff = pIdx * domWords + w;
+          if ((domNotKill[pOff] & mask) === 0) continue;
+          const prev = domBits[pOff];
+          const next = prev | mask;
+          if (next !== prev) {
+            domBits[pOff] = next;
+            if (!inWl[pIdx]) { inWl[pIdx] = 1; wl[wlTop++] = pIdx; }
+          }
+        }
+      }
+      while (wlTop > 0) {
+        const bIdx = wl[--wlTop];
+        inWl[bIdx] = 0;
+        const pr = predIndices[bIdx];
+        if (!pr) continue;
+        const bBase = bIdx * domWords;
+        for (let pi = 0; pi < pr.length; pi++) {
+          const pIdx = pr[pi];
+          if (rpoPos[pIdx] === -1) continue;
+          const pBase = pIdx * domWords;
+          let grew = false;
+          for (let w = 0; w < domWords; w++) {
+            const add = domBits[bBase + w] & domNotKill[pBase + w];
+            const prev = domBits[pBase + w];
+            const next = prev | add;
+            if (next !== prev) {
+              domBits[pBase + w] = next;
+              grew = true;
             }
           }
-          if (fwdStamp[useIdx] !== reachStampVal) continue;
+          if (grew && !inWl[pIdx]) {
+            inWl[pIdx] = 1;
+            wl[wlTop++] = pIdx;
+          }
         }
-        // Backward reachability from `useIdx` stopping at `defIdx` (do not
-        // expand `defIdx`'s predecessors, since crossing `defIdx` overwrites
-        // the SSA register; inside a loop where `defIdx` dominates `useIdx`,
-        // this confines propagation strictly to blocks between `defIdx` and
-        // `useIdx` while still preserving loop-invariant outer defs).
+      }
+      for (let bIdx = 0; bIdx < numBlocks; bIdx++) {
+        const bBase = bIdx * domWords;
+        const liveAtBid = liveArr[bIdx];
+        const bid = lBidList[bIdx];
+        let ps = branchPhiRefRegs.get(bid);
+        for (let w = 0; w < domWords; w++) {
+          let bits = domBits[bBase + w];
+          if (bits === 0) continue;
+          const wBase = w << 5;
+          while (bits !== 0) {
+            const lsb = bits & -bits;
+            const r = domRegList[wBase + (31 - Math.clz32(lsb))];
+            if (!liveAtBid || !liveAtBid.has(r)) {
+              if (!ps) { ps = new Set(); branchPhiRefRegs.set(bid, ps); }
+              ps.add(r);
+            }
+            bits ^= lsb;
+          }
+        }
+      }
+    }
+
+    // Bounded forward ∩ backward BFS strictly for non-dominating pairs
+    // (e.g. short-circuit RHS operands inside loops).
+    if (nonDomGroups.length > 0) {
+      const qBuf = new Int32Array(numBlocks);
+      const fwdStamp = new Uint32Array(numBlocks);
+      const bwdStamp = new Uint32Array(numBlocks);
+      let curFwdStamp = 0;
+      let curBwdStamp = 0;
+      for (let gi = 0; gi < nonDomGroups.length; gi++) {
+        const { useIdx, defIdx, regs } = nonDomGroups[gi];
+        const reachStampVal = ++curFwdStamp;
+        fwdStamp[defIdx] = reachStampVal;
+        let qh = 0;
+        let qt = 0;
+        qBuf[qt++] = defIdx;
+        while (qh < qt) {
+          const cur = qBuf[qh++];
+          if (cur === useIdx) continue;
+          const sc = succIndices[cur];
+          if (!sc) continue;
+          for (let si = 0; si < sc.length; si++) {
+            const nxt = sc[si];
+            if (fwdStamp[nxt] !== reachStampVal) {
+              fwdStamp[nxt] = reachStampVal;
+              qBuf[qt++] = nxt;
+            }
+          }
+        }
+        if (fwdStamp[useIdx] !== reachStampVal) continue;
         const bStampVal = ++curBwdStamp;
         bwdStamp[useIdx] = bStampVal;
-        let qh = 0, qt = 0;
+        qh = 0;
+        qt = 0;
         qBuf[qt++] = useIdx;
         while (qh < qt) {
           const cur = qBuf[qh++];
           if (cur === defIdx) continue;
-          const pr = predIdx[cur];
+          const pr = predIndices[cur];
           if (!pr) continue;
           for (let pi = 0; pi < pr.length; pi++) {
             const nxt = pr[pi];
@@ -201574,10 +201772,9 @@ function computeBlockLiveIn(fn, defs) {
         }
         for (let bi = 1; bi < qt; bi++) {
           const bIdx = qBuf[bi];
-          if (bIdx === defIdx) continue;
-          if (reachMask ? !reachMask[bIdx] : (fwdStamp[bIdx] !== reachStampVal)) continue;
+          if (bIdx === defIdx || fwdStamp[bIdx] !== reachStampVal) continue;
           const liveAtBid = liveArr[bIdx];
-          const bid = bidList[bIdx];
+          const bid = lBidList[bIdx];
           let ps = branchPhiRefRegs.get(bid);
           for (let ri = 0; ri < regs.length; ri++) {
             const r = regs[ri];
@@ -202751,27 +202948,120 @@ function computeBlockDynIdxRelevance(fn, defs, universalGuardLoopOfBlock, univer
     }
   }
 
-  const unionKilledSet = (dst, src, killA, killB) => {
-    let grew = false;
-    for (const r of src) {
-      if ((killA && killA.has(r)) || (killB && killB.has(r))) continue;
-      if (!dst.has(r)) {
-        dst.add(r);
-        grew = true;
+  // Flat Int32Array bitset backward fixpoint over all 7 register channels,
+  // 3 property-name channels, and 5 boolean flags (exact semantics of the
+  // killed Set union equations, using word-wide bitwise operations).
+  const regToIdx = new Map();
+  const regList = [];
+  const internReg = (r) => {
+    let id = regToIdx.get(r);
+    if (id === undefined) {
+      id = regList.length;
+      regToIdx.set(r, id);
+      regList.push(r);
+    }
+    return id;
+  };
+  const propToIdx = new Map();
+  const propList = [];
+  const internProp = (p) => {
+    let id = propToIdx.get(p);
+    if (id === undefined) {
+      id = propList.length;
+      propToIdx.set(p, id);
+      propList.push(p);
+    }
+    return id;
+  };
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const rel = rels[bi];
+    for (const r of rel.idxObj.regs) internReg(r);
+    for (const r of rel.idxKey.regs) internReg(r);
+    for (const r of rel.corrKey.regs) internReg(r);
+    for (const r of rel.corrValRegs) internReg(r);
+    for (const r of rel.branchKeyRegs) internReg(r);
+    for (const r of rel.callArgRegs) internReg(r);
+    for (const r of rel.phiSrcRegs) internReg(r);
+    for (const p of rel.idxObj.props) internProp(p);
+    for (const p of rel.idxKey.props) internProp(p);
+    for (const p of rel.corrKey.props) internProp(p);
+  }
+
+  const regWords = (regList.length + 31) >>> 5;
+  const propWords = (propList.length + 31) >>> 5;
+  const totalRegWords = numBlocks * regWords;
+  const ch0 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const ch1 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const ch2 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const ch3 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const ch4 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const ch5 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const ch6 = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const notBodyDef = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  const notPhiDef = regWords > 0 ? new Int32Array(totalRegWords) : null;
+  if (regWords > 0) {
+    notBodyDef.fill(-1);
+    notPhiDef.fill(-1);
+  }
+
+  const totalPropWords = numBlocks * propWords;
+  const pr0 = propWords > 0 ? new Int32Array(totalPropWords) : null;
+  const pr1 = propWords > 0 ? new Int32Array(totalPropWords) : null;
+  const pr2 = propWords > 0 ? new Int32Array(totalPropWords) : null;
+  const flags = new Uint8Array(numBlocks);
+
+  const setBitsFromRegSet = (arr, base, set) => {
+    for (const r of set) {
+      const id = regToIdx.get(r);
+      arr[base + (id >>> 5)] |= (1 << (id & 31));
+    }
+  };
+  const setBitsFromPropSet = (arr, base, set) => {
+    for (const p of set) {
+      const id = propToIdx.get(p);
+      arr[base + (id >>> 5)] |= (1 << (id & 31));
+    }
+  };
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const rel = rels[bi];
+    let fl = 0;
+    if (rel.idxObj.mayBeCell) fl |= 1;
+    if (rel.idxKey.mayBeCell) fl |= 2;
+    if (rel.corrKey.mayBeCell) fl |= 4;
+    if (rel.canReachCall) fl |= 8;
+    if (rel.canReachReturn) fl |= 16;
+    flags[bi] = fl;
+    if (regWords > 0) {
+      const rBase = bi * regWords;
+      setBitsFromRegSet(ch0, rBase, rel.idxObj.regs);
+      setBitsFromRegSet(ch1, rBase, rel.idxKey.regs);
+      setBitsFromRegSet(ch2, rBase, rel.corrKey.regs);
+      setBitsFromRegSet(ch3, rBase, rel.corrValRegs);
+      setBitsFromRegSet(ch4, rBase, rel.branchKeyRegs);
+      setBitsFromRegSet(ch5, rBase, rel.callArgRegs);
+      setBitsFromRegSet(ch6, rBase, rel.phiSrcRegs);
+      const bDef = bodyDef[bi];
+      if (bDef) {
+        for (const r of bDef) {
+          const id = regToIdx.get(r);
+          if (id !== undefined) notBodyDef[rBase + (id >>> 5)] &= ~(1 << (id & 31));
+        }
+      }
+      const pDef = phiDef[bi];
+      if (pDef) {
+        for (const r of pDef) {
+          const id = regToIdx.get(r);
+          if (id !== undefined) notPhiDef[rBase + (id >>> 5)] &= ~(1 << (id & 31));
+        }
       }
     }
-    return grew;
-  };
-  const unionProps = (dst, src) => {
-    let grew = false;
-    for (const p of src) {
-      if (!dst.has(p)) {
-        dst.add(p);
-        grew = true;
-      }
+    if (propWords > 0) {
+      const pBase = bi * propWords;
+      setBitsFromPropSet(pr0, pBase, rel.idxObj.props);
+      setBitsFromPropSet(pr1, pBase, rel.idxKey.props);
+      setBitsFromPropSet(pr2, pBase, rel.corrKey.props);
     }
-    return grew;
-  };
+  }
 
   const wl = new Int32Array(numBlocks);
   const inWl = new Uint8Array(numBlocks);
@@ -202785,30 +203075,56 @@ function computeBlockDynIdxRelevance(fn, defs, universalGuardLoopOfBlock, univer
     inWl[bi] = 0;
     const sc = succIdx[bi];
     if (!sc) continue;
-    const dst = rels[bi];
-    const bDef = bodyDef[bi];
+    const rBase = bi * regWords;
+    const pBase = bi * propWords;
+    let curFlags = flags[bi];
     let grew = false;
     for (let si = 0; si < sc.length; si++) {
       const sIdx = sc[si];
-      const src = rels[sIdx];
-      const sPhiDef = phiDef[sIdx];
-      if (unionKilledSet(dst.idxObj.regs, src.idxObj.regs, sPhiDef, bDef)) grew = true;
-      if (unionProps(dst.idxObj.props, src.idxObj.props)) grew = true;
-      if (src.idxObj.mayBeCell && !dst.idxObj.mayBeCell) { dst.idxObj.mayBeCell = true; grew = true; }
-      if (unionKilledSet(dst.idxKey.regs, src.idxKey.regs, sPhiDef, bDef)) grew = true;
-      if (unionProps(dst.idxKey.props, src.idxKey.props)) grew = true;
-      if (src.idxKey.mayBeCell && !dst.idxKey.mayBeCell) { dst.idxKey.mayBeCell = true; grew = true; }
-      if (unionKilledSet(dst.corrKey.regs, src.corrKey.regs, sPhiDef, bDef)) grew = true;
-      if (unionProps(dst.corrKey.props, src.corrKey.props)) grew = true;
-      if (src.corrKey.mayBeCell && !dst.corrKey.mayBeCell) { dst.corrKey.mayBeCell = true; grew = true; }
-      if (unionKilledSet(dst.corrValRegs, src.corrValRegs, sPhiDef, bDef)) grew = true;
-      if (unionKilledSet(dst.branchKeyRegs, src.branchKeyRegs, sPhiDef, bDef)) grew = true;
-      if (unionKilledSet(dst.callArgRegs, src.callArgRegs, sPhiDef, bDef)) grew = true;
-      if (unionKilledSet(dst.phiSrcRegs, src.phiSrcRegs, sPhiDef, bDef)) grew = true;
-      if (src.canReachCall && !dst.canReachCall) { dst.canReachCall = true; grew = true; }
-      if (src.canReachReturn && !dst.canReachReturn) { dst.canReachReturn = true; grew = true; }
+      const nextFlags = curFlags | flags[sIdx];
+      if (nextFlags !== curFlags) {
+        curFlags = nextFlags;
+        grew = true;
+      }
+      if (regWords > 0) {
+        const srBase = sIdx * regWords;
+        for (let w = 0; w < regWords; w++) {
+          const bOff = rBase + w;
+          const sOff = srBase + w;
+          const allow = notPhiDef[sOff] & notBodyDef[bOff];
+          if (allow === 0) continue;
+          let prev = ch0[bOff]; let next = prev | (ch0[sOff] & allow);
+          if (next !== prev) { ch0[bOff] = next; grew = true; }
+          prev = ch1[bOff]; next = prev | (ch1[sOff] & allow);
+          if (next !== prev) { ch1[bOff] = next; grew = true; }
+          prev = ch2[bOff]; next = prev | (ch2[sOff] & allow);
+          if (next !== prev) { ch2[bOff] = next; grew = true; }
+          prev = ch3[bOff]; next = prev | (ch3[sOff] & allow);
+          if (next !== prev) { ch3[bOff] = next; grew = true; }
+          prev = ch4[bOff]; next = prev | (ch4[sOff] & allow);
+          if (next !== prev) { ch4[bOff] = next; grew = true; }
+          prev = ch5[bOff]; next = prev | (ch5[sOff] & allow);
+          if (next !== prev) { ch5[bOff] = next; grew = true; }
+          prev = ch6[bOff]; next = prev | (ch6[sOff] & allow);
+          if (next !== prev) { ch6[bOff] = next; grew = true; }
+        }
+      }
+      if (propWords > 0) {
+        const spBase = sIdx * propWords;
+        for (let w = 0; w < propWords; w++) {
+          const bOff = pBase + w;
+          const sOff = spBase + w;
+          let prev = pr0[bOff]; let next = prev | pr0[sOff];
+          if (next !== prev) { pr0[bOff] = next; grew = true; }
+          prev = pr1[bOff]; next = prev | pr1[sOff];
+          if (next !== prev) { pr1[bOff] = next; grew = true; }
+          prev = pr2[bOff]; next = prev | pr2[sOff];
+          if (next !== prev) { pr2[bOff] = next; grew = true; }
+        }
+      }
     }
     if (grew) {
+      flags[bi] = curFlags;
       const pr = predIdx[bi];
       if (pr) {
         for (let pi = 0; pi < pr.length; pi++) {
@@ -202822,9 +203138,44 @@ function computeBlockDynIdxRelevance(fn, defs, universalGuardLoopOfBlock, univer
     }
   }
 
+  const decodeBitsIntoSet = (arr, base, wordCount, list, targetSet) => {
+    for (let w = 0; w < wordCount; w++) {
+      let bits = arr[base + w];
+      if (bits === 0) continue;
+      const wBase = w << 5;
+      while (bits !== 0) {
+        const lsb = bits & -bits;
+        targetSet.add(list[wBase + (31 - Math.clz32(lsb))]);
+        bits ^= lsb;
+      }
+    }
+  };
   const out = new Map();
   for (let bi = 0; bi < numBlocks; bi++) {
-    out.set(bidList[bi], rels[bi]);
+    const rel = rels[bi];
+    const fl = flags[bi];
+    rel.idxObj.mayBeCell = (fl & 1) !== 0;
+    rel.idxKey.mayBeCell = (fl & 2) !== 0;
+    rel.corrKey.mayBeCell = (fl & 4) !== 0;
+    rel.canReachCall = (fl & 8) !== 0;
+    rel.canReachReturn = (fl & 16) !== 0;
+    if (regWords > 0) {
+      const rBase = bi * regWords;
+      decodeBitsIntoSet(ch0, rBase, regWords, regList, rel.idxObj.regs);
+      decodeBitsIntoSet(ch1, rBase, regWords, regList, rel.idxKey.regs);
+      decodeBitsIntoSet(ch2, rBase, regWords, regList, rel.corrKey.regs);
+      decodeBitsIntoSet(ch3, rBase, regWords, regList, rel.corrValRegs);
+      decodeBitsIntoSet(ch4, rBase, regWords, regList, rel.branchKeyRegs);
+      decodeBitsIntoSet(ch5, rBase, regWords, regList, rel.callArgRegs);
+      decodeBitsIntoSet(ch6, rBase, regWords, regList, rel.phiSrcRegs);
+    }
+    if (propWords > 0) {
+      const pBase = bi * propWords;
+      decodeBitsIntoSet(pr0, pBase, propWords, propList, rel.idxObj.props);
+      decodeBitsIntoSet(pr1, pBase, propWords, propList, rel.idxKey.props);
+      decodeBitsIntoSet(pr2, pBase, propWords, propList, rel.corrKey.props);
+    }
+    out.set(bidList[bi], rel);
   }
   fn._dynBlockRelevance = out;
   return out;

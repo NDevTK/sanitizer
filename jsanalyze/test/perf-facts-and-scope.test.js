@@ -174,6 +174,100 @@ const tests = [
         'deadCode must not mark called function live as unreachable');
     },
   },
+  {
+    name: 'liveness refinable-PHI filtering and bitset dyn-relevance stay compact while preserving nested short-circuit refinement',
+    async fn() {
+      const { buildModule } = require('../src/ir.js');
+      const { buildDefs, computeBlockLiveIn, computeBlockDynIdxRelevance } = require('../src/worklist/liveness.js');
+
+      // 1. Loop-heavy tokenizer with many loop-carried/multi-branch assignment PHIs
+      //    must NOT dump unrelated dead loop temporaries into `_branchPhiRefRegs`.
+      const loopSrc = `
+        function scan(src) {
+          let i = 0, n = src.length, state = 0, depth = 0, out = '';
+          while (i < n) {
+            const ch = src[i];
+            if (state === 0) {
+              if (ch === '{') { depth++; state = 1; }
+              else if (ch === '[') { depth += 2; state = 2; }
+              else if (ch === '"') { state = 3; }
+              else { out += ch; }
+            } else if (state === 1) {
+              if (ch === '}') { depth--; state = depth === 0 ? 0 : 1; }
+              else if (ch === ',') { out += ';'; }
+            } else if (state === 2) {
+              if (ch === ']') { depth -= 2; state = depth <= 0 ? 0 : 2; }
+            } else {
+              if (ch === '"') { state = 0; }
+            }
+            if (state === 0 && depth === 0 && (ch === 'a' || ch === 'b')) {
+              out += '!';
+            }
+            i++;
+          }
+          return out;
+        }
+      `;
+      const mod = buildModule(loopSrc, 'loop-scan.js');
+      const scanFn = mod.functions.find(f => f.name === 'scan');
+      const defs = buildDefs(scanFn);
+      const live = computeBlockLiveIn(scanFn, defs);
+      let maxB = 0;
+      if (scanFn._branchPhiRefRegs) {
+        for (const s of scanFn._branchPhiRefRegs.values()) {
+          if (s.size > maxB) maxB = s.size;
+        }
+      }
+      assert(maxB <= 16, 'loop-carried assignment PHIs must not bloat _branchPhiRefRegs, got maxB=' + maxB);
+      assert(live.size === scanFn.cfg.blocks.size, 'liveAfterPhis must cover all CFG blocks');
+
+      // Bitset computeBlockDynIdxRelevance must propagate idxObj/idxKey (respecting
+      // PHI kills at loop headers) and reachability flags to entry.
+      const rel = computeBlockDynIdxRelevance(scanFn, defs);
+      const entryRel = rel.get(scanFn.cfg.entry);
+      assert(entryRel && entryRel.canReachReturn, 'entry must reach return');
+      assert(entryRel.idxObj.regs.size >= 1, 'entry must see downstream GET_INDEX object parameter');
+      let anyBlockHasIdxKey = false;
+      for (const r of rel.values()) {
+        if (r.idxKey.regs.size >= 1) { anyBlockHasIdxKey = true; break; }
+      }
+      assert(anyBlockHasIdxKey, 'loop blocks must carry GET_INDEX key register before PHI kill');
+      const directMod = buildModule('function lookup(o, k) { if (k) return o[k]; return null; }', 'lookup.js');
+      const lookupFn = directMod.functions.find(f => f.name === 'lookup');
+      const lookupRel = computeBlockDynIdxRelevance(lookupFn, buildDefs(lookupFn));
+      const lookupEntry = lookupRel.get(lookupFn.cfg.entry);
+      assert(lookupEntry && lookupEntry.idxObj.regs.size >= 1 && lookupEntry.idxKey.regs.size >= 1,
+        'entry must see non-PHI parameter GET_INDEX object and key registers');
+
+      // 2. Nested short-circuit predicate `a && b && (c || d)` must still refine
+      //    soundly without unsoundly refuting reachable branches or missing taint.
+      const rNested = await api.analyze(`
+        function gate(a, b, c, d, payload) {
+          if (a && b && (c === 'ok' || d === 'allow')) {
+            document.body.innerHTML = payload;
+          }
+        }
+        const h = location.hash.slice(1);
+        const mode = location.search === '?x' ? 'ok' : 'no';
+        gate(true, true, mode, 'deny', h);
+        gate(false, true, 'ok', 'allow', h);
+      `, { z3: false });
+      assertEqual(rNested.taintFlows.length, 1, 'nested short-circuit predicate must preserve reachable taint flow');
+
+      // 3. Impossible nested short-circuit must still refute cleanly (0 FP).
+      const rRefute = await api.analyze(`
+        function safeGate(x, payload) {
+          if (x && typeof x === 'string' && (x === 'a' || x === 'b')) {
+            if (x === 'c') {
+              document.body.innerHTML = payload;
+            }
+          }
+        }
+        safeGate(location.hash.slice(1), location.hash.slice(1));
+      `, { z3: false });
+      assertEqual(rRefute.taintFlows.length, 0, 'nested short-circuit refinement must refute contradictory inner branch');
+    },
+  },
 ];
 
 module.exports = { tests };
