@@ -724,10 +724,22 @@ function createConstruct(deps) {
       if (ctx && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) return true;
       if (ctx && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) return true;
       const seen = new Set();
-      if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore &&
-          ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
-        for (const evVal of ctx.events.dispatchedEvents.values()) {
-          if (valueMentionsObjId(evVal, workObjId, seen)) return true;
+      if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore) {
+        if (ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
+          for (const evVal of ctx.events.dispatchedEvents.values()) {
+            if (valueMentionsObjId(evVal, workObjId, seen)) return true;
+          }
+        }
+        if (ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+          for (const em of ctx.events.emittedEventArgs.values()) {
+            if (!em) continue;
+            if (em.thisValue && valueMentionsObjId(em.thisValue, workObjId, seen)) return true;
+            if (Array.isArray(em.args)) {
+              for (let ei = 0; ei < em.args.length; ei++) {
+                if (valueMentionsObjId(em.args[ei], workObjId, seen)) return true;
+              }
+            }
+          }
         }
       }
       if (ctx && ((ctx.epochs && ctx.epochs.channelMsg) || 0) !== channelMsgBefore &&

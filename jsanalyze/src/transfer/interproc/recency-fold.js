@@ -339,6 +339,16 @@ function collectLeakedRecencyIds(ctx, res, recencyAllocs, snap) {
     if (dispEv && dispEv.size > 0) {
       for (const evVal of dispEv.values()) testVal(evVal);
     }
+    const emEv = ctx.events.emittedEventArgs;
+    if (emEv && emEv.size > 0) {
+      for (const em of emEv.values()) {
+        if (!em) continue;
+        if (em.thisValue) testVal(em.thisValue);
+        if (Array.isArray(em.args)) {
+          for (let ei = 0; ei < em.args.length; ei++) testVal(em.args[ei]);
+        }
+      }
+    }
     const chanMsgs = ctx.events.channelMessages;
     if (chanMsgs && chanMsgs.size > 0) {
       for (const msgList of chanMsgs.values()) {
@@ -1380,6 +1390,18 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
     if (dispEv && dispEv.size > 0) {
       for (const evVal of dispEv.values()) {
         if (valueMentionsObjId(evVal, recentId, seen)) return null;
+      }
+    }
+    const emEv = ctx.events.emittedEventArgs;
+    if (emEv && emEv.size > 0) {
+      for (const em of emEv.values()) {
+        if (!em) continue;
+        if (em.thisValue && valueMentionsObjId(em.thisValue, recentId, seen)) return null;
+        if (Array.isArray(em.args)) {
+          for (let ei = 0; ei < em.args.length; ei++) {
+            if (valueMentionsObjId(em.args[ei], recentId, seen)) return null;
+          }
+        }
       }
     }
     const chanMsgs = ctx.events.channelMessages;

@@ -79516,6 +79516,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     channelFired: new Set(),
     customEventListeners: new Map(),
     dispatchedEvents: new Map(),
+    emittedEventArgs: new Map(),
     dispatchedFired: new Set(),
   });
 
@@ -92784,7 +92785,58 @@ function createBuiltins(deps) {
     return _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
   }
 
-  function runVariantHandler(idx, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+  function isNodeEventEmitterMethod(ctx, state, tv, callee) {
+    const db = ctx && ctx.typeDB;
+    if (!db || !db.types || !db.types.NodeEventEmitter) return false;
+    const isEmitterType = (tn) => {
+      let cur = tn;
+      const visited = new Set();
+      while (typeof cur === 'string' && cur && !visited.has(cur)) {
+        if (cur === 'NodeEventEmitter') return true;
+        visited.add(cur);
+        const td = db.types[cur];
+        cur = td ? td.extends : null;
+      }
+      return false;
+    };
+    if (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType &&
+        isEmitterType(callee.ownerType)) {
+      return true;
+    }
+    if (tv && tv.typeName && isEmitterType(tv.typeName)) {
+      return true;
+    }
+    if (tv && tv.kind === D.V.OBJECT && tv.objId && state && state.heap) {
+      const seen = new Set();
+      const stack = [tv.objId];
+      while (stack.length > 0) {
+        const curId = stack.pop();
+        if (!curId || seen.has(curId)) continue;
+        seen.add(curId);
+        if (curId.startsWith('builtin:') && curId.endsWith('.prototype') &&
+            isEmitterType(curId.slice('builtin:'.length, -'.prototype'.length))) {
+          return true;
+        }
+        const c = D.overlayGetStruct(state.heap, curId);
+        if (!c) continue;
+        if (c.builtinBase && isEmitterType(c.builtinBase)) return true;
+        if (c.typeName && isEmitterType(c.typeName)) return true;
+        const po = D.cellMeta(c, 'protoOpaque');
+        if (po) {
+          for (const pv of D.disjunctVariants(po)) {
+            if (pv && pv.typeName && isEmitterType(pv.typeName)) return true;
+          }
+        }
+        const protos = D.cellProtos(c);
+        for (let i = 0; i < protos.length; i++) {
+          if (typeof protos[i] === 'string' && !seen.has(protos[i])) stack.push(protos[i]);
+        }
+      }
+    }
+    return false;
+  }
+
+  function runVariantHandler(idx, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee) {
     switch (idx) {
       case 0:
         if (m === 'call' || m === 'apply' || m === 'bind' || PROMISE_METHODS.has(m)) {
@@ -92811,7 +92863,9 @@ function createBuiltins(deps) {
         }
         return null;
       case 5:
-        if (m === 'dispatchEvent' || (m === 'postMessage' && tv.kind === D.V.OBJECT && tv.objId)) {
+        if (m === 'dispatchEvent' ||
+            (m === 'emit' && isNodeEventEmitterMethod(ctx, state, tv, callee)) ||
+            (m === 'postMessage' && tv.kind === D.V.OBJECT && tv.objId)) {
           return _web.handleMessaging(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
         }
         return null;
@@ -92870,11 +92924,11 @@ function createBuiltins(deps) {
     }
   }
 
-  async function resumeBuiltinHandlers(startIdx, firstPromise, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+  async function resumeBuiltinHandlers(startIdx, firstPromise, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee) {
     const firstRes = await firstPromise;
     if (firstRes) return firstRes;
     for (let i = startIdx + 1; i < 14; i++) {
-      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee);
       if (!raw) continue;
       const res = typeof raw.then === 'function' ? await raw : raw;
       if (res) return res;
@@ -92882,15 +92936,15 @@ function createBuiltins(deps) {
     return null;
   }
 
-  function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak) {
+  function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak, callee) {
     const m = instr.methodName;
     if (!m || !tv || tv.kind === D.V.BOTTOM) return null;
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     for (let i = 0; i < 14; i++) {
-      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee);
       if (!raw) continue;
       if (typeof raw.then === 'function') {
-        return resumeBuiltinHandlers(i, raw, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+        return resumeBuiltinHandlers(i, raw, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee);
       }
       return raw;
     }
@@ -93055,7 +93109,7 @@ function createBuiltins(deps) {
       if (isFunctionProtoInvoke && isDefinitelyNotCallable(ctx, state, { methodName: null }, variants[0], null)) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
-      const singleRaw = applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
+      const singleRaw = applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false, callee);
       if (singleRaw) {
         if (typeof singleRaw.then === 'function') {
           return finishSingleVariantBuiltin(singleRaw, ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
@@ -93395,7 +93449,7 @@ function createBuiltins(deps) {
     for (let rvi = 0; rvi < runnableVariants.length; rvi++) {
       const { tv, cachedTvCallee, hasCachedTvCallee } = runnableVariants[rvi];
       ctx.step.instrThrew = false;
-      const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
+      const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true, hasCachedTvCallee ? cachedTvCallee : callee);
       if ((r && r.sliced) || ctx.step.instrSliced) {
         ctx.step.instrThrew = savedInstrThrew;
         ctx.step.instrSliced = true;
@@ -100996,10 +101050,22 @@ function createConstruct(deps) {
       if (ctx && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) return true;
       if (ctx && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) return true;
       const seen = new Set();
-      if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore &&
-          ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
-        for (const evVal of ctx.events.dispatchedEvents.values()) {
-          if (valueMentionsObjId(evVal, workObjId, seen)) return true;
+      if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore) {
+        if (ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
+          for (const evVal of ctx.events.dispatchedEvents.values()) {
+            if (valueMentionsObjId(evVal, workObjId, seen)) return true;
+          }
+        }
+        if (ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+          for (const em of ctx.events.emittedEventArgs.values()) {
+            if (!em) continue;
+            if (em.thisValue && valueMentionsObjId(em.thisValue, workObjId, seen)) return true;
+            if (Array.isArray(em.args)) {
+              for (let ei = 0; ei < em.args.length; ei++) {
+                if (valueMentionsObjId(em.args[ei], workObjId, seen)) return true;
+              }
+            }
+          }
         }
       }
       if (ctx && ((ctx.epochs && ctx.epochs.channelMsg) || 0) !== channelMsgBefore &&
@@ -141116,6 +141182,90 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       return { state, value: D.opaque([], 'Boolean', loc) };
     }
 
+    // --- 4b2b. Node EventEmitter.prototype.emit(eventName, ...args) ---
+    if (m === 'emit' && effectiveArgs.length >= 1) {
+      const nameArg = unwrapPromiseValue(effectiveArgs[0]);
+      const evNames = [];
+      for (const nv of D.disjunctVariants(nameArg)) {
+        if (!nv || nv.kind === D.V.BOTTOM) continue;
+        if (nv.kind === D.V.CONCRETE && typeof nv.value === 'string') {
+          if (evNames.indexOf(nv.value) === -1) evNames.push(nv.value);
+        } else if (nv.kind === D.V.ONE_OF && Array.isArray(nv.values)) {
+          for (let i = 0; i < nv.values.length; i++) {
+            if (typeof nv.values[i] === 'string' && evNames.indexOf(nv.values[i]) === -1) {
+              evNames.push(nv.values[i]);
+            }
+          }
+        }
+      }
+      if (evNames.length > 0) {
+        const emitArgs = effectiveArgs.slice(1);
+        const argsFp = emitArgs.map(a => D.valueFingerprint(a)).join(',');
+        const tvObjId = (tv && tv.kind === D.V.OBJECT && tv.objId) ? tv.objId : null;
+        let thisFp = D.valueFingerprint(tv);
+        if (tvObjId && state && state.heap) {
+          const tc = D.overlayGetStruct(state.heap, tvObjId);
+          if (tc && tc.fields) {
+            const fks = Object.keys(tc.fields);
+            const fParts = [];
+            for (let fi = 0; fi < fks.length && fi < 16; fi++) {
+              const fk = fks[fi];
+              const fv = tc.fields[fk];
+              if (fv && fv.kind !== D.V.BOTTOM) fParts.push(fk + '=' + D.valueFingerprint(fv));
+            }
+            if (fParts.length > 0) thisFp += '{' + fParts.join(';') + '}';
+          }
+        }
+        const evs = ctx.events;
+        for (let ei = 0; ei < evNames.length; ei++) {
+          const evName = evNames[ei];
+          const prevEm = evs.emittedEventArgs.get(evName);
+          if (!prevEm) {
+            evs.emittedEventArgs.set(evName, { args: emitArgs.slice(), thisValue: tv });
+            ctx.epochs.dispatchedEvent++;
+          } else {
+            let changed = false;
+            const maxLen = Math.max(prevEm.args.length, emitArgs.length);
+            for (let ai = 0; ai < maxLen; ai++) {
+              const curA = ai < emitArgs.length ? emitArgs[ai] : D.concrete(undefined, undefined, loc);
+              const oldA = ai < prevEm.args.length ? prevEm.args[ai] : null;
+              const nextA = oldA ? D.join(oldA, curA, ctx.typeDB) : curA;
+              if (!oldA || !D.leq(nextA, oldA, ctx.typeDB)) {
+                prevEm.args[ai] = nextA;
+                changed = true;
+              }
+            }
+            if (tv && (!prevEm.thisValue || !D.leq(tv, prevEm.thisValue, ctx.typeDB))) {
+              prevEm.thisValue = prevEm.thisValue ? D.join(prevEm.thisValue, tv, ctx.typeDB) : tv;
+              changed = true;
+            }
+            if (changed) ctx.epochs.dispatchedEvent++;
+          }
+          if (evs.customEventListeners.has(evName)) {
+            const listeners = evs.customEventListeners.get(evName);
+            for (let li = 0; li < listeners.length; li++) {
+              const item = listeners[li];
+              if (!item || !item.cb || !item.cb.functionId) continue;
+              if (tvObjId && item.targetObjId && item.targetObjId !== tvObjId) continue;
+              if (state.callStack && state.callStack.some(f => f.funcId === item.cb.functionId)) continue;
+              const fireKey = 'emit:' + evName + ':' + (tvObjId || '') + ':' + item.cb.functionId + ':' + argsFp + ':' + thisFp;
+              if (evs.dispatchedFired.has(fireKey)) continue;
+              evs.dispatchedFired.add(fireKey);
+              const cbThis = item.hasBoundThis
+                ? item.thisValue
+                : (tv || item.thisValue || D.concrete(undefined, undefined, loc));
+              const r = await invokeCalleeValue(
+                ctx, state, item.instr || instr, item.cb,
+                cbThis, emitArgs, item.loc || loc
+              );
+              state = r.state;
+            }
+          }
+        }
+      }
+      return { state, value: D.opaque([], 'Boolean', loc) };
+    }
+
     // --- 4b3. MessagePort / BroadcastChannel postMessage(payload) ---
     if (m === 'postMessage' && effectiveArgs.length >= 1 && tv.kind === D.V.OBJECT && tv.objId) {
       const chCell = D.overlayGet(state.heap, tv.objId);
@@ -153198,15 +153348,34 @@ function createCallbackHelpers(deps, hooks) {
             }
             if (eventName) {
               const evs = ctx.events;
+              const targetObjId = (tv && tv.kind === D.V.OBJECT && tv.objId) ? tv.objId : null;
               let list = evs.customEventListeners.get(eventName);
               if (!list) { list = []; evs.customEventListeners.set(eventName, list); }
-              if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
-                list.push({ cb: v, loc, instr, thisValue: callOpts.thisValue || tv || null });
+              if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc && item.targetObjId === targetObjId)) {
+                list.push({
+                  cb: v,
+                  loc,
+                  instr,
+                  thisValue: callOpts.thisValue || tv || null,
+                  hasBoundThis: !!target.hasBoundThis,
+                  targetObjId,
+                });
               }
               if (!cbParamVal && evs.dispatchedEvents.has(eventName)) {
                 cbParamVal = evs.dispatchedEvents.get(eventName);
                 if (!cbParamType && cbParamVal && cbParamVal.typeName) {
                   cbParamType = cbParamVal.typeName;
+                }
+              } else if (!cbParamVal && evs.emittedEventArgs && evs.emittedEventArgs.has(eventName)) {
+                const em = evs.emittedEventArgs.get(eventName);
+                if (em && Array.isArray(em.args) && em.args.length > 0) {
+                  cbParamVal = em.args[0];
+                  if (!cbParamType && cbParamVal && cbParamVal.typeName) {
+                    cbParamType = cbParamVal.typeName;
+                  }
+                  if (!extraCbArgs && em.args.length > 1) {
+                    callOpts.emittedExtraArgs = em.args.slice(1);
+                  }
                 }
               }
             }
@@ -153233,7 +153402,7 @@ function createCallbackHelpers(deps, hooks) {
               }
               if (anyCbOnStack) continue;
             }
-            walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+            walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs || callOpts.emittedExtraArgs || null, false, callOpts);
           }
         }
       }
@@ -156348,11 +156517,24 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
           }
         }
       }
-      if (liveCandDead < candDead.size && (ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore &&
-          ctx.events.dispatchedEvents.size > 0) {
-        for (const evVal of ctx.events.dispatchedEvents.values()) {
-          scanLiveVal(evVal);
-          if (liveCandDead >= candDead.size) break;
+      if (liveCandDead < candDead.size && (ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore) {
+        if (ctx.events.dispatchedEvents.size > 0) {
+          for (const evVal of ctx.events.dispatchedEvents.values()) {
+            scanLiveVal(evVal);
+            if (liveCandDead >= candDead.size) break;
+          }
+        }
+        if (liveCandDead < candDead.size && ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+          for (const em of ctx.events.emittedEventArgs.values()) {
+            if (!em) continue;
+            if (em.thisValue) scanLiveVal(em.thisValue);
+            if (Array.isArray(em.args)) {
+              for (let ei = 0; ei < em.args.length && liveCandDead < candDead.size; ei++) {
+                scanLiveVal(em.args[ei]);
+              }
+            }
+            if (liveCandDead >= candDead.size) break;
+          }
         }
       }
       if (liveCandDead < candDead.size && (ctx.epochs.channelMsg || 0) !== channelMsgBefore &&
@@ -156778,9 +156960,19 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             if (freshEnvSnapshot) {
               for (const sk in freshEnvSnapshot) scanStaticVal(freshEnvSnapshot[sk]);
             }
-            if ((ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore &&
-                ctx.events.dispatchedEvents.size > 0) {
-              for (const evVal of ctx.events.dispatchedEvents.values()) scanStaticVal(evVal);
+            if ((ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore) {
+              if (ctx.events.dispatchedEvents.size > 0) {
+                for (const evVal of ctx.events.dispatchedEvents.values()) scanStaticVal(evVal);
+              }
+              if (ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+                for (const em of ctx.events.emittedEventArgs.values()) {
+                  if (!em) continue;
+                  if (em.thisValue) scanStaticVal(em.thisValue);
+                  if (Array.isArray(em.args)) {
+                    for (let ei = 0; ei < em.args.length; ei++) scanStaticVal(em.args[ei]);
+                  }
+                }
+              }
             }
             if ((ctx.epochs.channelMsg || 0) !== channelMsgBefore &&
                 ctx.events.channelMessages.size > 0) {
@@ -164012,6 +164204,16 @@ function collectLeakedRecencyIds(ctx, res, recencyAllocs, snap) {
     if (dispEv && dispEv.size > 0) {
       for (const evVal of dispEv.values()) testVal(evVal);
     }
+    const emEv = ctx.events.emittedEventArgs;
+    if (emEv && emEv.size > 0) {
+      for (const em of emEv.values()) {
+        if (!em) continue;
+        if (em.thisValue) testVal(em.thisValue);
+        if (Array.isArray(em.args)) {
+          for (let ei = 0; ei < em.args.length; ei++) testVal(em.args[ei]);
+        }
+      }
+    }
     const chanMsgs = ctx.events.channelMessages;
     if (chanMsgs && chanMsgs.size > 0) {
       for (const msgList of chanMsgs.values()) {
@@ -165053,6 +165255,18 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
     if (dispEv && dispEv.size > 0) {
       for (const evVal of dispEv.values()) {
         if (valueMentionsObjId(evVal, recentId, seen)) return null;
+      }
+    }
+    const emEv = ctx.events.emittedEventArgs;
+    if (emEv && emEv.size > 0) {
+      for (const em of emEv.values()) {
+        if (!em) continue;
+        if (em.thisValue && valueMentionsObjId(em.thisValue, recentId, seen)) return null;
+        if (Array.isArray(em.args)) {
+          for (let ei = 0; ei < em.args.length; ei++) {
+            if (valueMentionsObjId(em.args[ei], recentId, seen)) return null;
+          }
+        }
       }
     }
     const chanMsgs = ctx.events.channelMessages;
@@ -187324,17 +187538,9 @@ function createGetProp(deps, hooks) {
           !cell.builtinBase &&
           !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'urlParamsBacked') &&
           (cell.kind === 'Array' || !D.cellMeta(cell, 'any')) &&
-          (!obj.typeName || obj.typeName === 'Object' || (cell.kind === 'Array' && obj.typeName === 'Array')) &&
-          (!cell.typeName || cell.typeName === 'Object' || (cell.kind === 'Array' && cell.typeName === 'Array'));
+          (!obj.typeName || obj.typeName === 'Object' || (cell.kind === 'Array' && obj.typeName === 'Array') || !dbType(db, obj.typeName)) &&
+          (!cell.typeName || cell.typeName === 'Object' || (cell.kind === 'Array' && cell.typeName === 'Array') || !dbType(db, cell.typeName));
         if (isPlainObjOrArr && !(instr._protoVisited && instr._protoVisited.has(obj.objId))) {
-          const STD_BP_TYPE = {
-            'builtin:Object.prototype': 'Object',
-            'builtin:Array.prototype': 'Array',
-            'builtin:Function.prototype': 'Function',
-            'builtin:String.prototype': 'String',
-            'builtin:Number.prototype': 'Number',
-            'builtin:Boolean.prototype': 'Boolean',
-          };
           const visitedSet = instr._protoVisited ? new Set(instr._protoVisited) : new Set();
           visitedSet.add(obj.objId);
           const subInstr = Object.assign({}, instr, { _protoVisited: visitedSet });
@@ -187376,10 +187582,11 @@ function createGetProp(deps, hooks) {
           while (allProtoClosed && pWork.length > 0) {
             const pid = pWork.pop();
             if (pid.startsWith('builtin:')) {
-              if (!hasOwn(STD_BP_TYPE, pid)) { allProtoClosed = false; break; }
+              const bpName = pid.endsWith('.prototype') ? pid.slice('builtin:'.length, -'.prototype'.length) : null;
+              if (!bpName || !dbType(db, bpName)) { allProtoClosed = false; break; }
               if (visitedSet.has(pid)) continue;
               visitedSet.add(pid);
-              const bpRes = propLookupForVariant(ctx, state, D.objectRef(pid, STD_BP_TYPE[pid], loc), subInstr, loc);
+              const bpRes = propLookupForVariant(ctx, state, D.objectRef(pid, bpName, loc), subInstr, loc);
               if (bpRes && bpRes.kind !== D.V.BOTTOM) protoParts.push(bpRes);
               continue;
             }

@@ -4377,6 +4377,59 @@ const CORPUS_CASES = [
       return streamed ? null : 'send 0.19.0 did not reach fs.createReadStream inside sendFile() (vacuous)';
     },
   },
+  // ---------------------------------------------------------------------------
+  // #66: Node Express `serve-static` 1.15.0 vs 1.16.0 (20 real npm deps, CVE-2024-43800)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-node-serve-static-1.15.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'serve-static',
+    bundle: 'cve-ab/serve-static-1.15.0.js',
+    deps: {
+      send: 'cve-ab/send-0.19.0.js',
+      parseurl: 'cve-ab/parseurl-1.3.3.js',
+    },
+    depDirs: {
+      'node_modules': 'cve-ab/send-deps',
+    },
+    appJs: 'const http = require("http"); const serveStatic = require("serve-static"); const serve = serveStatic("/srv/public"); http.createServer((req, res) => { serve(req, res, () => { res.statusCode = 404; res.end("Not Found"); }); });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'end.arg0' &&
+        f.sink.location && f.sink.location.file === 'node_modules/serve-static/index.js'
+      );
+      return hit ? null : 'expected Node SSR HTML XSS flow in serve-static 1.15.0 directory redirect <a href> (CVE-2024-43800)';
+    },
+  },
+  {
+    id: 'cve-node-serve-static-1.16.0-patch',
+    mode: 'node-cjs',
+    pkgName: 'serve-static',
+    bundle: 'cve-ab/serve-static-1.16.0.js',
+    deps: {
+      send: 'cve-ab/send-0.19.0.js',
+      parseurl: 'cve-ab/parseurl-1.3.3.js',
+    },
+    depDirs: {
+      'node_modules': 'cve-ab/send-deps',
+    },
+    appJs: 'const http = require("http"); const serveStatic = require("serve-static"); const serve = serveStatic("/srv/public"); http.createServer((req, res) => { serve(req, res, () => { res.statusCode = 404; res.end("Not Found"); }); });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const ended = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/serve-static/index.js' &&
+        c.callee && c.callee.typeName === 'NodeServerResponse' && c.callee.methodName === 'end'
+      );
+      return ended ? null : 'serve-static 1.16.0 did not reach NodeServerResponse.end(doc) inside redirect listener (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -6444,6 +6497,96 @@ const CORPUS_ORACLE_PAIRS = [
       }
       if (htmlPatch.includes('<a href=')) {
         return 'send 0.19.0 still rendered <a href=...> redirect in V8: ' + JSON.stringify(htmlPatch);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-node-serve-static',
+    bundles: [
+      'cve-ab/serve-static-1.15.0.js',
+      'cve-ab/serve-static-1.16.0.js',
+      'cve-ab/send-0.19.0.js',
+      'cve-ab/parseurl-1.3.3.js',
+      'cve-ab/send-deps/http-errors/index.js',
+      'cve-ab/send-deps/depd/index.js',
+      'cve-ab/send-deps/escape-html/index.js',
+      'cve-ab/send-deps/encodeurl/index.js',
+    ],
+    run(cacheDir) {
+      const depsRoot = path.join(cacheDir, 'cve-ab', 'send-deps');
+      const runServeStatic = (rel) => {
+        const bodies = [];
+        const fakeFs = {
+          stat: (p, cb) => cb(null, { isDirectory: () => true, size: 0, mtime: new Date(0) }),
+          createReadStream: () => { throw new Error('unexpected stream'); },
+        };
+        const cache = Object.create(null);
+        const builtins = {
+          fs: fakeFs, path: path.posix, stream: require('stream'), util: require('util'),
+          events: require('events'), crypto: require('crypto'), os: require('os'),
+          tty: require('tty'), url: require('url'), zlib: require('zlib'),
+        };
+        const extraPkgs = {
+          send: path.join(cacheDir, 'cve-ab/send-0.19.0.js'),
+          parseurl: path.join(cacheDir, 'cve-ab/parseurl-1.3.3.js'),
+        };
+        const resolveFile = (baseDir, id) => {
+          if (Object.prototype.hasOwnProperty.call(extraPkgs, id)) return extraPkgs[id];
+          if (id.startsWith('.') || id.startsWith('/')) {
+            const cand = path.resolve(baseDir, id);
+            if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+            if (fs.existsSync(cand + '.js')) return cand + '.js';
+            if (fs.existsSync(cand + '.json')) return cand + '.json';
+            if (fs.existsSync(path.join(cand, 'index.js'))) return path.join(cand, 'index.js');
+            throw new Error('cannot resolve relative ' + id + ' from ' + baseDir);
+          }
+          const pkgDir = path.join(depsRoot, id);
+          if (fs.existsSync(path.join(pkgDir, 'package.json'))) {
+            const pj = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            const main = pj.main || 'index.js';
+            return resolveFile(pkgDir, main.startsWith('.') ? main : './' + main);
+          }
+          if (fs.existsSync(pkgDir + '.js')) return pkgDir + '.js';
+          if (fs.existsSync(path.join(pkgDir, 'index.js'))) return path.join(pkgDir, 'index.js');
+          throw new Error('cannot resolve pkg ' + id);
+        };
+        const ctx = vm.createContext({ Buffer, console, process, setTimeout, clearTimeout, URL, Uint8Array });
+        const loadMod = (filePath) => {
+          if (cache[filePath]) return cache[filePath].exports;
+          if (filePath.endsWith('.json')) {
+            const v = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            cache[filePath] = { exports: v };
+            return v;
+          }
+          const m = { exports: {} };
+          cache[filePath] = m;
+          const dir = path.dirname(filePath);
+          const localReq = (id) => builtins[id] || loadMod(resolveFile(dir, id));
+          const wrapped = '(function(exports, require, module, __filename, __dirname){\n' + fs.readFileSync(filePath, 'utf8') + '\n})';
+          const fn = vm.runInContext(wrapped, ctx, { filename: filePath, timeout: 2000 });
+          fn(m.exports, localReq, m, filePath, dir);
+          return m.exports;
+        };
+        const serveStatic = loadMod(path.join(cacheDir, rel));
+        const serve = serveStatic('/srv/public');
+        const req = { method: 'GET', url: '/javascript:alert(1)', originalUrl: 'javascript:alert(1)', headers: {} };
+        const res = {
+          headers: {},
+          setHeader(k, v) { this.headers[k] = v; },
+          getHeader(k) { return this.headers[k]; },
+          end(b) { bodies.push(String(b)); },
+        };
+        serve(req, res, () => {});
+        return bodies[0] || '';
+      };
+      const htmlVuln = runServeStatic('cve-ab/serve-static-1.15.0.js');
+      const htmlPatch = runServeStatic('cve-ab/serve-static-1.16.0.js');
+      if (!htmlVuln.includes('<a href="javascript:alert(1)/">')) {
+        return 'serve-static 1.15.0 did not render clickable <a href="javascript:..."> redirect in V8: ' + JSON.stringify(htmlVuln);
+      }
+      if (htmlPatch.includes('<a href=')) {
+        return 'serve-static 1.16.0 still rendered <a href=...> redirect in V8: ' + JSON.stringify(htmlPatch);
       }
       return null;
     },

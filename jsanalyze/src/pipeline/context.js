@@ -1205,6 +1205,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     channelFired: new Set(),
     customEventListeners: new Map(),
     dispatchedEvents: new Map(),
+    emittedEventArgs: new Map(),
     dispatchedFired: new Set(),
   });
 

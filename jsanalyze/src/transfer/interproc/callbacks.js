@@ -674,15 +674,34 @@ function createCallbackHelpers(deps, hooks) {
             }
             if (eventName) {
               const evs = ctx.events;
+              const targetObjId = (tv && tv.kind === D.V.OBJECT && tv.objId) ? tv.objId : null;
               let list = evs.customEventListeners.get(eventName);
               if (!list) { list = []; evs.customEventListeners.set(eventName, list); }
-              if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
-                list.push({ cb: v, loc, instr, thisValue: callOpts.thisValue || tv || null });
+              if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc && item.targetObjId === targetObjId)) {
+                list.push({
+                  cb: v,
+                  loc,
+                  instr,
+                  thisValue: callOpts.thisValue || tv || null,
+                  hasBoundThis: !!target.hasBoundThis,
+                  targetObjId,
+                });
               }
               if (!cbParamVal && evs.dispatchedEvents.has(eventName)) {
                 cbParamVal = evs.dispatchedEvents.get(eventName);
                 if (!cbParamType && cbParamVal && cbParamVal.typeName) {
                   cbParamType = cbParamVal.typeName;
+                }
+              } else if (!cbParamVal && evs.emittedEventArgs && evs.emittedEventArgs.has(eventName)) {
+                const em = evs.emittedEventArgs.get(eventName);
+                if (em && Array.isArray(em.args) && em.args.length > 0) {
+                  cbParamVal = em.args[0];
+                  if (!cbParamType && cbParamVal && cbParamVal.typeName) {
+                    cbParamType = cbParamVal.typeName;
+                  }
+                  if (!extraCbArgs && em.args.length > 1) {
+                    callOpts.emittedExtraArgs = em.args.slice(1);
+                  }
                 }
               }
             }
@@ -709,7 +728,7 @@ function createCallbackHelpers(deps, hooks) {
               }
               if (anyCbOnStack) continue;
             }
-            walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+            walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs || callOpts.emittedExtraArgs || null, false, callOpts);
           }
         }
       }

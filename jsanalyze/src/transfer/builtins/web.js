@@ -343,6 +343,90 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       return { state, value: D.opaque([], 'Boolean', loc) };
     }
 
+    // --- 4b2b. Node EventEmitter.prototype.emit(eventName, ...args) ---
+    if (m === 'emit' && effectiveArgs.length >= 1) {
+      const nameArg = unwrapPromiseValue(effectiveArgs[0]);
+      const evNames = [];
+      for (const nv of D.disjunctVariants(nameArg)) {
+        if (!nv || nv.kind === D.V.BOTTOM) continue;
+        if (nv.kind === D.V.CONCRETE && typeof nv.value === 'string') {
+          if (evNames.indexOf(nv.value) === -1) evNames.push(nv.value);
+        } else if (nv.kind === D.V.ONE_OF && Array.isArray(nv.values)) {
+          for (let i = 0; i < nv.values.length; i++) {
+            if (typeof nv.values[i] === 'string' && evNames.indexOf(nv.values[i]) === -1) {
+              evNames.push(nv.values[i]);
+            }
+          }
+        }
+      }
+      if (evNames.length > 0) {
+        const emitArgs = effectiveArgs.slice(1);
+        const argsFp = emitArgs.map(a => D.valueFingerprint(a)).join(',');
+        const tvObjId = (tv && tv.kind === D.V.OBJECT && tv.objId) ? tv.objId : null;
+        let thisFp = D.valueFingerprint(tv);
+        if (tvObjId && state && state.heap) {
+          const tc = D.overlayGetStruct(state.heap, tvObjId);
+          if (tc && tc.fields) {
+            const fks = Object.keys(tc.fields);
+            const fParts = [];
+            for (let fi = 0; fi < fks.length && fi < 16; fi++) {
+              const fk = fks[fi];
+              const fv = tc.fields[fk];
+              if (fv && fv.kind !== D.V.BOTTOM) fParts.push(fk + '=' + D.valueFingerprint(fv));
+            }
+            if (fParts.length > 0) thisFp += '{' + fParts.join(';') + '}';
+          }
+        }
+        const evs = ctx.events;
+        for (let ei = 0; ei < evNames.length; ei++) {
+          const evName = evNames[ei];
+          const prevEm = evs.emittedEventArgs.get(evName);
+          if (!prevEm) {
+            evs.emittedEventArgs.set(evName, { args: emitArgs.slice(), thisValue: tv });
+            ctx.epochs.dispatchedEvent++;
+          } else {
+            let changed = false;
+            const maxLen = Math.max(prevEm.args.length, emitArgs.length);
+            for (let ai = 0; ai < maxLen; ai++) {
+              const curA = ai < emitArgs.length ? emitArgs[ai] : D.concrete(undefined, undefined, loc);
+              const oldA = ai < prevEm.args.length ? prevEm.args[ai] : null;
+              const nextA = oldA ? D.join(oldA, curA, ctx.typeDB) : curA;
+              if (!oldA || !D.leq(nextA, oldA, ctx.typeDB)) {
+                prevEm.args[ai] = nextA;
+                changed = true;
+              }
+            }
+            if (tv && (!prevEm.thisValue || !D.leq(tv, prevEm.thisValue, ctx.typeDB))) {
+              prevEm.thisValue = prevEm.thisValue ? D.join(prevEm.thisValue, tv, ctx.typeDB) : tv;
+              changed = true;
+            }
+            if (changed) ctx.epochs.dispatchedEvent++;
+          }
+          if (evs.customEventListeners.has(evName)) {
+            const listeners = evs.customEventListeners.get(evName);
+            for (let li = 0; li < listeners.length; li++) {
+              const item = listeners[li];
+              if (!item || !item.cb || !item.cb.functionId) continue;
+              if (tvObjId && item.targetObjId && item.targetObjId !== tvObjId) continue;
+              if (state.callStack && state.callStack.some(f => f.funcId === item.cb.functionId)) continue;
+              const fireKey = 'emit:' + evName + ':' + (tvObjId || '') + ':' + item.cb.functionId + ':' + argsFp + ':' + thisFp;
+              if (evs.dispatchedFired.has(fireKey)) continue;
+              evs.dispatchedFired.add(fireKey);
+              const cbThis = item.hasBoundThis
+                ? item.thisValue
+                : (tv || item.thisValue || D.concrete(undefined, undefined, loc));
+              const r = await invokeCalleeValue(
+                ctx, state, item.instr || instr, item.cb,
+                cbThis, emitArgs, item.loc || loc
+              );
+              state = r.state;
+            }
+          }
+        }
+      }
+      return { state, value: D.opaque([], 'Boolean', loc) };
+    }
+
     // --- 4b3. MessagePort / BroadcastChannel postMessage(payload) ---
     if (m === 'postMessage' && effectiveArgs.length >= 1 && tv.kind === D.V.OBJECT && tv.objId) {
       const chCell = D.overlayGet(state.heap, tv.objId);

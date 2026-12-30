@@ -276,7 +276,58 @@ function createBuiltins(deps) {
     return _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
   }
 
-  function runVariantHandler(idx, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+  function isNodeEventEmitterMethod(ctx, state, tv, callee) {
+    const db = ctx && ctx.typeDB;
+    if (!db || !db.types || !db.types.NodeEventEmitter) return false;
+    const isEmitterType = (tn) => {
+      let cur = tn;
+      const visited = new Set();
+      while (typeof cur === 'string' && cur && !visited.has(cur)) {
+        if (cur === 'NodeEventEmitter') return true;
+        visited.add(cur);
+        const td = db.types[cur];
+        cur = td ? td.extends : null;
+      }
+      return false;
+    };
+    if (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType &&
+        isEmitterType(callee.ownerType)) {
+      return true;
+    }
+    if (tv && tv.typeName && isEmitterType(tv.typeName)) {
+      return true;
+    }
+    if (tv && tv.kind === D.V.OBJECT && tv.objId && state && state.heap) {
+      const seen = new Set();
+      const stack = [tv.objId];
+      while (stack.length > 0) {
+        const curId = stack.pop();
+        if (!curId || seen.has(curId)) continue;
+        seen.add(curId);
+        if (curId.startsWith('builtin:') && curId.endsWith('.prototype') &&
+            isEmitterType(curId.slice('builtin:'.length, -'.prototype'.length))) {
+          return true;
+        }
+        const c = D.overlayGetStruct(state.heap, curId);
+        if (!c) continue;
+        if (c.builtinBase && isEmitterType(c.builtinBase)) return true;
+        if (c.typeName && isEmitterType(c.typeName)) return true;
+        const po = D.cellMeta(c, 'protoOpaque');
+        if (po) {
+          for (const pv of D.disjunctVariants(po)) {
+            if (pv && pv.typeName && isEmitterType(pv.typeName)) return true;
+          }
+        }
+        const protos = D.cellProtos(c);
+        for (let i = 0; i < protos.length; i++) {
+          if (typeof protos[i] === 'string' && !seen.has(protos[i])) stack.push(protos[i]);
+        }
+      }
+    }
+    return false;
+  }
+
+  function runVariantHandler(idx, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee) {
     switch (idx) {
       case 0:
         if (m === 'call' || m === 'apply' || m === 'bind' || PROMISE_METHODS.has(m)) {
@@ -303,7 +354,9 @@ function createBuiltins(deps) {
         }
         return null;
       case 5:
-        if (m === 'dispatchEvent' || (m === 'postMessage' && tv.kind === D.V.OBJECT && tv.objId)) {
+        if (m === 'dispatchEvent' ||
+            (m === 'emit' && isNodeEventEmitterMethod(ctx, state, tv, callee)) ||
+            (m === 'postMessage' && tv.kind === D.V.OBJECT && tv.objId)) {
           return _web.handleMessaging(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
         }
         return null;
@@ -362,11 +415,11 @@ function createBuiltins(deps) {
     }
   }
 
-  async function resumeBuiltinHandlers(startIdx, firstPromise, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+  async function resumeBuiltinHandlers(startIdx, firstPromise, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee) {
     const firstRes = await firstPromise;
     if (firstRes) return firstRes;
     for (let i = startIdx + 1; i < 14; i++) {
-      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee);
       if (!raw) continue;
       const res = typeof raw.then === 'function' ? await raw : raw;
       if (res) return res;
@@ -374,15 +427,15 @@ function createBuiltins(deps) {
     return null;
   }
 
-  function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak) {
+  function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak, callee) {
     const m = instr.methodName;
     if (!m || !tv || tv.kind === D.V.BOTTOM) return null;
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     for (let i = 0; i < 14; i++) {
-      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee);
       if (!raw) continue;
       if (typeof raw.then === 'function') {
-        return resumeBuiltinHandlers(i, raw, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+        return resumeBuiltinHandlers(i, raw, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin, callee);
       }
       return raw;
     }
@@ -547,7 +600,7 @@ function createBuiltins(deps) {
       if (isFunctionProtoInvoke && isDefinitelyNotCallable(ctx, state, { methodName: null }, variants[0], null)) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
-      const singleRaw = applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
+      const singleRaw = applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false, callee);
       if (singleRaw) {
         if (typeof singleRaw.then === 'function') {
           return finishSingleVariantBuiltin(singleRaw, ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
@@ -887,7 +940,7 @@ function createBuiltins(deps) {
     for (let rvi = 0; rvi < runnableVariants.length; rvi++) {
       const { tv, cachedTvCallee, hasCachedTvCallee } = runnableVariants[rvi];
       ctx.step.instrThrew = false;
-      const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
+      const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true, hasCachedTvCallee ? cachedTvCallee : callee);
       if ((r && r.sliced) || ctx.step.instrSliced) {
         ctx.step.instrThrew = savedInstrThrew;
         ctx.step.instrSliced = true;

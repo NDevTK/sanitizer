@@ -1965,11 +1965,24 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
           }
         }
       }
-      if (liveCandDead < candDead.size && (ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore &&
-          ctx.events.dispatchedEvents.size > 0) {
-        for (const evVal of ctx.events.dispatchedEvents.values()) {
-          scanLiveVal(evVal);
-          if (liveCandDead >= candDead.size) break;
+      if (liveCandDead < candDead.size && (ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore) {
+        if (ctx.events.dispatchedEvents.size > 0) {
+          for (const evVal of ctx.events.dispatchedEvents.values()) {
+            scanLiveVal(evVal);
+            if (liveCandDead >= candDead.size) break;
+          }
+        }
+        if (liveCandDead < candDead.size && ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+          for (const em of ctx.events.emittedEventArgs.values()) {
+            if (!em) continue;
+            if (em.thisValue) scanLiveVal(em.thisValue);
+            if (Array.isArray(em.args)) {
+              for (let ei = 0; ei < em.args.length && liveCandDead < candDead.size; ei++) {
+                scanLiveVal(em.args[ei]);
+              }
+            }
+            if (liveCandDead >= candDead.size) break;
+          }
         }
       }
       if (liveCandDead < candDead.size && (ctx.epochs.channelMsg || 0) !== channelMsgBefore &&
@@ -2395,9 +2408,19 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             if (freshEnvSnapshot) {
               for (const sk in freshEnvSnapshot) scanStaticVal(freshEnvSnapshot[sk]);
             }
-            if ((ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore &&
-                ctx.events.dispatchedEvents.size > 0) {
-              for (const evVal of ctx.events.dispatchedEvents.values()) scanStaticVal(evVal);
+            if ((ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore) {
+              if (ctx.events.dispatchedEvents.size > 0) {
+                for (const evVal of ctx.events.dispatchedEvents.values()) scanStaticVal(evVal);
+              }
+              if (ctx.events.emittedEventArgs && ctx.events.emittedEventArgs.size > 0) {
+                for (const em of ctx.events.emittedEventArgs.values()) {
+                  if (!em) continue;
+                  if (em.thisValue) scanStaticVal(em.thisValue);
+                  if (Array.isArray(em.args)) {
+                    for (let ei = 0; ei < em.args.length; ei++) scanStaticVal(em.args[ei]);
+                  }
+                }
+              }
             }
             if ((ctx.epochs.channelMsg || 0) !== channelMsgBefore &&
                 ctx.events.channelMessages.size > 0) {

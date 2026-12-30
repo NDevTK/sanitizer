@@ -2308,17 +2308,9 @@ function createGetProp(deps, hooks) {
           !cell.builtinBase &&
           !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'urlParamsBacked') &&
           (cell.kind === 'Array' || !D.cellMeta(cell, 'any')) &&
-          (!obj.typeName || obj.typeName === 'Object' || (cell.kind === 'Array' && obj.typeName === 'Array')) &&
-          (!cell.typeName || cell.typeName === 'Object' || (cell.kind === 'Array' && cell.typeName === 'Array'));
+          (!obj.typeName || obj.typeName === 'Object' || (cell.kind === 'Array' && obj.typeName === 'Array') || !dbType(db, obj.typeName)) &&
+          (!cell.typeName || cell.typeName === 'Object' || (cell.kind === 'Array' && cell.typeName === 'Array') || !dbType(db, cell.typeName));
         if (isPlainObjOrArr && !(instr._protoVisited && instr._protoVisited.has(obj.objId))) {
-          const STD_BP_TYPE = {
-            'builtin:Object.prototype': 'Object',
-            'builtin:Array.prototype': 'Array',
-            'builtin:Function.prototype': 'Function',
-            'builtin:String.prototype': 'String',
-            'builtin:Number.prototype': 'Number',
-            'builtin:Boolean.prototype': 'Boolean',
-          };
           const visitedSet = instr._protoVisited ? new Set(instr._protoVisited) : new Set();
           visitedSet.add(obj.objId);
           const subInstr = Object.assign({}, instr, { _protoVisited: visitedSet });
@@ -2360,10 +2352,11 @@ function createGetProp(deps, hooks) {
           while (allProtoClosed && pWork.length > 0) {
             const pid = pWork.pop();
             if (pid.startsWith('builtin:')) {
-              if (!hasOwn(STD_BP_TYPE, pid)) { allProtoClosed = false; break; }
+              const bpName = pid.endsWith('.prototype') ? pid.slice('builtin:'.length, -'.prototype'.length) : null;
+              if (!bpName || !dbType(db, bpName)) { allProtoClosed = false; break; }
               if (visitedSet.has(pid)) continue;
               visitedSet.add(pid);
-              const bpRes = propLookupForVariant(ctx, state, D.objectRef(pid, STD_BP_TYPE[pid], loc), subInstr, loc);
+              const bpRes = propLookupForVariant(ctx, state, D.objectRef(pid, bpName, loc), subInstr, loc);
               if (bpRes && bpRes.kind !== D.V.BOTTOM) protoParts.push(bpRes);
               continue;
             }

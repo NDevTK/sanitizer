@@ -947,6 +947,47 @@ const tests = [
         'unguarded HTTP deepMerge must detect prototype-pollution flow to execSync');
     },
   },
+  {
+    name: 'node platform: EventEmitter.prototype.emit and util.inherits(Sub, Stream) propagate receiver, typed args, and taint with instance isolation',
+    async fn() {
+      const code = `
+        const EventEmitter = require('events');
+        const Stream = require('stream');
+        const util = require('util');
+        const http = require('http');
+
+        function CustomStream(req) { this.req = req; }
+        util.inherits(CustomStream, Stream);
+        CustomStream.prototype.dispatch = function(res) {
+          this.emit('redirect', res, this.req.url);
+        };
+
+        http.createServer((req, res) => {
+          const s = new CustomStream(req);
+          s.on('redirect', function(r, loc) {
+            r.setHeader('Content-Type', 'text/html');
+            r.end('<a href="' + loc + '">go</a>');
+          });
+          s.dispatch(res);
+
+          // Separate emitter instance must not receive s's tainted payload.
+          const other = new EventEmitter();
+          other.on('redirect', function(r, loc) {
+            r.setHeader('Content-Type', 'text/html');
+            r.end('<a href="' + loc + '">other</a>');
+          });
+          other.emit('redirect', res, '/static/home');
+        });
+      `;
+      const tr = await api.analyze({ 'app.js': code }, { platform: 'node', z3: false });
+      assertEqual(tr.partial, false, 'EventEmitter / util.inherits analysis must converge cleanly');
+      const flows = api.query.taintFlows(tr);
+      assertEqual(flows.length, 1, 'expected exactly 1 tainted flow on s (not isolated clean emitter other), got ' + flows.length);
+      assertEqual(flows[0].sink.kind, 'html');
+      assertEqual(flows[0].sink.prop, 'end.arg0');
+      assertEqual(flows[0].sink.targetType, 'NodeServerResponse');
+    },
+  },
 ];
 
 module.exports = { tests };
