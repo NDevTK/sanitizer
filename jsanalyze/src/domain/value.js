@@ -23,8 +23,7 @@ const {
   freezeProvenance,
   mergeProvenance,
   mergeProvenanceMany,
-  KEY_EXCL_TOKS,
-  KEY_EXCL_SET,
+  isKeyExclTok,
   valueExcludesKey,
   carriesFacts,
   freezeSanitizedFor,
@@ -2058,21 +2057,23 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
   // `sanitizedForLeq` so lattice reflexivity `leq(d, clone(d))` always holds
   // and unlabelled variants cannot falsely inherit key exclusions.
   if (hasAnySan) {
-    let anyKeyExcl = false;
+    let candKeyExcl = null;
     for (let i = 0; i < unique.length; i++) {
       const vs = unique[i].sanitizedFor;
       if (vs && vs.size > 0) {
-        for (let ki = 0; ki < KEY_EXCL_TOKS.length; ki++) {
-          if (vs.has(KEY_EXCL_TOKS[ki])) { anyKeyExcl = true; break; }
+        for (const tok of vs) {
+          if (isKeyExclTok(tok)) {
+            if (!candKeyExcl) candKeyExcl = new Set();
+            candKeyExcl.add(tok);
+          }
         }
-        if (anyKeyExcl) break;
       }
     }
-    if (anyKeyExcl || (sanAcc && sanAcc.size > 0)) {
+    if (candKeyExcl || (sanAcc && sanAcc.size > 0)) {
       let needRebuild = false;
       if (sanAcc && sanAcc.size > 0) {
         for (const x of sanAcc) {
-          if (KEY_EXCL_SET.has(x)) {
+          if (isKeyExclTok(x)) {
             let allOk = true;
             for (let i = 0; i < unique.length; i++) {
               if (!valueExcludesKey(unique[i], x)) { allOk = false; break; }
@@ -2081,15 +2082,9 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           }
         }
       }
-      if (!needRebuild && anyKeyExcl) {
-        for (let ki = 0; ki < KEY_EXCL_TOKS.length; ki++) {
-          const tok = KEY_EXCL_TOKS[ki];
+      if (!needRebuild && candKeyExcl) {
+        for (const tok of candKeyExcl) {
           if (sanAcc && sanAcc.has(tok)) continue;
-          let someHas = false;
-          for (let i = 0; i < unique.length; i++) {
-            if (unique[i].sanitizedFor && unique[i].sanitizedFor.has(tok)) { someHas = true; break; }
-          }
-          if (!someHas) continue;
           let allOk = true;
           for (let i = 0; i < unique.length; i++) {
             if (!valueExcludesKey(unique[i], tok)) { allOk = false; break; }
@@ -2101,21 +2096,17 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         const nextSan = new Set();
         if (sanAcc) {
           for (const x of sanAcc) {
-            if (!KEY_EXCL_SET.has(x)) nextSan.add(x);
+            if (!isKeyExclTok(x)) nextSan.add(x);
           }
         }
-        for (let ki = 0; ki < KEY_EXCL_TOKS.length; ki++) {
-          const tok = KEY_EXCL_TOKS[ki];
-          let someHas = false;
-          for (let i = 0; i < unique.length; i++) {
-            if (unique[i].sanitizedFor && unique[i].sanitizedFor.has(tok)) { someHas = true; break; }
+        if (candKeyExcl) {
+          for (const tok of candKeyExcl) {
+            let allOk = true;
+            for (let i = 0; i < unique.length; i++) {
+              if (!valueExcludesKey(unique[i], tok)) { allOk = false; break; }
+            }
+            if (allOk) nextSan.add(tok);
           }
-          if (!someHas) continue;
-          let allOk = true;
-          for (let i = 0; i < unique.length; i++) {
-            if (!valueExcludesKey(unique[i], tok)) { allOk = false; break; }
-          }
-          if (allOk) nextSan.add(tok);
         }
         sanAcc = nextSan.size > 0 ? freezeSet(nextSan) : null;
       }
@@ -2393,7 +2384,7 @@ function collapseBucketToOpaque(list, opqTypeName, db) {
       const vs = list[i] && list[i].sanitizedFor;
       if (!vs || vs.size === 0) continue;
       for (const tok of vs) {
-        if (KEY_EXCL_SET.has(tok) || tok.startsWith('!str:') || tok.startsWith('!sub:')) {
+        if (isKeyExclTok(tok)) {
           if (!acc.sanitizedFor || !acc.sanitizedFor.has(tok)) {
             if (!candToks) candToks = new Set();
             candToks.add(tok);

@@ -441,10 +441,10 @@ function mergeProvenanceMany(values) {
 }
 
 // Which values keep a `sanitizedFor` set: tainted ones, and untainted
-// strings the lattice no longer knows the text of.
+// strings/tops the lattice no longer knows the exact text of.
 function carriesFacts(value, labels) {
   if (labels && labels.size > 0) return true;
-  return !!(value && (value.kind === V.OPAQUE || value.kind === V.TOP));
+  return !!(value && (value.kind === V.OPAQUE || value.kind === V.TOP || value.kind === V.STR_PATTERN));
 }
 
 function freezeSanitizedFor(s) {
@@ -466,6 +466,11 @@ const KEY_EXCL_TOKS = Object.freeze([
   '!sub:__proto__', '!sub:constructor', '!sub:prototype',
 ]);
 const KEY_EXCL_SET = new Set(KEY_EXCL_TOKS);
+
+function isKeyExclTok(tok) {
+  return KEY_EXCL_SET.has(tok) ||
+    (typeof tok === 'string' && (tok.startsWith('!str:') || tok.startsWith('!sub:')));
+}
 
 function valueExcludesKey(v, tok) {
   if (!v || v.kind === V.BOTTOM) return true;
@@ -512,10 +517,25 @@ function valueExcludesKey(v, tok) {
     }
     return true;
   }
+  if (v.kind === V.STR_PATTERN && !isSub && v.pattern) {
+    const p = v.pattern.prefix || '';
+    if (p.length > 0 && !keyName.startsWith(p)) return true;
+    const s = v.pattern.suffix || '';
+    if (s.length > 0 && !keyName.endsWith(s)) return true;
+    if (p.length + s.length > keyName.length) return true;
+  }
   if (v.kind === V.OPAQUE) {
     const tn = v.typeName;
-    if (isStrOnly && tn && tn !== 'String' && tn !== 'string') return true;
-    if (tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol') return true;
+    const hasMultiTypes = !!(v.typeNames && v.typeNames.size > 1);
+    if (!hasMultiTypes) {
+      if (isStrOnly && tn && tn !== 'String' && tn !== 'string') return true;
+      if (tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol') return true;
+    } else if (isStrOnly && !v.typeNames.has('String') && !v.typeNames.has('string')) {
+      return true;
+    }
+    if (isStrOnly && v.notMatchRe && notMatchReExcludesLiteral(v.notMatchRe, keyName)) {
+      return true;
+    }
     if (v.strPattern) {
       if (typeof v.strPattern.exactLength === 'number') {
         if (isSub) {
@@ -546,22 +566,29 @@ function mergeTaintFacts(a, b) {
   const out = new Set();
   if (hasLA && !hasLB && sa) {
     for (const x of sa) {
-      if (!KEY_EXCL_SET.has(x)) out.add(x);
+      if (!isKeyExclTok(x)) out.add(x);
     }
   } else if (!hasLA && hasLB && sb) {
     for (const x of sb) {
-      if (!KEY_EXCL_SET.has(x)) out.add(x);
+      if (!isKeyExclTok(x)) out.add(x);
     }
   } else if (hasLA && hasLB && sa && sb) {
     for (const x of sa) {
-      if (!KEY_EXCL_SET.has(x) && sb.has(x)) out.add(x);
+      if (!isKeyExclTok(x) && sb.has(x)) out.add(x);
     }
   }
-  for (let i = 0; i < KEY_EXCL_TOKS.length; i++) {
-    const tok = KEY_EXCL_TOKS[i];
-    if (((sa && sa.has(tok)) || (sb && sb.has(tok))) &&
-        valueExcludesKey(a, tok) && valueExcludesKey(b, tok)) {
-      out.add(tok);
+  if (sa) {
+    for (const tok of sa) {
+      if (isKeyExclTok(tok) && valueExcludesKey(a, tok) && valueExcludesKey(b, tok)) {
+        out.add(tok);
+      }
+    }
+  }
+  if (sb) {
+    for (const tok of sb) {
+      if (!out.has(tok) && isKeyExclTok(tok) && valueExcludesKey(a, tok) && valueExcludesKey(b, tok)) {
+        out.add(tok);
+      }
     }
   }
   if (out.size === 0) return null;
@@ -642,7 +669,7 @@ function sanitizedForLeq(a, b, db) {
   if (sa === sb) return true;
   const hasLA = !!(a && a.labels && a.labels.size > 0);
   for (const x of sb) {
-    if (KEY_EXCL_SET.has(x)) {
+    if (isKeyExclTok(x)) {
       if (!valueExcludesKey(a, x)) return false;
     } else if (hasLA) {
       if (!sa || !sa.has(x)) return false;
@@ -3462,8 +3489,7 @@ module.exports = {
   mergeProvenance,
   mergeProvenanceMany,
   // Sanitizer / positional facts
-  KEY_EXCL_TOKS,
-  KEY_EXCL_SET,
+  isKeyExclTok,
   valueExcludesKey,
   notMatchReExcludesLiteral,
   notMatchReAllowsLiteral,

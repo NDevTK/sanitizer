@@ -1633,6 +1633,167 @@ function applySpecialStableInequality(state, defs, r1, r2, sameValueZero) {
   return state;
 }
 
+function isGetIndexUnmutatedInCurBlock(defs, d) {
+  const blks = defs._refineBlocks;
+  const bid = defs._refineCurBlockId;
+  if (!blks || !bid) return false;
+  const blk = blks.get(bid);
+  if (!blk || !Array.isArray(blk.instructions)) return false;
+  const ins = blk.instructions;
+  for (let i = ins.length - 1; i >= 0; i--) {
+    const it = ins[i];
+    if (it === d) return true;
+    if (!it) continue;
+    const op = it.op;
+    if (op === OP.CONST || op === OP.FUNC || op === OP.PHI ||
+        op === OP.GET_THIS || op === OP.GET_ARGS || op === OP.OPAQUE) {
+      continue;
+    }
+    if (op === OP.UN_OP && (it.operator === '!' || it.operator === 'typeof' || it.operator === 'void')) {
+      continue;
+    }
+    if (op === OP.BIN_OP && (it.operator === '===' || it.operator === '!==')) {
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+function refineIndexKeyByCellValues(state, defs, d, objVal, keyVal, refinedVal, rctx) {
+  if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !state.heap) return state;
+  if (!keyVal || (keyVal.kind !== D.V.ONE_OF && keyVal.kind !== D.V.DISJUNCT &&
+      keyVal.kind !== D.V.OPAQUE && keyVal.kind !== D.V.STR_PATTERN)) {
+    return state;
+  }
+  if (!refinedVal || refinedVal.kind === D.V.BOTTOM) return state;
+  const rawCell = D.overlayGetRaw(state.heap, objVal.objId);
+  if (!rawCell || rawCell.isDomCell || rawCell.isSummary || rawCell.elemVal ||
+      (rawCell.kind !== 'Object' && rawCell.kind !== 'object' && rawCell.kind !== 'Array')) {
+    return state;
+  }
+  if (D.cellMeta(rawCell, 'widened') || D.cellMeta(rawCell, 'summary') ||
+      D.cellMeta(rawCell, 'hasAccessor') ||
+      D.cellMeta(rawCell, 'any') || D.cellMeta(rawCell, 'opaqueSource')) {
+    return state;
+  }
+  const cw = D.cellMeta(rawCell, 'computedWrite');
+  const cwKey = cw ? D.cellMeta(rawCell, 'computedWriteKey') : null;
+  if (cw && (!cwKey || cwKey.kind === D.V.BOTTOM)) return state;
+  let unmutated = isGetIndexUnmutatedInCurBlock(defs, d);
+  if (!unmutated && state.dynIdx) {
+    const meta = D.dynIdxKeyAndMeta(
+      rctx, state, objVal, keyVal,
+      resolveDynRef(state, defs, d.object),
+      resolveDynRef(state, defs, d.key),
+      false, null
+    );
+    const prevDyn = meta && Object.prototype.hasOwnProperty.call(state.dynIdx, meta.dynKey)
+      ? state.dynIdx[meta.dynKey]
+      : null;
+    if (prevDyn && !prevDyn.partial && prevDyn.cells && prevDyn.cells[objVal.objId] === rawCell) {
+      unmutated = true;
+    }
+  }
+  if (!unmutated) return state;
+  const refTruth = D.truthiness(refinedVal);
+  const refIsUndef = refinedVal.kind === D.V.CONCRETE && refinedVal.value === undefined;
+  const refIsConcrete = refinedVal.kind === D.V.CONCRETE;
+  const refCanUndef = canValBeUndefined(refinedVal);
+  const refIsNaN = refIsConcrete && typeof refinedVal.value === 'number' && Number.isNaN(refinedVal.value);
+  if (refTruth === null && !refIsConcrete && refCanUndef) return state;
+  const cell = D.overlayGet(state.heap, objVal.objId);
+  if (!cell) return state;
+  const fields = cell.fields;
+  const maybeAbs = cell.maybeAbsentFields;
+  const getters = cell.getters;
+  const setters = cell.setters;
+  const closedNullProto = !!(cell.nullProto && !cell.protoUnknown);
+  const isArrayCell = rawCell.kind === 'Array';
+  const cwUntouchedProp = (pk) => !cw || D.keyValueExcludesProp(cwKey, pk);
+  const candCompatible = (rawK) => {
+    if (typeof rawK !== 'string' && typeof rawK !== 'number') return true;
+    const pk = String(rawK);
+    if (isArrayCell && pk === 'length') return true;
+    if (getters && Object.prototype.hasOwnProperty.call(getters, pk)) return true;
+    if (!cwUntouchedProp(pk)) return true;
+    if (fields && Object.prototype.hasOwnProperty.call(fields, pk)) {
+      if (maybeAbs && maybeAbs.has(pk)) return true;
+      const fv = fields[pk];
+      if (!fv || fv.kind === D.V.BOTTOM) return true;
+      const fTruth = D.truthiness(fv);
+      if ((refTruth === true && fTruth === false) || (refTruth === false && fTruth === true)) {
+        return false;
+      }
+      if (refIsUndef && !canValBeUndefined(fv)) return false;
+      if (refIsConcrete && fv.kind === D.V.CONCRETE && !refIsNaN &&
+          !(typeof fv.value === 'number' && Number.isNaN(fv.value)) &&
+          refinedVal.value !== fv.value) {
+        return false;
+      }
+      return true;
+    }
+    if (closedNullProto && !(setters && Object.prototype.hasOwnProperty.call(setters, pk))) {
+      // Absent own key on a closed null-prototype object always evaluates to `undefined`.
+      if (refTruth === true || !refCanUndef) return false;
+    }
+    return true;
+  };
+  const filterKeyAtom = (kv) => {
+    if (!kv || kv.kind === D.V.BOTTOM) return kv;
+    if (kv.kind === D.V.CONCRETE) {
+      return candCompatible(kv.value) ? kv : D.bottom();
+    }
+    if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+      const rem = [];
+      for (let i = 0; i < kv.values.length; i++) {
+        if (candCompatible(kv.values[i])) rem.push(kv.values[i]);
+      }
+      if (rem.length === kv.values.length) return kv;
+      if (rem.length === 0) return D.bottom();
+      const base = rem.length === 1
+        ? D.concrete(rem[0], rem[0] === null ? 'null' : typeof rem[0], kv.provenance, kv.labels)
+        : D.oneOf(rem, kv.typeName, kv.provenance, kv.labels);
+      return D.preserveValueMeta ? D.preserveValueMeta(kv, base) : base;
+    }
+    // ECMA-262 §7.1.19: a guaranteed string key has deterministic, side-effect-free
+    // ToPropertyKey, so every definitely-present own data property whose value is
+    // incompatible with `refinedVal` is provably not equal to `kv` (`!str:<pk>`).
+    const isDefStr = kv.kind === D.V.STR_PATTERN ||
+      (kv.kind === D.V.OPAQUE &&
+        (kv.typeName === 'String' || kv.typeName === 'string') &&
+        !(kv.typeNames && kv.typeNames.size > 1));
+    if (isDefStr && fields) {
+      let excl = null;
+      for (const pk in fields) {
+        if (isArrayCell && pk === 'length') continue;
+        if (maybeAbs && maybeAbs.has(pk)) continue;
+        if (getters && Object.prototype.hasOwnProperty.call(getters, pk)) continue;
+        if (!cwUntouchedProp(pk)) continue;
+        if (D.keyValueExcludesProp(kv, pk)) continue;
+        if (!candCompatible(pk)) {
+          if (!excl) excl = [];
+          excl.push('!str:' + pk);
+        }
+      }
+      if (excl && excl.length > 0) {
+        const nextSan = TF.unionFacts(D.freezeSet(excl), kv.sanitizedFor);
+        return D.withSanitizedFor(kv, nextSan);
+      }
+    }
+    return kv;
+  };
+  const nextKey = keyVal.kind === D.V.DISJUNCT
+    ? D.disjunctMap(keyVal, filterKeyAtom)
+    : filterKeyAtom(keyVal);
+  if (nextKey === keyVal) return state;
+  state = D.refineReg(state, d.key, nextKey);
+  if (nextKey && nextKey.kind !== D.V.BOTTOM && d.key !== d.dest) {
+    state = refineClosureCellIfRead(state, defs, d.key, nextKey);
+  }
+  return state;
+}
+
 function refineClosureCellIfRead(state, defs, reg, refinedVal) {
   if (!state || !defs) return state;
   const d = defs.get(reg);
@@ -2014,6 +2175,9 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     if (refinedVal && refinedVal.kind !== D.V.BOTTOM) {
       outState = refineKeyByExcludedSpecialRead(outState, defs, d.object, d.key, refinedVal, rctx);
+      outState = refineIndexKeyByCellValues(outState, defs, d, objVal, D.getReg(outState, d.key), refinedVal, rctx);
+      const afterKey = D.getReg(outState, d.key);
+      if (afterKey && afterKey.kind === D.V.BOTTOM) return outState;
     }
     const meta = D.dynIdxKeyAndMeta(
       rctx, outState, D.getReg(outState, d.object) || objVal, D.getReg(outState, d.key),

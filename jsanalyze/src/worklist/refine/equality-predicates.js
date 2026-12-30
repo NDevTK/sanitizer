@@ -337,8 +337,11 @@ function refineStringMethodEquality(state, defs, varDef, lit, isEq, isNeq, taken
   };
   const filterStrVal = (v) => {
     if (!v || v.kind === D.V.BOTTOM) return D.bottom();
-    if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-      return (transform(v.value) === lit) === wantMatch ? v : D.bottom();
+    if (v.kind === D.V.CONCRETE) {
+      if (v.value === null || v.value === undefined) return D.bottom();
+      if (typeof v.value === 'string') {
+        return (transform(v.value) === lit) === wantMatch ? v : D.bottom();
+      }
     }
     if (v.kind === D.V.ONE_OF && v.typeName === 'string') {
       const kept = v.values.filter(s => typeof s === 'string' && (transform(s) === lit) === wantMatch);

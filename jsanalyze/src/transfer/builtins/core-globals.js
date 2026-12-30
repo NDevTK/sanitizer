@@ -321,80 +321,128 @@ function createCoreGlobals(deps, hooks) {
       if (!arg || arg.kind === D.V.BOTTOM) {
         return { state, value: D.opaque([], 'String', loc) };
       }
-      if (arg.kind === D.V.OPAQUE && arg.typeName === 'Symbol') {
-        if (arg.symbolName && arg.symbolName.startsWith('for:')) {
-          const s = 'Symbol(' + arg.symbolName.slice(4) + ')';
-          let out = D.withFormula(D.concrete(s, 'string', loc, arg.labels), SMT.mkConst(s));
-          if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
-          return { state, value: out };
-        }
-        return { state, value: D.opaque(arg.assumptionIds || [], 'String', loc, arg.labels) };
-      }
       if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
         const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'string', loc);
         state = cr.state;
         if (cr.threw || D.isDefiniteThrow(state)) {
-          return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+          return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
         }
         if (cr.value) arg = cr.value;
       }
-      const argVia = D.collectVia(arg);
-      if (arg.kind === D.V.CONCRETE) {
-        const s = typeof arg.value === 'symbol' ? String(arg.value) : concretePrimOrRegexToString(arg);
-        if (s !== null) {
-          let out = D.withFormula(D.concrete(s, 'string', loc, arg.labels), SMT.mkConst(s));
-          if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
-          if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
-          if (argVia) out = D.withVia(out, argVia);
-          return { state, value: out };
+      const evalStringVariant = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return null;
+        const vVia = D.collectVia(v);
+        if (v.kind === D.V.OPAQUE && v.typeName === 'Symbol' && !(v.typeNames && v.typeNames.size > 1)) {
+          if (v.symbolName && v.symbolName.startsWith('for:')) {
+            const s = 'Symbol(' + v.symbolName.slice(4) + ')';
+            let out = D.withFormula(D.concrete(s, 'string', loc, v.labels), SMT.mkConst(s));
+            if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+            if (vVia) out = D.withVia(out, vVia);
+            return out;
+          }
+          let out = D.opaque(v.assumptionIds || [], 'String', loc, v.labels);
+          if (vVia) out = D.withVia(out, vVia);
+          return out;
         }
-      }
-      if (arg.kind === D.V.OPAQUE && arg.typeName === 'Boolean' && !(arg.typeNames && arg.typeNames.size > 1)) {
-        let out = D.oneOf(['false', 'true'], 'string', loc, arg.labels);
-        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
-        if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
-        if (argVia) out = D.withVia(out, argVia);
-        return { state, value: out };
-      }
-      const reached = collectReachableHeapTaint(state, [arg]);
-      let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
-      const argF = extractValueFormula(arg);
-      if (argF && argF.expr && argF.stringResult) {
-        out = D.withFormula(out, argF);
-      }
-      let outSan = (arg.sanitizedFor && reached.labels.size > 0) ? new Set(arg.sanitizedFor) : null;
-      const argVars = D.disjunctVariants(arg);
-      let allPrim = argVars.length > 0;
-      for (let vi = 0; vi < argVars.length; vi++) {
-        const av = argVars[vi];
-        if (!av || av.kind === D.V.BOTTOM) continue;
-        if (av.kind === D.V.CONCRETE) {
-          if (av.value !== null && (typeof av.value === 'object' || typeof av.value === 'function')) { allPrim = false; break; }
-        } else if (av.kind === D.V.INTERVAL || av.kind === D.V.STR_PATTERN) {
-          // primitive
-        } else if (av.kind === D.V.ONE_OF && Array.isArray(av.values)) {
-          if (!av.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) { allPrim = false; break; }
-        } else if (av.kind === D.V.OPAQUE && (av.typeName === 'Number' || av.typeName === 'Boolean' ||
-            av.typeName === 'BigInt' || av.typeName === 'Symbol' || av.typeName === 'String')) {
-          // primitive
-        } else {
-          allPrim = false;
-          break;
-        }
-      }
-      if (allPrim) {
-        for (const tok of ['!__proto__', '!constructor', '!prototype']) {
-          if (D.valueExcludesKey(arg, tok)) {
-            if (!outSan) outSan = new Set();
-            outSan.add(tok);
+        if (v.kind === D.V.CONCRETE) {
+          const s = typeof v.value === 'symbol' ? String(v.value) : concretePrimOrRegexToString(v);
+          if (s !== null) {
+            let out = D.withFormula(D.concrete(s, 'string', loc, v.labels), SMT.mkConst(s));
+            if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+            if (typeof v.value === 'string' && D.preserveValueMeta) {
+              out = D.preserveValueMeta(v, out);
+            } else if (v.sanitizedFor && v.labels && v.labels.size > 0) {
+              out = D.withSanitizedFor(out, v.sanitizedFor);
+            }
+            if (vVia) out = D.withVia(out, vVia);
+            return out;
           }
         }
+        if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+            v.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) {
+          let allStr = true;
+          const seen = new Set();
+          const strs = [];
+          for (let oi = 0; oi < v.values.length; oi++) {
+            const x = v.values[oi];
+            if (typeof x !== 'string') allStr = false;
+            const sx = String(x);
+            if (!seen.has(sx)) {
+              seen.add(sx);
+              strs.push(sx);
+            }
+          }
+          if (strs.length === 1) {
+            let out = D.withFormula(D.concrete(strs[0], 'string', loc, v.labels), SMT.mkConst(strs[0]));
+            if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+            if (allStr && D.preserveValueMeta) out = D.preserveValueMeta(v, out);
+            else if (v.sanitizedFor && v.labels && v.labels.size > 0) out = D.withSanitizedFor(out, v.sanitizedFor);
+            if (vVia) out = D.withVia(out, vVia);
+            return out;
+          }
+          let out = D.oneOf(strs, 'string', loc, v.labels);
+          if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+          if (allStr && D.preserveValueMeta) out = D.preserveValueMeta(v, out);
+          else if (v.sanitizedFor && v.labels && v.labels.size > 0) out = D.withSanitizedFor(out, v.sanitizedFor);
+          if (vVia) out = D.withVia(out, vVia);
+          return out;
+        }
+        if (v.kind === D.V.STR_PATTERN) {
+          return v;
+        }
+        if (v.kind === D.V.OPAQUE && v.typeName === 'String' && !(v.typeNames && v.typeNames.size > 1)) {
+          return v;
+        }
+        if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)) {
+          let out = D.oneOf(['false', 'true'], 'string', loc, v.labels);
+          if (v.assumptionIds && v.assumptionIds.length > 0) out = D.withAssumptionIds(out, v.assumptionIds);
+          if (v.sanitizedFor && v.labels && v.labels.size > 0) out = D.withSanitizedFor(out, v.sanitizedFor);
+          if (vVia) out = D.withVia(out, vVia);
+          return out;
+        }
+        const reached = collectReachableHeapTaint(state, [v]);
+        let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+        const argF = extractValueFormula(v);
+        if (argF && argF.expr && argF.stringResult) {
+          out = D.withFormula(out, argF);
+        }
+        let outSan = (v.sanitizedFor && reached.labels.size > 0) ? new Set(v.sanitizedFor) : null;
+        let isPrim = false;
+        if (v.kind === D.V.INTERVAL) isPrim = true;
+        else if (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' ||
+            v.typeName === 'BigInt' || v.typeName === 'Symbol' || v.typeName === 'String')) {
+          isPrim = true;
+        }
+        if (isPrim) {
+          for (const tok of ['!__proto__', '!constructor', '!prototype']) {
+            if (D.valueExcludesKey(v, tok)) {
+              if (!outSan) outSan = new Set();
+              outSan.add(tok);
+            }
+          }
+          if (v.sanitizedFor) {
+            for (const tok of v.sanitizedFor) {
+              if (D.isKeyExclTok && D.isKeyExclTok(tok) && D.valueExcludesKey(v, tok)) {
+                if (!outSan) outSan = new Set();
+                outSan.add(tok);
+              }
+            }
+          }
+        }
+        if (outSan && outSan.size > 0) {
+          out = D.withSanitizedFor(out, outSan);
+        }
+        if (vVia) out = D.withVia(out, vVia);
+        return out;
+      };
+      const variants = D.disjunctVariants(arg);
+      let acc = null;
+      for (let vi = 0; vi < variants.length; vi++) {
+        const sub = evalStringVariant(variants[vi]);
+        if (!sub || sub.kind === D.V.BOTTOM) continue;
+        acc = acc ? D.join(acc, sub, ctx.typeDB) : sub;
       }
-      if (outSan && outSan.size > 0) {
-        out = D.withSanitizedFor(out, outSan);
-      }
-      if (argVia) out = D.withVia(out, argVia);
-      return { state, value: out };
+      return { state, value: acc || D.opaque([], 'String', loc) };
     }
 
     if (effectiveName === 'Number' && isDirectOrWin) {
@@ -408,6 +456,9 @@ function createCoreGlobals(deps, hooks) {
       if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
         const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'number', loc);
         state = cr.state;
+        if (cr.threw || D.isDefiniteThrow(state)) {
+          return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+        }
         if (cr.value) arg = cr.value;
       }
       if (arg.kind === D.V.CONCRETE) {
@@ -416,6 +467,28 @@ function createCoreGlobals(deps, hooks) {
         }
         const n = Number(arg.value);
         return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), [arg]) };
+      }
+      if (arg.kind === D.V.ONE_OF && Array.isArray(arg.values) && arg.values.length > 0 &&
+          arg.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function' && typeof x !== 'symbol'))) {
+        const seen = new Set();
+        const nums = [];
+        let hasNaN = false;
+        for (let oi = 0; oi < arg.values.length; oi++) {
+          const n = Number(arg.values[oi]);
+          if (Number.isNaN(n)) {
+            if (!hasNaN) { hasNaN = true; nums.push(NaN); }
+          } else if (!seen.has(n)) {
+            seen.add(n);
+            nums.push(n);
+          }
+        }
+        if (nums.length === 1) {
+          const base = Number.isNaN(nums[0])
+            ? D.concrete(NaN, 'number', loc)
+            : D.withFormula(D.concrete(nums[0], 'number', loc), SMT.mkConst(nums[0]));
+          return { state, value: wrapNumResult(base, [arg]) };
+        }
+        return { state, value: wrapNumResult(D.oneOf(nums, 'number', loc), [arg]) };
       }
       if (arg.kind === D.V.INTERVAL) {
         return { state, value: wrapNumResult(arg, [arg]) };

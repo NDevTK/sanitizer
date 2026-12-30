@@ -114,9 +114,9 @@ function refineEq(value, literal) {
       if (value.prefix && !literal.startsWith(value.prefix)) return BOTTOM_VALUE;
       if (value.suffix && !literal.endsWith(value.suffix)) return BOTTOM_VALUE;
       if (value.prefix && value.suffix && literal.length < value.prefix.length + value.suffix.length) return BOTTOM_VALUE;
-      if (value.sanitizedFor && value.sanitizedFor.has('!' + literal)) return BOTTOM_VALUE;
+      if (value.sanitizedFor && (value.sanitizedFor.has('!' + literal) || value.sanitizedFor.has('!str:' + literal))) return BOTTOM_VALUE;
     } else if (value.kind === V.OPAQUE && (value.typeName === 'String' || value.typeName === 'string')) {
-      if (value.sanitizedFor && value.sanitizedFor.has('!' + literal)) return BOTTOM_VALUE;
+      if (value.sanitizedFor && (value.sanitizedFor.has('!' + literal) || value.sanitizedFor.has('!str:' + literal))) return BOTTOM_VALUE;
       if (value.notMatchRe && notMatchReExcludesLiteral(value.notMatchRe, literal)) return BOTTOM_VALUE;
       if (value.strPattern) {
         const sp = value.strPattern;

@@ -1767,8 +1767,9 @@ function collectExternalFileSet(trace) {
     for (let i = 0; i < scripts.length; i++) {
       const s = scripts[i];
       if (!s) continue;
-      if (s.external || s.status === 'loaded' || s.status === 'external' || s.status === 'fetch-failed') {
+      if (s.external || s.status === 'loaded' || s.status === 'fetched' || s.status === 'external' || s.status === 'fetch-failed') {
         if (s.resolvedUrl) ext.add(s.resolvedUrl);
+        if (s.resolvedPath) ext.add(s.resolvedPath);
         if (s.src) ext.add(s.src);
         if (s.url) ext.add(s.url);
       }
@@ -1781,6 +1782,7 @@ function collectExternalFileSet(trace) {
       if (typeof s === 'string') ext.add(s);
       else {
         if (s.resolvedUrl) ext.add(s.resolvedUrl);
+        if (s.resolvedPath) ext.add(s.resolvedPath);
         if (s.url) ext.add(s.url);
         if (s.src) ext.add(s.src);
         if (s.file) ext.add(s.file);

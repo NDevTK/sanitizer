@@ -1000,6 +1000,88 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
           }
         }
       }
+      let finiteSetIndexKey = null;
+      if (blk && !allLoopBlocks.has(bid) &&
+          blk.terminator && (blk.terminator.op === OP.JUMP || blk.terminator.op === OP.RETURN) &&
+          Array.isArray(blk.instructions) && blk.instructions.length > 0) {
+        let definedInBlk = null;
+        for (let ii = 0; ii < blk.instructions.length; ii++) {
+          const it = blk.instructions[ii];
+          if (!it || it.op === OP.PHI) continue;
+          if (it.dest != null) {
+            if (!definedInBlk) definedInBlk = new Set();
+            definedInBlk.add(it.dest);
+          }
+          if (it.op === OP.SET_INDEX && it.key != null && it.value != null &&
+              !(definedInBlk && definedInBlk.has(it.key)) &&
+              definedInBlk && definedInBlk.has(it.value)) {
+            const needed = new Set([it.value]);
+            for (let bi = ii - 1; bi >= 0; bi--) {
+              const prev = blk.instructions[bi];
+              if (!prev || prev.op === OP.PHI || prev.dest == null || !needed.has(prev.dest)) continue;
+              if (typeof prev.left === 'string') needed.add(prev.left);
+              if (typeof prev.right === 'string') needed.add(prev.right);
+              if (typeof prev.operand === 'string') needed.add(prev.operand);
+              if (typeof prev.object === 'string') needed.add(prev.object);
+              if (typeof prev.key === 'string') needed.add(prev.key);
+              if (typeof prev.value === 'string') needed.add(prev.value);
+              if (typeof prev.callee === 'string') needed.add(prev.callee);
+              if (typeof prev.thisArg === 'string') needed.add(prev.thisArg);
+              if (typeof prev.ctor === 'string') needed.add(prev.ctor);
+              if (typeof prev.source === 'string') needed.add(prev.source);
+              if (Array.isArray(prev.args)) {
+                for (let ai = 0; ai < prev.args.length; ai++) {
+                  if (typeof prev.args[ai] === 'string') needed.add(prev.args[ai]);
+                }
+              }
+              if (needed.has(it.key)) break;
+            }
+            if (needed.has(it.key)) {
+              finiteSetIndexKey = it.key;
+              break;
+            }
+          }
+        }
+      }
+      let finiteGetIndexSplits = null;
+      if (blk && Array.isArray(blk.instructions) && blk.instructions.length > 0) {
+        const ins = blk.instructions;
+        const regUsedInInstr = (inst, r) => {
+          if (!inst) return false;
+          if (inst.left === r || inst.right === r || inst.operand === r ||
+              inst.object === r || inst.key === r || inst.value === r ||
+              inst.callee === r || inst.thisArg === r || inst.ctor === r ||
+              inst.source === r) return true;
+          if (Array.isArray(inst.args)) {
+            for (let ai = 0; ai < inst.args.length; ai++) {
+              if (inst.args[ai] === r) return true;
+            }
+          }
+          if (Array.isArray(inst.entries)) {
+            for (let ei = 0; ei < inst.entries.length; ei++) {
+              const e = inst.entries[ei];
+              if (e && (e.valReg === r || e.keyReg === r || e.reg === r)) return true;
+            }
+          }
+          return false;
+        };
+        const term = blk.terminator;
+        for (let ii = 0; ii < ins.length; ii++) {
+          const it = ins[ii];
+          if (!it || it.op !== OP.GET_INDEX || it.key == null || it.dest == null) continue;
+          const kReg = it.key;
+          let usedAfter = !!(term && (term.cond === kReg || term.value === kReg));
+          if (!usedAfter) {
+            for (let jj = ii + 1; jj < ins.length; jj++) {
+              if (regUsedInInstr(ins[jj], kReg)) { usedAfter = true; break; }
+            }
+          }
+          if (usedAfter) {
+            if (!finiteGetIndexSplits) finiteGetIndexSplits = new Set();
+            finiteGetIndexSplits.add(ii);
+          }
+        }
+      }
       const orderFallback = [0, blockOrder.get(bid) || 0];
       blockMeta.set(bid, Object.freeze({
         block: blk,
@@ -1033,6 +1115,8 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
         blockKeepDead,
         isPureVoidReturn,
         ownPhiRegSet,
+        finiteSetIndexKey,
+        finiteGetIndexSplits,
       }));
     }
   }
@@ -3592,8 +3676,27 @@ class WorklistSession {
           resumeNextActive = resumed.nextActive;
           resumeNestedCall = resumed.nestedResume || null;
         } else {
-          activeStates = null;
-          singleState = D.unfreezeState(state);
+          const fKeyReg = (bm && bm.finiteSetIndexKey && maxIntraBlockSplits >= 2) ? bm.finiteSetIndexKey : null;
+          const fKeyVal = fKeyReg ? D.getReg(state, fKeyReg) : null;
+          if (fKeyVal && fKeyVal.kind === D.V.ONE_OF && Array.isArray(fKeyVal.values) &&
+              fKeyVal.values.length >= 2 && fKeyVal.values.length <= maxIntraBlockSplits &&
+              fKeyVal.values.every(x => typeof x === 'string' || typeof x === 'number')) {
+            activeStates = [];
+            for (let vi = 0; vi < fKeyVal.values.length; vi++) {
+              const x = fKeyVal.values[vi];
+              let cv = D.concrete(x, typeof x, fKeyVal.provenance, fKeyVal.labels);
+              if (D.preserveValueMeta) cv = D.preserveValueMeta(fKeyVal, cv);
+              activeStates.push({
+                state: D.unfreezeState(D.refineReg(state, fKeyReg, cv)),
+                instrThrew: false,
+                threwRoutedToCheck: false,
+              });
+            }
+            singleState = null;
+          } else {
+            activeStates = null;
+            singleState = D.unfreezeState(state);
+          }
           singleThrew = false;
           singleRouted = false;
           resumeIi = 0;
@@ -3619,6 +3722,68 @@ class WorklistSession {
         for (let ii = resumeIi; ii < instrs.length; ii++) {
           const instr = instrs[ii];
           if (instr.op === OP.PHI) continue;
+          if ((ii > resumeIi || (!resumeNextActive && resumeAi === 0 && !resumingInstr)) &&
+              bm && bm.finiteGetIndexSplits && bm.finiteGetIndexSplits.has(ii) && maxIntraBlockSplits >= 2) {
+            const kReg = instr.key;
+            if (activeStates) {
+              let canExpand = false;
+              let projected = 0;
+              for (let ei = 0; ei < activeStates.length; ei++) {
+                const ent = activeStates[ei];
+                const kv = (!ent.instrThrew && ent.state) ? D.getReg(ent.state, kReg) : null;
+                if (kv && kv.kind === D.V.ONE_OF && Array.isArray(kv.values) &&
+                    kv.values.length >= 2 && kv.values.length <= maxIntraBlockSplits &&
+                    kv.values.every(x => typeof x === 'string' || typeof x === 'number')) {
+                  canExpand = true;
+                  projected += kv.values.length;
+                } else {
+                  projected += 1;
+                }
+              }
+              if (canExpand && projected <= maxIntraBlockSplits) {
+                const expanded = [];
+                for (let ei = 0; ei < activeStates.length; ei++) {
+                  const ent = activeStates[ei];
+                  const kv = (!ent.instrThrew && ent.state) ? D.getReg(ent.state, kReg) : null;
+                  if (kv && kv.kind === D.V.ONE_OF && Array.isArray(kv.values) &&
+                      kv.values.length >= 2 && kv.values.length <= maxIntraBlockSplits &&
+                      kv.values.every(x => typeof x === 'string' || typeof x === 'number')) {
+                    for (let vi = 0; vi < kv.values.length; vi++) {
+                      const x = kv.values[vi];
+                      let cv = D.concrete(x, typeof x, kv.provenance, kv.labels);
+                      if (D.preserveValueMeta) cv = D.preserveValueMeta(kv, cv);
+                      expanded.push({
+                        state: D.unfreezeState(D.refineReg(ent.state, kReg, cv)),
+                        instrThrew: false,
+                        threwRoutedToCheck: false,
+                      });
+                    }
+                  } else {
+                    expanded.push(ent);
+                  }
+                }
+                activeStates = expanded;
+              }
+            } else if (!singleThrew && singleState) {
+              const kv = D.getReg(singleState, kReg);
+              if (kv && kv.kind === D.V.ONE_OF && Array.isArray(kv.values) &&
+                  kv.values.length >= 2 && kv.values.length <= maxIntraBlockSplits &&
+                  kv.values.every(x => typeof x === 'string' || typeof x === 'number')) {
+                activeStates = [];
+                for (let vi = 0; vi < kv.values.length; vi++) {
+                  const x = kv.values[vi];
+                  let cv = D.concrete(x, typeof x, kv.provenance, kv.labels);
+                  if (D.preserveValueMeta) cv = D.preserveValueMeta(kv, cv);
+                  activeStates.push({
+                    state: D.unfreezeState(D.refineReg(singleState, kReg, cv)),
+                    instrThrew: false,
+                    threwRoutedToCheck: false,
+                  });
+                }
+                singleState = null;
+              }
+            }
+          }
           let nextActive = (ii === resumeIi && resumeNextActive) ? resumeNextActive : null;
           const startAi = (ii === resumeIi) ? resumeAi : 0;
           const nActive = activeStates ? activeStates.length : 1;

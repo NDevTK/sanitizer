@@ -620,16 +620,59 @@ function createInstanceof(deps) {
       }
       return null;
     };
+    const isDefPrimCtor = (cv) => {
+      if (!cv) return false;
+      if (cv.kind === D.V.CONCRETE) {
+        return cv.value === null || (typeof cv.value !== 'object' && typeof cv.value !== 'function');
+      }
+      if (cv.kind === D.V.ONE_OF) {
+        return Array.isArray(cv.values) && cv.values.length > 0 &&
+          cv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+      }
+      if (cv.kind === D.V.INTERVAL || cv.kind === D.V.STR_PATTERN) return true;
+      if (cv.kind === D.V.OPAQUE) {
+        if (cv.typeNames && cv.typeNames.size > 1) {
+          for (const tn of cv.typeNames) {
+            if (!isPrimOpaque(tn) && tn !== 'Undefined' && tn !== 'undefined' && tn !== 'Null' && tn !== 'null') {
+              return false;
+            }
+          }
+          return true;
+        }
+        return !!(cv.typeName && (isPrimOpaque(cv.typeName) ||
+          cv.typeName === 'Undefined' || cv.typeName === 'undefined' ||
+          cv.typeName === 'Null' || cv.typeName === 'null'));
+      }
+      return false;
+    };
     let acc = null;
+    let anyPrimCtor = false;
+    let anyUnknown = false;
     for (let oi = 0; oi < expandedObjs.length; oi++) {
       const entry = expandedObjs[oi];
       for (let ci = 0; ci < ctorVars.length; ci++) {
         const cv = ctorVars[ci];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
+        if (isDefPrimCtor(cv)) {
+          anyPrimCtor = true;
+          continue;
+        }
         const r = await evalPair(entry.ov, cv, entry.isDirectProto);
-        if (!r) return { state, value: null };
+        if (!r) { anyUnknown = true; break; }
         acc = acc ? D.join(acc, r) : r;
       }
+      if (anyUnknown) break;
+    }
+    if (anyUnknown) {
+      if (anyPrimCtor) state = markMayThrow(state);
+      return { state, value: null };
+    }
+    if (anyPrimCtor) {
+      if (!acc) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return { state, value: D.bottom(), threw: true };
+      }
+      state = markMayThrow(state);
     }
     return { state, value: acc };
   }

@@ -537,9 +537,14 @@ function createConstruct(deps) {
           let added = false;
           if (customProto) {
             for (const pv of D.disjunctVariants(customProto)) {
-              if (pv && pv.kind === D.V.OBJECT && pv.objId) { protoSet.add(pv.objId); added = true; }
-              else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) { protoSet.add(null); added = true; }
-              else {
+              if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+                protoSet.add(pv.objId);
+                if (pv.objId === pov.fnCell + ':proto') seedImplicitCtor(pv.objId, pov);
+                added = true;
+              } else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+                protoSet.add(null);
+                added = true;
+              } else {
                 const pid = pov.fnCell + ':proto';
                 protoSet.add(pid);
                 seedImplicitCtor(pid, pov);
