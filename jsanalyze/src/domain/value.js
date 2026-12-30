@@ -32,6 +32,7 @@ const {
   sanitizedForEqual,
   sanitizedForLeq,
   typeChainIncludes,
+  singletonTypeSet,
   isUntypedOpaque,
   PLAIN_JS_OPAQUE_TYPES,
   isPlainJsOpaque,
@@ -1343,6 +1344,51 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     if (unique.length === 1) return unique[0];
   }
 
+  // Fast path for non-subsuming 2-variant disjuncts (e.g. `Object | Object`,
+  // `Object | null`, `Object | undefined`, `Closure | Closure`): neither
+  // variant can subsume the other and neither carries `inBoundsOf`, so skip
+  // the full subsumption classification loop and build the envelope directly.
+  if (unique.length === 2) {
+    const u0 = unique[0];
+    const u1 = unique[1];
+    const k0 = u0.kind;
+    const k1 = u1.kind;
+    const isRef0 = k0 === V.OBJECT || k0 === V.CLOSURE || k0 === V.BOUND_METHOD;
+    const isRef1 = k1 === V.OBJECT || k1 === V.CLOSURE || k1 === V.BOUND_METHOD;
+    const isNullish0 = k0 === V.CONCRETE && (u0.value === null || u0.value === undefined);
+    const isNullish1 = k1 === V.CONCRETE && (u1.value === null || u1.value === undefined);
+    if ((isRef0 && (isRef1 || isNullish1)) || (isNullish0 && isRef1)) {
+      if ((!u0.labels || u0.labels.size === 0) && (!u1.labels || u1.labels.size === 0) &&
+          !u0.sanitizedFor && !u1.sanitizedFor && !u0._via && !u1._via &&
+          (!u0.assumptionIds || u0.assumptionIds.length === 0) &&
+          (!u1.assumptionIds || u1.assumptionIds.length === 0) &&
+          !u0.typeNames && !u1.typeNames) {
+        if (!alreadySorted && cmpVariantKeys(u0, u1) > 0) {
+          unique[0] = u1;
+          unique[1] = u0;
+        }
+        const env2 = {
+          kind: V.DISJUNCT,
+          variants: Object.freeze(unique),
+          typeName: null,
+          provenance: provenance ? freezeProvenance(provenance) : mergeProvenance(unique[0], unique[1]),
+          labels: EMPTY_LABELS,
+          assumptionIds: EMPTY_IDS,
+        };
+        const t0 = u0.typeName;
+        const t1 = u1.typeName;
+        if (t0 && t1) {
+          env2.typeNames = t0 === t1 ? singletonTypeSet(t0) : freezeSet([t0, t1]);
+        } else if (t0) {
+          env2.typeNames = singletonTypeSet(t0);
+        } else if (t1) {
+          env2.typeNames = singletonTypeSet(t1);
+        }
+        return Object.freeze(env2);
+      }
+    }
+  }
+
   // Exact set-theoretic subsumption and merging of pure primitive/interval/
   // string-pattern/opaque variants: `{x} ⊆ S`, `S1 ⊆ ⋃ U_j`, `[a, b] ⊆ [c, d]`,
   // `Concrete/OneOf/Interval ⊆ Opaque(PrimType)`, `Opaque(PlainType) ⊆ Opaque(null)`,
@@ -1354,6 +1400,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
   // require identical label sets (`sameLabelsAndSan`).
   let oneOfCount = 0;
   let intervalCount = 0;
+  let ibCount = 0;
   let ivTaintMask = 0; // bit 1 = untainted, bit 2 = tainted
   let concUntaintedMask = 0;
   let concTaintedMask = 0;
@@ -1372,6 +1419,10 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     const u = unique[i];
     const k = u.kind;
     if (k === V.OBJECT || k === V.CLOSURE || k === V.BOUND_METHOD) continue;
+    if (u.inBoundsOf && u.inBoundsOf.size > 0 && !u.formula &&
+        (k === V.CONCRETE || k === V.ONE_OF || k === V.INTERVAL)) {
+      ibCount++;
+    }
     const isTainted = !!(u.labels && u.labels.size > 0);
     const tBit = isTainted ? 2 : 1;
     if (k === V.ONE_OF) {
@@ -1877,49 +1928,39 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       if (unique.length === 1) return unique[0];
     }
   }
-  if (unique.length >= 2) {
-    let ibCount = 0;
+  if (unique.length >= 2 && ibCount >= 2) {
+    const ibKeyOf = (v) => Array.from(v.inBoundsOf).sort().join('\0');
+    const byIb = new Map();
+    const droppedIb = new Array(unique.length).fill(false);
+    let mergedIb = false;
     for (let i = 0; i < unique.length; i++) {
       const v = unique[i];
-      if (v && v.inBoundsOf && v.inBoundsOf.size > 0 && !v.formula &&
-          (v.kind === V.CONCRETE || v.kind === V.ONE_OF || v.kind === V.INTERVAL)) {
-        ibCount++;
+      if (!v || !v.inBoundsOf || v.inBoundsOf.size === 0 || v.formula) continue;
+      const isNum = (v.kind === V.CONCRETE && typeof v.value === 'number' && !Number.isNaN(v.value)) ||
+        (v.kind === V.ONE_OF && v.typeName === 'number' && Array.isArray(v.values) && v.values.length > 0) ||
+        v.kind === V.INTERVAL;
+      if (!isNum) continue;
+      const k = ibKeyOf(v);
+      const prevIdx = byIb.get(k);
+      if (prevIdx !== undefined) {
+        unique[prevIdx] = join(unique[prevIdx], v, db, _memo);
+        alreadySorted = false;
+        droppedIb[i] = true;
+        mergedIb = true;
+      } else {
+        byIb.set(k, i);
       }
     }
-    if (ibCount >= 2) {
-      const ibKeyOf = (v) => Array.from(v.inBoundsOf).sort().join('\0');
-      const byIb = new Map();
-      const droppedIb = new Array(unique.length).fill(false);
-      let mergedIb = false;
+    if (mergedIb) {
+      let wIdx = 0;
       for (let i = 0; i < unique.length; i++) {
-        const v = unique[i];
-        if (!v || !v.inBoundsOf || v.inBoundsOf.size === 0 || v.formula) continue;
-        const isNum = (v.kind === V.CONCRETE && typeof v.value === 'number' && !Number.isNaN(v.value)) ||
-          (v.kind === V.ONE_OF && v.typeName === 'number' && Array.isArray(v.values) && v.values.length > 0) ||
-          v.kind === V.INTERVAL;
-        if (!isNum) continue;
-        const k = ibKeyOf(v);
-        const prevIdx = byIb.get(k);
-        if (prevIdx !== undefined) {
-          unique[prevIdx] = join(unique[prevIdx], v, db, _memo);
-          alreadySorted = false;
-          droppedIb[i] = true;
-          mergedIb = true;
-        } else {
-          byIb.set(k, i);
+        if (!droppedIb[i]) {
+          unique[wIdx] = unique[i];
+          wIdx++;
         }
       }
-      if (mergedIb) {
-        let wIdx = 0;
-        for (let i = 0; i < unique.length; i++) {
-          if (!droppedIb[i]) {
-            unique[wIdx] = unique[i];
-            wIdx++;
-          }
-        }
-        unique.length = wIdx;
-        if (unique.length === 1) return unique[0];
-      }
+      unique.length = wIdx;
+      if (unique.length === 1) return unique[0];
     }
   }
 
@@ -2118,7 +2159,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     if (viaAcc && viaAcc.length > 0) env._via = viaAcc;
   }
   if (unionTypes && unionTypes.size > 0) env.typeNames = freezeSet(unionTypes);
-  else if (singleType) env.typeNames = freezeSet([singleType]);
+  else if (singleType) env.typeNames = singletonTypeSet(singleType);
   if (sanAcc && sanAcc.size > 0) env.sanitizedFor = sanAcc;
   return Object.freeze(env);
 }

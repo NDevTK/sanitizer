@@ -166,9 +166,84 @@ function sameAssumptionIds(a, b) {
 }
 
 const _cellFieldParent = new WeakMap();
+const FIELD_PARENT_MAX_HOPS = 16;
 
 function getCellFieldParent(fields) {
   return fields ? (_cellFieldParent.get(fields) || null) : null;
+}
+
+function _dedupSmallKeyList(keysA, lenA, keysB) {
+  const lenB = keysB ? keysB.length : 0;
+  const total = lenA + lenB;
+  if (total <= 1) return lenA === 1 ? [keysA[0]] : (lenB === 1 ? [keysB[0]] : []);
+  if (total <= 4) {
+    const out = [];
+    for (let i = 0; i < lenA; i++) {
+      const k = keysA[i];
+      if (out.indexOf(k) === -1) out.push(k);
+    }
+    for (let i = 0; i < lenB; i++) {
+      const k = keysB[i];
+      if (out.indexOf(k) === -1) out.push(k);
+    }
+    return out;
+  }
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < lenA; i++) {
+    const k = keysA[i];
+    if (!seen.has(k)) { seen.add(k); out.push(k); }
+  }
+  for (let i = 0; i < lenB; i++) {
+    const k = keysB[i];
+    if (!seen.has(k)) { seen.add(k); out.push(k); }
+  }
+  return out;
+}
+
+// Return the deduplicated list of keys that may differ (in presence or value)
+// between two frozen null-prototype field maps `ma` and `mb` derived within
+// `FIELD_PARENT_MAX_HOPS` single-key steps of a common ancestor via
+// `_cellFieldParent`, or `null` if no ancestor link is found within budget.
+function findFieldMapDiffKeys(ma, mb) {
+  if (!ma || !mb || ma === mb) return null;
+  const pa = _cellFieldParent.get(ma);
+  if (pa && pa.prev === mb) return [pa.key];
+  const pb = _cellFieldParent.get(mb);
+  if (pb) {
+    if (pb.prev === ma) return [pb.key];
+    if (pa && pa.prev === pb.prev) {
+      return pa.key === pb.key ? [pa.key] : [pa.key, pb.key];
+    }
+  }
+  if (!pa && !pb) return null;
+  const aNodes = [ma];
+  const aKeys = [];
+  let curA = ma;
+  for (let steps = 0; steps < FIELD_PARENT_MAX_HOPS; steps++) {
+    const p = steps === 0 ? pa : _cellFieldParent.get(curA);
+    if (!p) break;
+    aKeys.push(p.key);
+    curA = p.prev;
+    if (curA === mb) {
+      return _dedupSmallKeyList(aKeys, aKeys.length, null);
+    }
+    aNodes.push(curA);
+  }
+  if (!pb) return null;
+  const bKeys = [];
+  let curB = mb;
+  for (let steps = 0; steps < FIELD_PARENT_MAX_HOPS; steps++) {
+    const p = steps === 0 ? pb : _cellFieldParent.get(curB);
+    if (!p) break;
+    bKeys.push(p.key);
+    curB = p.prev;
+    const hitIdx = aNodes.indexOf(curB);
+    if (hitIdx >= 0) {
+      return _dedupSmallKeyList(aKeys, hitIdx, bKeys);
+    }
+  }
+  return null;
 }
 
 function cellWithMap(cell, mapName, key, value, weak) {
@@ -214,13 +289,15 @@ function cellWithMap(cell, mapName, key, value, weak) {
       let h2 = ph.h2;
       let count = ph.count;
       if (hadPrevKey) {
-        h1 = (h1 - mapEntryHash1(key, prevVal)) >>> 0;
-        h2 = (h2 - mapEntryHash2(key, prevVal)) >>> 0;
+        const pfp = prevVal ? valueFingerprint(prevVal, true) : '\x00';
+        h1 = (h1 - mapEntryHash1Fp(key, pfp)) >>> 0;
+        h2 = (h2 - mapEntryHash2Fp(key, pfp)) >>> 0;
       } else {
         count++;
       }
-      h1 = (h1 + mapEntryHash1(key, value)) >>> 0;
-      h2 = (h2 + mapEntryHash2(key, value)) >>> 0;
+      const vfp = value ? valueFingerprint(value, true) : '\x00';
+      h1 = (h1 + mapEntryHash1Fp(key, vfp)) >>> 0;
+      h2 = (h2 + mapEntryHash2Fp(key, vfp)) >>> 0;
       _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
     }
   }
@@ -298,8 +375,9 @@ function cellDeleteMap(cell, mapName) {
     const k = delKeys[i];
     if (ph && Object.prototype.hasOwnProperty.call(next, k)) {
       const pv = next[k];
-      h1 = (h1 - mapEntryHash1(k, pv)) >>> 0;
-      h2 = (h2 - mapEntryHash2(k, pv)) >>> 0;
+      const pfp = pv ? valueFingerprint(pv, true) : '\x00';
+      h1 = (h1 - mapEntryHash1Fp(k, pfp)) >>> 0;
+      h2 = (h2 - mapEntryHash2Fp(k, pfp)) >>> 0;
       count--;
     }
     delete next[k];
@@ -308,6 +386,9 @@ function cellDeleteMap(cell, mapName) {
   const keepMap = mapName === 'fields' || (ph ? count > 0 : Object.keys(next).length > 0);
   if (keepMap) {
     const frozenNext = Object.freeze(next);
+    if (mapName === 'fields' && prev && delKeys.length === 1) {
+      _cellFieldParent.set(frozenNext, { prev, key: delKeys[0] });
+    }
     if (ph) _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
     patch[mapName] = frozenNext;
   } else {
@@ -516,7 +597,11 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
           }
         }
         if (mName === 'fields' || Object.keys(next).length > 0) {
-          out[mName] = Object.freeze(next);
+          const frozenNext = Object.freeze(next);
+          if (mName === 'fields' && cell.fields && keys.length === 1) {
+            _cellFieldParent.set(frozenNext, { prev: cell.fields, key: keys[0] });
+          }
+          out[mName] = frozenNext;
         } else {
           delete out[mName];
         }
@@ -761,6 +846,134 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
   let lastMerged = null;
   const mbNullProto = !!(mb && Object.getPrototypeOf(mb) === null);
   const maNullProto = !!(ma && Object.getPrototypeOf(ma) === null);
+  const diffKeys = (maNullProto && mbNullProto) ? findFieldMapDiffKeys(ma, mb) : null;
+  if (diffKeys !== null) {
+    let base = null;
+    let baseChangedCount = 0;
+    let baseSingleKey = null;
+    let baseSingleHad = false;
+    let baseSinglePrev = undefined;
+    let baseSingleNext = undefined;
+    for (let di = 0; di < diffKeys.length; di++) {
+      const k = diffKeys[di];
+      const hasA = ma[k] !== undefined || hasOwnProp(ma, k);
+      const hasB = mb[k] !== undefined || hasOwnProp(mb, k);
+      if (!hasA && !hasB) continue;
+      const rawA = hasA ? ma[k] : undefined;
+      const rawB = hasB ? mb[k] : undefined;
+      if (hasA && hasB && rawA && rawA === rawB) continue;
+      const fa = hasA ? (rawA || bottom()) : bottom();
+      const fb = hasB ? (rawB || bottom()) : bottom();
+      let merged;
+      if (!hasB) {
+        merged = fa;
+      } else if (!hasA) {
+        merged = fb;
+      } else if (fa === fb) {
+        merged = fa;
+      } else if (fa === lastA && fb === lastB && lastHasA && lastHasB && sameAsA === lastSameAsA) {
+        merged = lastMerged;
+      } else {
+        merged = isWidening ? widen(fa, fb, db) : comb(fa, fb, db);
+        if (!merged.formula) {
+          const sameFormulaExpr = !!(fa.formula && fb.formula && fa.formula.expr === fb.formula.expr);
+          const maybeGuard = canGuardPath && symbolicDenotation(fa) && symbolicDenotation(fb);
+          const maybePreferSym = preferSym && !!(fa.formula || fb.formula);
+          if (sameFormulaExpr || maybeGuard || maybePreferSym) {
+            if (equals(fa, fb)) {
+              if (sameFormulaExpr) merged = withFormula(merged, fa.formula);
+            } else {
+              const guard = maybeGuard ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
+              if (guard) {
+                merged = withFormula(merged, guard);
+              } else if (maybePreferSym) {
+                const pick = preferSymbolicDenotation(fa, fb);
+                if (pick) merged = withFormula(merged, pick);
+              }
+            }
+          }
+        }
+        if (merged !== rawA && sameAssumptionIds(merged, rawA) && valueEquivalentForMerge(merged, rawA)) {
+          merged = rawA;
+        } else if (!sameAsA && merged !== rawB && sameAssumptionIds(merged, rawB) && valueEquivalentForMerge(merged, rawB)) {
+          merged = rawB;
+        }
+        lastA = fa;
+        lastB = fb;
+        lastHasA = true;
+        lastHasB = true;
+        lastSameAsA = sameAsA;
+        lastMerged = merged;
+      }
+      const wasSameAsA = sameAsA;
+      const wasSameAsB = sameAsB;
+      if (sameAsA && (!hasA || merged !== rawA)) sameAsA = false;
+      if (sameAsB && (!hasB || merged !== rawB)) sameAsB = false;
+      if (out) {
+        const hasBase = base === ma ? hasA : hasB;
+        const rawBase = base === ma ? rawA : rawB;
+        if (!hasBase || merged !== rawBase) {
+          out[k] = merged;
+          baseChangedCount++;
+          baseSingleKey = k;
+          baseSingleHad = hasBase;
+          baseSinglePrev = rawBase;
+          baseSingleNext = merged;
+        }
+      } else if (!sameAsA && !sameAsB) {
+        base = wasSameAsA ? ma : mb;
+        out = Object.assign(Object.create(null), base);
+        const hasBase = base === ma ? hasA : hasB;
+        const rawBase = base === ma ? rawA : rawB;
+        out[k] = merged;
+        if (!hasBase || merged !== rawBase) {
+          baseChangedCount = 1;
+          baseSingleKey = k;
+          baseSingleHad = hasBase;
+          baseSinglePrev = rawBase;
+          baseSingleNext = merged;
+        }
+      }
+    }
+    if (sameAsA) {
+      if (!alwaysReturn) {
+        let anyK = false;
+        for (const _ in ma) { anyK = true; break; }
+        if (!anyK) return undefined;
+      }
+      return ma;
+    }
+    if (sameAsB) {
+      if (!alwaysReturn) {
+        let anyK = false;
+        for (const _ in mb) { anyK = true; break; }
+        if (!anyK) return undefined;
+      }
+      return mb;
+    }
+    const frozenOut = Object.freeze(out);
+    if (base && baseChangedCount === 1 && baseSingleKey !== null) {
+      _cellFieldParent.set(frozenOut, { prev: base, key: baseSingleKey });
+      const ph = _valueMapHashMemo.get(base);
+      if (ph) {
+        let h1 = ph.h1;
+        let h2 = ph.h2;
+        let count = ph.count;
+        if (baseSingleHad) {
+          const pfp = baseSinglePrev ? valueFingerprint(baseSinglePrev, true) : '\x00';
+          h1 = (h1 - mapEntryHash1Fp(baseSingleKey, pfp)) >>> 0;
+          h2 = (h2 - mapEntryHash2Fp(baseSingleKey, pfp)) >>> 0;
+        } else {
+          count++;
+        }
+        const nfp = baseSingleNext ? valueFingerprint(baseSingleNext, true) : '\x00';
+        h1 = (h1 + mapEntryHash1Fp(baseSingleKey, nfp)) >>> 0;
+        h2 = (h2 + mapEntryHash2Fp(baseSingleKey, nfp)) >>> 0;
+        _valueMapHashMemo.set(frozenOut, { count, h1, h2 });
+      }
+    }
+    return frozenOut;
+  }
   if (ma) {
     for (const k in ma) {
       keyCount++;
@@ -1440,16 +1653,55 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
     } else {
       let mergedMAF = null;
       const isArr = cell.kind === 'Array' || a.kind === 'Array' || b.kind === 'Array';
-      for (const k in cell.fields) {
-        if (isArr && k === 'length') continue;
-        if ((a.maybeAbsentFields && a.maybeAbsentFields.has(k)) ||
-            (b.maybeAbsentFields && b.maybeAbsentFields.has(k)) ||
-            !cellHasOwnField(a, k) || !cellHasOwnField(b, k)) {
-          if (!mergedMAF) mergedMAF = new Set();
-          mergedMAF.add(k);
+      const mafDiffKeys = (a.fields && b.fields) ? findFieldMapDiffKeys(a.fields, b.fields) : null;
+      if (mafDiffKeys !== null) {
+        if (a.maybeAbsentFields) {
+          for (const k of a.maybeAbsentFields) {
+            if (isArr && k === 'length') continue;
+            if (hasOwnProp(cell.fields, k)) {
+              if (!mergedMAF) mergedMAF = new Set();
+              mergedMAF.add(k);
+            }
+          }
+        }
+        if (b.maybeAbsentFields && b.maybeAbsentFields !== a.maybeAbsentFields) {
+          for (const k of b.maybeAbsentFields) {
+            if (isArr && k === 'length') continue;
+            if (hasOwnProp(cell.fields, k)) {
+              if (!mergedMAF) mergedMAF = new Set();
+              mergedMAF.add(k);
+            }
+          }
+        }
+        for (let di = 0; di < mafDiffKeys.length; di++) {
+          const k = mafDiffKeys[di];
+          if (isArr && k === 'length') continue;
+          if (!hasOwnProp(cell.fields, k)) continue;
+          if (!cellHasOwnField(a, k) || !cellHasOwnField(b, k)) {
+            if (!mergedMAF) mergedMAF = new Set();
+            mergedMAF.add(k);
+          }
+        }
+      } else {
+        for (const k in cell.fields) {
+          if (isArr && k === 'length') continue;
+          if ((a.maybeAbsentFields && a.maybeAbsentFields.has(k)) ||
+              (b.maybeAbsentFields && b.maybeAbsentFields.has(k)) ||
+              !cellHasOwnField(a, k) || !cellHasOwnField(b, k)) {
+            if (!mergedMAF) mergedMAF = new Set();
+            mergedMAF.add(k);
+          }
         }
       }
-      if (mergedMAF && mergedMAF.size > 0) cell.maybeAbsentFields = freezeSet(mergedMAF);
+      if (mergedMAF && mergedMAF.size > 0) {
+        if (a.maybeAbsentFields && setsEqual(mergedMAF, a.maybeAbsentFields)) {
+          cell.maybeAbsentFields = a.maybeAbsentFields;
+        } else if (b.maybeAbsentFields && setsEqual(mergedMAF, b.maybeAbsentFields)) {
+          cell.maybeAbsentFields = b.maybeAbsentFields;
+        } else {
+          cell.maybeAbsentFields = freezeSet(mergedMAF);
+        }
+      }
     }
   }
   if (sameAsA && !setsEqual(cell.maybeAbsentFields, a.maybeAbsentFields)) sameAsA = false;
@@ -1554,6 +1806,22 @@ function widenObject(a, b, pathA, pathB, opts) {
 function valueMapLeq(ma, mb, db, ignoreAssumptions) {
   if (ma === mb) return true;
   if (!ma) return true;
+  const diffKeys = mb ? findFieldMapDiffKeys(ma, mb) : null;
+  if (diffKeys !== null) {
+    let lastA = null;
+    let lastB = null;
+    for (let di = 0; di < diffKeys.length; di++) {
+      const f = diffKeys[di];
+      if (!hasOwnProp(ma, f)) continue;
+      const va = ma[f] || bottom();
+      const vb = mb[f] || bottom();
+      if (va === vb || (va === lastA && vb === lastB)) continue;
+      if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
+      lastA = va;
+      lastB = vb;
+    }
+    return true;
+  }
   let lastA = null;
   let lastB = null;
   for (const f in ma) {
@@ -1704,11 +1972,23 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
         }
       }
     }
-    if (cb.fields) {
-      for (const k in cb.fields) {
-        if (isArr && k === 'length') continue;
-        if (!cellHasOwnField(ca, k) && !(cb.maybeAbsentFields && cb.maybeAbsentFields.has(k))) {
-          return false;
+    if (cb.fields && ca.fields !== cb.fields) {
+      const fDiffKeys = ca.fields ? findFieldMapDiffKeys(ca.fields, cb.fields) : null;
+      if (fDiffKeys !== null) {
+        for (let di = 0; di < fDiffKeys.length; di++) {
+          const k = fDiffKeys[di];
+          if (isArr && k === 'length') continue;
+          if (!hasOwnProp(cb.fields, k)) continue;
+          if (!cellHasOwnField(ca, k) && !(cb.maybeAbsentFields && cb.maybeAbsentFields.has(k))) {
+            return false;
+          }
+        }
+      } else {
+        for (const k in cb.fields) {
+          if (isArr && k === 'length') continue;
+          if (!cellHasOwnField(ca, k) && !(cb.maybeAbsentFields && cb.maybeAbsentFields.has(k))) {
+            return false;
+          }
         }
       }
     }
@@ -1815,15 +2095,37 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
       if (hit !== undefined) return hit;
     }
   }
-  const ka = ma ? Object.keys(ma) : [];
-  const kb = mb ? Object.keys(mb) : [];
-  let ok = ka.length === kb.length;
-  if (ok) {
-    for (let i = 0; i < ka.length; i++) {
-      const k = ka[i];
-      if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) { ok = false; break; }
+  let ok = true;
+  const diffKeys = (ma && mb) ? findFieldMapDiffKeys(ma, mb) : null;
+  if (diffKeys !== null) {
+    for (let di = 0; di < diffKeys.length; di++) {
+      const k = diffKeys[di];
+      const hasA = Object.prototype.hasOwnProperty.call(ma, k);
+      const hasB = Object.prototype.hasOwnProperty.call(mb, k);
+      if (hasA !== hasB) { ok = false; break; }
+      if (!hasA) continue;
       if (!valueEquivalentForMerge(ma[k], mb[k])) { ok = false; break; }
       if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) { ok = false; break; }
+    }
+  } else {
+    let cntA = 0;
+    if (ma) {
+      for (const k in ma) {
+        if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+        cntA++;
+        if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) { ok = false; break; }
+        if (!valueEquivalentForMerge(ma[k], mb[k])) { ok = false; break; }
+        if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) { ok = false; break; }
+      }
+    }
+    if (ok) {
+      let cntB = 0;
+      if (mb) {
+        for (const k in mb) {
+          if (Object.prototype.hasOwnProperty.call(mb, k)) cntB++;
+        }
+      }
+      if (cntA !== cntB) ok = false;
     }
   }
   if (cacheable) {
@@ -1843,6 +2145,9 @@ const AUX_META_ALL = 31;
 
 const _cellCacheFpMemos = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
 const _cellStructCacheFpMemos = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
+const _cellsEquivCacheByMask = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
+const _cellStructEquivCacheByMask = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
+const _cellFieldsFpCacheByMask = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
 const _valueMapHashMemo = new WeakMap();
 
 function fnvMixStr1(seed, s) {
@@ -1862,8 +2167,7 @@ function fnvMixStr2(seed, s) {
   return h;
 }
 
-function mapEntryHash1(k, v) {
-  const vfp = v ? valueFingerprint(v, true) : '\x00';
+function mapEntryHash1Fp(k, vfp) {
   let h = fnvMixStr1(2166136261, k);
   h ^= 0x1d;
   h = Math.imul(h, 16777619) >>> 0;
@@ -1874,8 +2178,7 @@ function mapEntryHash1(k, v) {
   return h >>> 0;
 }
 
-function mapEntryHash2(k, v) {
-  const vfp = v ? valueFingerprint(v, true) : '\x00';
+function mapEntryHash2Fp(k, vfp) {
   let h = fnvMixStr2(0x9e3779b9, k);
   h = Math.imul(h ^ 0x1d, 3266489917) >>> 0;
   h = fnvMixStr2(h, vfp);
@@ -1895,9 +2198,10 @@ function valueMapHash(m) {
   for (const k in m) {
     if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
     const v = m[k];
+    const vfp = v ? valueFingerprint(v, true) : '\x00';
     count++;
-    h1 = (h1 + mapEntryHash1(k, v)) >>> 0;
-    h2 = (h2 + mapEntryHash2(k, v)) >>> 0;
+    h1 = (h1 + mapEntryHash1Fp(k, vfp)) >>> 0;
+    h2 = (h2 + mapEntryHash2Fp(k, vfp)) >>> 0;
   }
   const res = { count, h1, h2 };
   if (Object.isFrozen(m)) _valueMapHashMemo.set(m, res);
@@ -2065,6 +2369,28 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const cacheable = Object.isFrozen(ca) && Object.isFrozen(cb);
+  let rootCache = null;
+  if (cacheable) {
+    rootCache = _cellsEquivCacheByMask[effMask];
+    if (rootCache) {
+      const byB = rootCache.get(ca);
+      if (byB) {
+        const hit = byB.get(cb);
+        if (hit !== undefined) return hit;
+      }
+    }
+  }
+  const ok = _cellsEquivalentForCacheCore(ca, cb, effMask);
+  if (cacheable && rootCache) {
+    let byB = rootCache.get(ca);
+    if (!byB) { byB = new WeakMap(); rootCache.set(ca, byB); }
+    byB.set(cb, ok);
+  }
+  return ok;
+}
+
+function _cellsEquivalentForCacheCore(ca, cb, effMask) {
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || ca.builtinBase !== cb.builtinBase || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
@@ -2105,6 +2431,23 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
     if (caCount !== cbCount) return false;
     if (caCount === 0) continue;
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
+    const diffKeys = (!isMeta && mName === 'fields') ? findFieldMapDiffKeys(ma, mb) : null;
+    if (diffKeys !== null) {
+      for (let di = 0; di < diffKeys.length; di++) {
+        const k = diffKeys[di];
+        const hasA = Object.prototype.hasOwnProperty.call(ma, k);
+        const hasB = Object.prototype.hasOwnProperty.call(mb, k);
+        if (hasA !== hasB) return false;
+        if (!hasA) continue;
+        const va = ma[k];
+        const vb = mb[k];
+        if (va === vb) continue;
+        if ((va ? valueFingerprint(va, true) : '\x00') !== (vb ? valueFingerprint(vb, true) : '\x00')) {
+          return false;
+        }
+      }
+      continue;
+    }
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
       if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
@@ -2128,55 +2471,28 @@ function metaMapHashFiltered(m, auxMetaMask) {
   let h1 = base.h1;
   let h2 = base.h2;
   let changed = false;
+  const subKey = (key, val) => {
+    const vfp = val ? valueFingerprint(val, true) : '\x00';
+    count--;
+    h1 = (h1 - mapEntryHash1Fp(key, vfp)) >>> 0;
+    h2 = (h2 - mapEntryHash2Fp(key, vfp)) >>> 0;
+    changed = true;
+  };
   if (!(auxMetaMask & AUX_META_DOM_SUBTREE)) {
-    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml')) {
-      count--;
-      h1 = (h1 - mapEntryHash1('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
-      h2 = (h2 - mapEntryHash2('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
-      changed = true;
-    }
-    if (Object.prototype.hasOwnProperty.call(m, 'domChildCleared')) {
-      count--;
-      h1 = (h1 - mapEntryHash1('domChildCleared', m.domChildCleared)) >>> 0;
-      h2 = (h2 - mapEntryHash2('domChildCleared', m.domChildCleared)) >>> 0;
-      changed = true;
-    }
-    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')) {
-      count--;
-      h1 = (h1 - mapEntryHash1('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
-      h2 = (h2 - mapEntryHash2('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
-      changed = true;
-    }
-    if (Object.prototype.hasOwnProperty.call(m, 'domExactChildren')) {
-      count--;
-      h1 = (h1 - mapEntryHash1('domExactChildren', m.domExactChildren)) >>> 0;
-      h2 = (h2 - mapEntryHash2('domExactChildren', m.domExactChildren)) >>> 0;
-      changed = true;
-    }
-    if (Object.prototype.hasOwnProperty.call(m, 'domExactTag')) {
-      count--;
-      h1 = (h1 - mapEntryHash1('domExactTag', m.domExactTag)) >>> 0;
-      h2 = (h2 - mapEntryHash2('domExactTag', m.domExactTag)) >>> 0;
-      changed = true;
-    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml')) subKey('domSubtreeHtml', m.domSubtreeHtml);
+    if (Object.prototype.hasOwnProperty.call(m, 'domChildCleared')) subKey('domChildCleared', m.domChildCleared);
+    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')) subKey('domSubtreeChildren', m.domSubtreeChildren);
+    if (Object.prototype.hasOwnProperty.call(m, 'domExactChildren')) subKey('domExactChildren', m.domExactChildren);
+    if (Object.prototype.hasOwnProperty.call(m, 'domExactTag')) subKey('domExactTag', m.domExactTag);
   }
   if (!(auxMetaMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(m, 'hasNonWritable')) {
-    count--;
-    h1 = (h1 - mapEntryHash1('hasNonWritable', m.hasNonWritable)) >>> 0;
-    h2 = (h2 - mapEntryHash2('hasNonWritable', m.hasNonWritable)) >>> 0;
-    changed = true;
+    subKey('hasNonWritable', m.hasNonWritable);
   }
   if (!(auxMetaMask & AUX_META_ARRAY_ANY) && Object.prototype.hasOwnProperty.call(m, 'any')) {
-    count--;
-    h1 = (h1 - mapEntryHash1('any', m.any)) >>> 0;
-    h2 = (h2 - mapEntryHash2('any', m.any)) >>> 0;
-    changed = true;
+    subKey('any', m.any);
   }
   if (!(auxMetaMask & AUX_META_LENGTH_SHRUNK) && Object.prototype.hasOwnProperty.call(m, 'lengthShrunk')) {
-    count--;
-    h1 = (h1 - mapEntryHash1('lengthShrunk', m.lengthShrunk)) >>> 0;
-    h2 = (h2 - mapEntryHash2('lengthShrunk', m.lengthShrunk)) >>> 0;
-    changed = true;
+    subKey('lengthShrunk', m.lengthShrunk);
   }
   return changed ? { count, h1, h2 } : base;
 }
@@ -2250,6 +2566,28 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const cacheable = Object.isFrozen(ca) && Object.isFrozen(cb);
+  let rootCache = null;
+  if (cacheable) {
+    rootCache = _cellStructEquivCacheByMask[effMask];
+    if (rootCache) {
+      const byB = rootCache.get(ca);
+      if (byB) {
+        const hit = byB.get(cb);
+        if (hit !== undefined) return hit;
+      }
+    }
+  }
+  const ok = _cellStructEquivForFieldCacheCore(ca, cb, effMask);
+  if (cacheable && rootCache) {
+    let byB = rootCache.get(ca);
+    if (!byB) { byB = new WeakMap(); rootCache.set(ca, byB); }
+    byB.set(cb, ok);
+  }
+  return ok;
+}
+
+function _cellStructEquivForFieldCacheCore(ca, cb, effMask) {
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName ||
       ca.builtinBase !== cb.builtinBase || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
@@ -2305,7 +2643,20 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
 
 function cellFieldsCacheFingerprint(c, fieldNames, auxMetaMask) {
   if (!c) return '';
-  const parts = [cellStructCacheFingerprint(c, auxMetaMask)];
+  const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const cacheable = Object.isFrozen(c) && Array.isArray(fieldNames) && Object.isFrozen(fieldNames);
+  let rootCache = null;
+  if (cacheable) {
+    rootCache = _cellFieldsFpCacheByMask[effMask];
+    if (rootCache) {
+      const byFn = rootCache.get(c);
+      if (byFn) {
+        const hit = byFn.get(fieldNames);
+        if (hit !== undefined) return hit;
+      }
+    }
+  }
+  const parts = [cellStructCacheFingerprint(c, effMask)];
   const flds = c.fields;
   const ma = c.maybeAbsentFields;
   const ao = c.absentOwn;
@@ -2327,7 +2678,13 @@ function cellFieldsCacheFingerprint(c, fieldNames, auxMetaMask) {
       parts.push(flags + ':-');
     }
   }
-  return parts.join('\x1d');
+  const fp = parts.join('\x1d');
+  if (cacheable && rootCache) {
+    let byFn = rootCache.get(c);
+    if (!byFn) { byFn = new WeakMap(); rootCache.set(c, byFn); }
+    byFn.set(fieldNames, fp);
+  }
+  return fp;
 }
 
 function cellsFieldsEquivForCache(ca, cb, fieldNames, auxMetaMask) {
@@ -2395,26 +2752,16 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
     entries.push({ key: k, hasVal: hasPost, val: postV, ma: postM, ao: postA });
     keys.push(k);
   };
-  // O(1) parent-chain fast path: when `postF` was derived from `preF` by <= 16
-  // single-key updates (`cellWithMap` / single-entry delta patches), only the
-  // keys along the chain (plus any changed maybeAbsent/absentOwn flags) can
-  // possibly differ, avoiding O(K) scans of 300+ field module/export objects.
+  // O(hops) parent-chain/LCA fast path: when `postF` and `preF` share a common
+  // ancestor within `FIELD_PARENT_MAX_HOPS` single-key updates (`cellWithMap` /
+  // `joinValueMap` / single-entry delta patches), only the keys along the chain
+  // (plus any changed maybeAbsent/absentOwn flags) can possibly differ,
+  // avoiding O(K) scans of 300+ field module/export objects.
   let chainKeys = null;
   if (postF === preF) {
     chainKeys = [];
   } else if (postF && preF) {
-    let cur = postF;
-    const ks = [];
-    for (let steps = 0; steps < 16; steps++) {
-      const p = _cellFieldParent.get(cur);
-      if (!p) break;
-      ks.push(p.key);
-      cur = p.prev;
-      if (cur === preF) {
-        chainKeys = ks;
-        break;
-      }
-    }
+    chainKeys = findFieldMapDiffKeys(postF, preF);
   }
   if (chainKeys !== null) {
     let seenCand = null;
@@ -2926,6 +3273,7 @@ module.exports = {
   cellMeta,
   cellWithMap,
   getCellFieldParent,
+  findFieldMapDiffKeys,
   cellWithMeta,
   cellDeleteMap,
   cellDeleteMeta,

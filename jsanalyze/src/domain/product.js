@@ -334,7 +334,16 @@ function mergeProvenance(a, b) {
     const p0 = pa[0];
     const p1 = pb[0];
     if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
-    return Object.freeze([p0, p1]);
+    const byB1 = PROV_MERGE_CACHE.get(pa);
+    if (byB1) {
+      const hit1 = byB1.get(pb);
+      if (hit1 !== undefined) return hit1;
+    }
+    const pair = Object.freeze([p0, p1]);
+    let mapB1 = byB1;
+    if (!mapB1) { mapB1 = new WeakMap(); PROV_MERGE_CACHE.set(pa, mapB1); }
+    mapB1.set(pb, pair);
+    return pair;
   }
   const byB = PROV_MERGE_CACHE.get(pa);
   if (byB) {
@@ -618,9 +627,17 @@ function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
 
 function sanitizedForLeq(a, b, db) {
   const sb = b && b.sanitizedFor;
-  if ((!sb || sb.size === 0) && b && b.kind !== V.OPAQUE && b.kind !== V.TOP) return true;
+  if (!sb || sb.size === 0) {
+    if (!a || !b || (b.kind !== V.OPAQUE && b.kind !== V.TOP)) return true;
+    if (a.kind === V.DISJUNCT || (a.labels && a.labels.size > 0) || (b.labels && b.labels.size > 0)) return true;
+    if (!a.sanitizedFor) {
+      const ak = a.kind;
+      if (ak !== V.CONCRETE && ak !== V.ONE_OF) return true;
+      if (ak === V.CONCRETE && (typeof a.value !== 'string' || a.value.length === 0)) return true;
+    }
+    return leqPositional(a, b, db);
+  }
   if (!leqPositional(a, b, db)) return false;
-  if (!sb || sb.size === 0) return true;
   const sa = a && a.sanitizedFor;
   if (sa === sb) return true;
   const hasLA = !!(a && a.labels && a.labels.size > 0);
@@ -3458,6 +3475,7 @@ module.exports = {
   sanitizedForLeq,
   // Covariant nominal type sets & TypeDB type helpers
   typeChainIncludes,
+  singletonTypeSet,
   typeNameToTypeof,
   isPrimitiveTypeName,
   PLAIN_JS_OPAQUE_TYPES,

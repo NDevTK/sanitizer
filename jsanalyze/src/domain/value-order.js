@@ -721,6 +721,11 @@ function equals(a, b) {
     }
   } else if (ak === V.CLOSURE && bk === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
+    if (a.labels === b.labels && !a.sanitizedFor && !b.sanitizedFor &&
+        (a.captures === b.captures ||
+          ((!a.captures || a.captures.length === 0) && (!b.captures || b.captures.length === 0)))) {
+      return true;
+    }
   } else if (ak === V.INTERVAL && bk === V.INTERVAL) {
     if (a.lo !== b.lo || a.hi !== b.hi || (a.isInt === false) !== (b.isInt === false)) return false;
     if (a.labels === b.labels && !a.sanitizedFor && !b.sanitizedFor &&
@@ -732,6 +737,10 @@ function equals(a, b) {
   } else if (ak === V.BOUND_METHOD && bk === V.BOUND_METHOD) {
     if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
       return false;
+    }
+    if (a.labels === b.labels && !a.sanitizedFor && !b.sanitizedFor &&
+        a.assumptionIds === b.assumptionIds) {
+      return true;
     }
   } else if (ak === V.DISJUNCT && bk === V.DISJUNCT) {
     const avs = a.variants;

@@ -2502,11 +2502,10 @@ function stateRegsMentionObjId(state, objId, excludeReg, blockLiveInfo, stopInst
     }
     return false;
   }
-  for (const [reg, v] of D.overlayEntries(state.regs)) {
-    if (excludeReg && reg === excludeReg) continue;
-    if (v && regValMentionsObjId(v, objId)) return true;
-  }
-  return false;
+  return D.overlaySome(state.regs, (reg, v) => {
+    if (excludeReg && reg === excludeReg) return false;
+    return !!(v && regValMentionsObjId(v, objId));
+  });
 }
 
 function valueMentionsObjId(val, objId, sharedSeen) {

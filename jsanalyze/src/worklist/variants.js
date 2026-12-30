@@ -1457,22 +1457,25 @@ function withFromBlock(state, fromBlock) {
 // refinements that remain live across the mutation are preserved.
 function stripRefinedProps(state, ctx, isLiveFn) {
   if (!state || state._hasRefProps === false) return state;
-  const hits = [];
+  let hits = null;
   let keptAny = false;
-  for (const [reg, value] of D.overlayEntries(state.regs)) {
+  D.overlayForEach(state.regs, (value, reg) => {
     if (value && value.refinedProps) {
       if (ctx && isLiveFn && isLiveFn(ctx, value.refinedProps)) {
         keptAny = true;
       } else {
-        hits.push([reg, value]);
+        if (!hits) hits = [];
+        hits.push(reg, value);
       }
     }
-  }
+  });
   let next = state;
-  for (let i = 0; i < hits.length; i++) {
-    const base = Object.assign({}, hits[i][1]);
-    delete base.refinedProps;
-    next = D.setReg(next, hits[i][0], Object.freeze(base));
+  if (hits) {
+    for (let i = 0; i < hits.length; i += 2) {
+      const base = Object.assign({}, hits[i + 1]);
+      delete base.refinedProps;
+      next = D.setReg(next, hits[i], Object.freeze(base));
+    }
   }
   if (keptAny) return next;
   if (!next._frozen) {

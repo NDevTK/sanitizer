@@ -481,13 +481,33 @@ function isPrimitive(v) {
 // to mark the successor as unreachable.
 function refinementContradicts(original, refined) {
   if (original === refined) return false;
-  for (const [reg, value] of D.overlayEntries(refined.regs)) {
-    if (value && value.kind === D.V.BOTTOM) {
-      const orig = D.getReg(original, reg);
-      if (!orig || orig.kind !== D.V.BOTTOM) return true;
+  const oRegs = original.regs;
+  const rRegs = refined.regs;
+  if (oRegs === rRegs || !rRegs) return false;
+  if (oRegs && rRegs.parent === oRegs && rRegs._trie !== undefined && rRegs._trie === oRegs._trie) {
+    const own = rRegs.own;
+    if (own && own.size > 0) {
+      for (const [reg, value] of own) {
+        if (value && value.kind === D.V.BOTTOM) {
+          const orig = D.getReg(original, reg);
+          if (!orig || orig.kind !== D.V.BOTTOM) return true;
+        }
+      }
     }
+    return false;
   }
-  return false;
+  const tRef = D.overlayToTrie(rRegs);
+  const tOrig = D.overlayToTrie(oRegs);
+  if (tRef === tOrig) return false;
+  let contradicted = false;
+  D.trieForEachLeftDiff(tRef, tOrig, (_reg, value, orig) => {
+    if (value && value.kind === D.V.BOTTOM && (!orig || orig.kind !== D.V.BOTTOM)) {
+      contradicted = true;
+      return false;
+    }
+    return true;
+  });
+  return contradicted;
 }
 
 module.exports = {

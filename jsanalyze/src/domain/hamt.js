@@ -1674,15 +1674,23 @@ function* overlayEntries(overlay) {
 
 function overlayKeys(overlay) {
   const out = [];
-  for (const [k] of overlayEntries(overlay)) out.push(k);
+  overlayForEach(overlay, (_v, k) => out.push(k));
   return out;
 }
 
 function overlayForEach(overlay, fn) {
   if (!overlay) return;
   if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
-  if (overlay._trie !== undefined && (!overlay.own || overlay.own.size === 0)) {
-    trieForEach(overlay._trie, (v, k) => fn(v, k, overlay));
+  if (overlay._trie !== undefined) {
+    const own = overlay.own;
+    if (!own || own.size === 0) {
+      trieForEach(overlay._trie, (v, k) => fn(v, k, overlay));
+      return;
+    }
+    for (const [k, v] of own) fn(v, k, overlay);
+    trieForEach(overlay._trie, (v, k) => {
+      if (!own.has(k)) fn(v, k, overlay);
+    });
     return;
   }
   for (const [k, v] of overlayEntries(overlay)) fn(v, k, overlay);
@@ -1727,7 +1735,7 @@ function overlaySize(overlay) {
 // Collapse an overlay into a single flat Map.
 function overlayFlatten(overlay) {
   const out = new Map();
-  for (const [k, v] of overlayEntries(overlay)) out.set(k, v);
+  overlayForEach(overlay, (v, k) => out.set(k, v));
   return out;
 }
 
