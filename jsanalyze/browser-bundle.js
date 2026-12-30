@@ -122511,6 +122511,7 @@ module.exports = { createArrayIterBuiltins };
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TF = require('../../taint-facts.js');
+const BOUNDS = require('../../bounds.js');
 const { noteArrayLengthShrunk } = require('../primitives.js');
 
 function createArrayMethods(deps, helpers) {
@@ -122524,6 +122525,167 @@ function createArrayMethods(deps, helpers) {
     toIntOrZero, normRelIndex, concreteToString, isSymbolValue, nonCallableKind,
     tryConcreteDefaultSort, readProxyProp, materializeProxyArray,
   } = helpers;
+
+  // Classify whether `val` is definitely `undefined` ('yes'), definitely not
+  // `undefined` ('no'), or ambiguous ('maybe') for ECMA-262 §23.1.3.30.1
+  // `CompareArrayElements` (which sorts `undefined` to the end without calling
+  // `comparefn`).
+  function undefStatusOfVal(val) {
+    if (!val || val.kind === D.V.BOTTOM) return 'maybe';
+    const vs = D.disjunctVariants(val);
+    if (!vs || vs.length === 0) return 'maybe';
+    let sawYes = false;
+    let sawNo = false;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.CONCRETE) {
+        if (v.value === undefined) sawYes = true;
+        else sawNo = true;
+      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+        for (let j = 0; j < v.values.length; j++) {
+          if (v.values[j] === undefined) sawYes = true;
+          else sawNo = true;
+        }
+      } else if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
+          v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST) {
+        sawNo = true;
+      } else if (v.kind === D.V.OPAQUE) {
+        if (v.typeName && v.typeName !== 'Undefined' && v.typeName !== 'undefined' &&
+            !(v.typeNames && (v.typeNames.has('Undefined') || v.typeNames.has('undefined')))) {
+          sawNo = true;
+        } else {
+          return 'maybe';
+        }
+      } else {
+        return 'maybe';
+      }
+      if (sawYes && sawNo) return 'maybe';
+    }
+    if (sawYes) return 'yes';
+    if (sawNo) return 'no';
+    return 'maybe';
+  }
+
+  // ECMA-262 §23.1.3.30 / §23.1.3.34 exact iterative bottom-up stable merge sort
+  // for dense exact arrays (`<= BOUNDS.MAX_EXACT_LOOP_ITERATIONS`) with a
+  // user-supplied `comparefn`. Succeeds only when every comparator invocation is
+  // heap-pure, side-output-free, non-throwing, path-preserving, and returns a
+  // concrete coercible number; otherwise aborts cleanly (`return null`) so the
+  // caller falls back to the sound joined-element comparator path.
+  async function tryExactCompareSort(ctx, state, instr, info, cell, cmp, loc, isToSorted, mutWeak) {
+    if (!cmp || cmp.kind === D.V.BOTTOM || (cmp.kind === D.V.CONCRETE && cmp.value === undefined)) {
+      return null;
+    }
+    if (info.exactLen === null || info.exactLen > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) return null;
+    if (cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0) return null;
+    if (cell.isSummary || cell.getters || cell.setters ||
+        D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) {
+      return null;
+    }
+    if (!isToSorted && (mutWeak || cell.frozen || cell.sealed ||
+        (cell.nonWritable && cell.nonWritable.size > 0))) {
+      return null;
+    }
+    const definedItems = [];
+    const undefItems = [];
+    const holeItems = [];
+    for (let i = 0; i < info.exactLen; i++) {
+      const k = String(i);
+      if (!hasOwn(info.fields, k)) {
+        if (isToSorted) {
+          undefItems.push({ hole: false, val: D.concrete(undefined, undefined, loc) });
+        } else {
+          holeItems.push({ hole: true, val: D.concrete(undefined, undefined, loc) });
+        }
+        continue;
+      }
+      const v = info.fields[k];
+      const uStat = undefStatusOfVal(v);
+      if (uStat === 'maybe') return null;
+      if (uStat === 'yes') {
+        undefItems.push({ hole: false, val: v });
+      } else {
+        definedItems.push({ hole: false, val: v });
+      }
+    }
+    const n = definedItems.length;
+    if (n <= 1) {
+      return { state, items: definedItems.concat(undefItems, holeItems) };
+    }
+    let curState = state;
+    let src = definedItems;
+    let dst = new Array(n);
+    const undefThis = D.concrete(undefined, undefined, loc);
+    for (let width = 1; width < n; width *= 2) {
+      for (let left = 0; left < n; left += 2 * width) {
+        const mid = Math.min(left + width, n);
+        const right = Math.min(left + 2 * width, n);
+        let i = left;
+        let j = mid;
+        let k = left;
+        while (i < mid && j < right) {
+          if (ctx && ctx.budget && ctx.budget.exceeded) return null;
+          const preRawHeap = D.overlayWithoutReadLog(curState.heap);
+          const preThrows = curState.throws;
+          const prePath = curState.path;
+          const preFlows = (ctx && ctx.epochs && ctx.epochs.flowEmit) || 0;
+          const preCbs = (ctx && ctx.events && ctx.events.registeredCallbacks) ? ctx.events.registeredCallbacks.length : 0;
+          const preDomMut = (ctx && ctx.domMutations) ? ctx.domMutations.length : 0;
+          const preEsc = (ctx && ctx.taintEscapes) ? ctx.taintEscapes.length : 0;
+          const preIh = (ctx && ctx.innerHtmlAssignments) ? ctx.innerHtmlAssignments.length : 0;
+          const preMut = (ctx && ctx.epochs && ctx.epochs.mutCount) || 0;
+          const r = await invokeCalleeValue(
+            ctx, curState, instr, cmp, undefThis, [src[i].val, src[j].val], loc
+          );
+          if (!r || r.sliced || (ctx && ctx.step && ctx.step.instrSliced)) {
+            return { sliced: true, state: r ? r.state : curState };
+          }
+          const postState = r.state;
+          if (!postState || postState.path !== prePath) return null;
+          const postThrows = postState.throws;
+          if (postThrows !== preThrows &&
+              (!!(postThrows && postThrows.definite) !== !!(preThrows && preThrows.definite) ||
+               !!(postThrows && postThrows.may) !== !!(preThrows && preThrows.may) ||
+               (postThrows ? postThrows.pending : null) !== (preThrows ? preThrows.pending : null))) {
+            return null;
+          }
+          const postRawHeap = D.overlayWithoutReadLog(postState.heap);
+          if (postRawHeap !== preRawHeap) {
+            const delta = D.overlaysDelta(preRawHeap, postRawHeap);
+            if (delta && delta.keys && delta.keys.size > 0) return null;
+          }
+          const sideChanged =
+            ((ctx && ctx.epochs && ctx.epochs.flowEmit) || 0) !== preFlows ||
+            ((ctx && ctx.events && ctx.events.registeredCallbacks) ? ctx.events.registeredCallbacks.length : 0) !== preCbs ||
+            ((ctx && ctx.domMutations) ? ctx.domMutations.length : 0) !== preDomMut ||
+            ((ctx && ctx.taintEscapes) ? ctx.taintEscapes.length : 0) !== preEsc ||
+            ((ctx && ctx.innerHtmlAssignments) ? ctx.innerHtmlAssignments.length : 0) !== preIh ||
+            ((ctx && ctx.epochs && ctx.epochs.mutCount) || 0) !== preMut;
+          if (sideChanged) return null;
+          const rv = unwrapPromiseValue(r.value);
+          if (!rv || rv.kind !== D.V.CONCRETE ||
+              typeof rv.value === 'symbol' || typeof rv.value === 'bigint') {
+            return null;
+          }
+          const num = Number(rv.value);
+          curState = postState;
+          // ECMA-262 §23.1.3.30.1: NaN -> +0 (stable: left precedes right).
+          if (Number.isNaN(num) || num <= 0) {
+            dst[k++] = src[i++];
+          } else {
+            dst[k++] = src[j++];
+          }
+        }
+        while (i < mid) dst[k++] = src[i++];
+        while (j < right) dst[k++] = src[j++];
+      }
+      const tmp = src;
+      src = dst;
+      dst = tmp;
+    }
+    return { state: curState, items: src.concat(undefItems, holeItems) };
+  }
 
   function extractArrayLenBounds(fl) {
     let oldLo = 0;
@@ -124000,6 +124162,13 @@ function createArrayMethods(deps, helpers) {
         }
         if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
           return (async () => {
+            const exact = await tryExactCompareSort(ctx, state, instr, info, cell, cmp, loc, true, mutWeak);
+            if (exact) {
+              if (exact.sliced) return { state: exact.state, value: D.bottom() };
+              const vals = exact.items.map(it => it.val);
+              const res = allocArrayFromValues(ctx, exact.state, instr, 'ts', vals, vals.length, loc);
+              return { state: res.state, value: res.ref };
+            }
             const r = await invokeCalleeValue(
               ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
               [info.joinedElems, info.joinedElems], loc
@@ -124366,6 +124535,22 @@ function createArrayMethods(deps, helpers) {
         }
         if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
           return (async () => {
+            const exact = await tryExactCompareSort(ctx, state, instr, info, cell, cmp, loc, false, mutWeak);
+            if (exact) {
+              if (exact.sliced) return { state: exact.state, value: D.bottom() };
+              const nf = Object.create(null);
+              for (const k in info.fields) nf[k] = info.fields[k];
+              for (let i = 0; i < exact.items.length; i++) {
+                if (exact.items[i].hole) delete nf[String(i)];
+                else nf[String(i)] = exact.items[i].val;
+              }
+              const newCell = D.cellDeleteMeta(
+                Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
+                'splitSource', 'splitSep'
+              );
+              const nextState = replaceHeapCell(exact.state, tv.objId, newCell, false);
+              return { state: nextState, value: tv };
+            }
             const r = await invokeCalleeValue(
               ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
               [info.joinedElems, info.joinedElems], loc
