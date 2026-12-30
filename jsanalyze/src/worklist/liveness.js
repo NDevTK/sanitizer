@@ -460,7 +460,12 @@ function computeBlockLiveIn(fn, defs) {
           if (hasProto && lbBitsMap.has(proto)) {
             let shadows = false;
             for (let ki = 0; ki < ownKs.length; ki++) {
-              if (proto[ownKs[ki]] !== undefined) { shadows = true; break; }
+              const k = ownKs[ki];
+              const pv = proto[k];
+              if (pv !== undefined && pv !== node[k] && typeof pv === 'string' && regToIdx.has(pv)) {
+                shadows = true;
+                break;
+              }
             }
             if (!shadows) {
               bits = lbBitsMap.get(proto).slice();

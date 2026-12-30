@@ -3209,18 +3209,28 @@ function getSaveOnlyGetProps(fn) {
   if (fn._finalScope) {
     for (const vn in fn._finalScope) kill(fn._finalScope[vn]);
   }
+  const seenObj = new Set();
+  const seenLb = new Set();
+  const killLiveBindings = (lb) => {
+    let cur = lb;
+    while (cur && typeof cur === 'object' && cur !== Object.prototype && !seenLb.has(cur)) {
+      seenLb.add(cur);
+      const ks = Object.keys(cur);
+      for (let ki = 0; ki < ks.length; ki++) kill(cur[ks[ki]]);
+      cur = Object.getPrototypeOf(cur);
+    }
+  };
   const scanAnyKill = (root) => {
     if (root == null) return;
     if (typeof root === 'string') { kill(root); return; }
-    if (typeof root !== 'object') return;
+    if (typeof root !== 'object' || seenObj.has(root)) return;
     const stk = [root];
-    const seen = new Set();
     while (stk.length > 0) {
       const cur = stk.pop();
       if (cur == null) continue;
       if (typeof cur === 'string') { kill(cur); continue; }
-      if (typeof cur !== 'object' || seen.has(cur)) continue;
-      seen.add(cur);
+      if (typeof cur !== 'object' || seenObj.has(cur)) continue;
+      seenObj.add(cur);
       if (Array.isArray(cur)) {
         for (let i = 0; i < cur.length; i++) stk.push(cur[i]);
       } else if (cur instanceof Map) {
@@ -3232,6 +3242,7 @@ function getSaveOnlyGetProps(fn) {
           if (k === '_id' || k === 'op' || k === 'loc' || k === 'propName' || k === 'operator' ||
               k === 'methodName' || k === 'blockId' || k === 'pred' || k === 'target' ||
               k === 'trueTarget' || k === 'falseTarget' || k === 'funcId' || k === 'name') continue;
+          if (k === 'liveBindings') { killLiveBindings(cur[k]); continue; }
           stk.push(cur[k]);
         }
       }
@@ -3260,6 +3271,7 @@ function getSaveOnlyGetProps(fn) {
               k === 'operator' || k === 'methodName' || k === 'funcId' || k === 'name' ||
               k === 'isDefineField' || k === 'superProp' || k === 'propKind') continue;
           if (isPlainSet && k === 'value') continue;
+          if (k === 'liveBindings') { killLiveBindings(it[k]); continue; }
           scanAnyKill(it[k]);
         }
       }

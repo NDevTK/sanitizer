@@ -113023,18 +113023,28 @@ function getSaveOnlyGetProps(fn) {
   if (fn._finalScope) {
     for (const vn in fn._finalScope) kill(fn._finalScope[vn]);
   }
+  const seenObj = new Set();
+  const seenLb = new Set();
+  const killLiveBindings = (lb) => {
+    let cur = lb;
+    while (cur && typeof cur === 'object' && cur !== Object.prototype && !seenLb.has(cur)) {
+      seenLb.add(cur);
+      const ks = Object.keys(cur);
+      for (let ki = 0; ki < ks.length; ki++) kill(cur[ks[ki]]);
+      cur = Object.getPrototypeOf(cur);
+    }
+  };
   const scanAnyKill = (root) => {
     if (root == null) return;
     if (typeof root === 'string') { kill(root); return; }
-    if (typeof root !== 'object') return;
+    if (typeof root !== 'object' || seenObj.has(root)) return;
     const stk = [root];
-    const seen = new Set();
     while (stk.length > 0) {
       const cur = stk.pop();
       if (cur == null) continue;
       if (typeof cur === 'string') { kill(cur); continue; }
-      if (typeof cur !== 'object' || seen.has(cur)) continue;
-      seen.add(cur);
+      if (typeof cur !== 'object' || seenObj.has(cur)) continue;
+      seenObj.add(cur);
       if (Array.isArray(cur)) {
         for (let i = 0; i < cur.length; i++) stk.push(cur[i]);
       } else if (cur instanceof Map) {
@@ -113046,6 +113056,7 @@ function getSaveOnlyGetProps(fn) {
           if (k === '_id' || k === 'op' || k === 'loc' || k === 'propName' || k === 'operator' ||
               k === 'methodName' || k === 'blockId' || k === 'pred' || k === 'target' ||
               k === 'trueTarget' || k === 'falseTarget' || k === 'funcId' || k === 'name') continue;
+          if (k === 'liveBindings') { killLiveBindings(cur[k]); continue; }
           stk.push(cur[k]);
         }
       }
@@ -113074,6 +113085,7 @@ function getSaveOnlyGetProps(fn) {
               k === 'operator' || k === 'methodName' || k === 'funcId' || k === 'name' ||
               k === 'isDefineField' || k === 'superProp' || k === 'propKind') continue;
           if (isPlainSet && k === 'value') continue;
+          if (k === 'liveBindings') { killLiveBindings(it[k]); continue; }
           scanAnyKill(it[k]);
         }
       }
@@ -159323,21 +159335,57 @@ function getStaticParamReachInfo(fn, capturedKeys) {
   // incoming operand is directly a formal parameter register).
   let phiUsesByPred = null;
   const lbParamCache = new Map();
+  const EMPTY_LB_PARAM_INFO = { map: null, list: null };
   const getLbParamList = (lb) => {
-    let list = lbParamCache.get(lb);
-    if (list !== undefined) return list;
-    list = null;
-    for (const k in lb) {
-      const r = lb[k];
-      if (typeof r !== 'string') continue;
-      const pi = paramRegToIdx.get(r);
-      if (pi !== undefined) {
-        if (!list) list = [pi];
-        else list.push(pi);
+    const hit = lbParamCache.get(lb);
+    if (hit !== undefined) return hit.list;
+    const chain = [];
+    let cur = lb;
+    while (cur && cur !== Object.prototype && !lbParamCache.has(cur)) {
+      chain.push(cur);
+      cur = Object.getPrototypeOf(cur);
+    }
+    let parentInfo = (cur && cur !== Object.prototype) ? lbParamCache.get(cur) : EMPTY_LB_PARAM_INFO;
+    for (let ci = chain.length - 1; ci >= 0; ci--) {
+      const node = chain[ci];
+      const ownKs = Object.keys(node);
+      const pMap = parentInfo.map;
+      let changed = false;
+      for (let ki = 0; ki < ownKs.length; ki++) {
+        const k = ownKs[ki];
+        const r = node[k];
+        const pi = typeof r === 'string' ? paramRegToIdx.get(r) : undefined;
+        if (pi !== undefined) {
+          if (!pMap || pMap.get(k) !== pi) { changed = true; break; }
+        } else if (pMap && pMap.has(k)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) {
+        lbParamCache.set(node, parentInfo);
+      } else {
+        const nextMap = pMap ? new Map(pMap) : new Map();
+        for (let ki = 0; ki < ownKs.length; ki++) {
+          const k = ownKs[ki];
+          const r = node[k];
+          const pi = typeof r === 'string' ? paramRegToIdx.get(r) : undefined;
+          if (pi !== undefined) nextMap.set(k, pi);
+          else nextMap.delete(k);
+        }
+        let info;
+        if (nextMap.size === 0) {
+          info = EMPTY_LB_PARAM_INFO;
+        } else {
+          const list = [];
+          for (const pi of nextMap.values()) list.push(pi);
+          info = { map: nextMap, list };
+        }
+        lbParamCache.set(node, info);
+        parentInfo = info;
       }
     }
-    lbParamCache.set(lb, list);
-    return list;
+    return parentInfo.list;
   };
 
   for (let bi = 0; bi < numBlocks; bi++) {
@@ -201610,7 +201658,12 @@ function computeBlockLiveIn(fn, defs) {
           if (hasProto && lbBitsMap.has(proto)) {
             let shadows = false;
             for (let ki = 0; ki < ownKs.length; ki++) {
-              if (proto[ownKs[ki]] !== undefined) { shadows = true; break; }
+              const k = ownKs[ki];
+              const pv = proto[k];
+              if (pv !== undefined && pv !== node[k] && typeof pv === 'string' && regToIdx.has(pv)) {
+                shadows = true;
+                break;
+              }
             }
             if (!shadows) {
               bits = lbBitsMap.get(proto).slice();

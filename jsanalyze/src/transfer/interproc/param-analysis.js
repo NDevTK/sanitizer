@@ -137,21 +137,57 @@ function getStaticParamReachInfo(fn, capturedKeys) {
   // incoming operand is directly a formal parameter register).
   let phiUsesByPred = null;
   const lbParamCache = new Map();
+  const EMPTY_LB_PARAM_INFO = { map: null, list: null };
   const getLbParamList = (lb) => {
-    let list = lbParamCache.get(lb);
-    if (list !== undefined) return list;
-    list = null;
-    for (const k in lb) {
-      const r = lb[k];
-      if (typeof r !== 'string') continue;
-      const pi = paramRegToIdx.get(r);
-      if (pi !== undefined) {
-        if (!list) list = [pi];
-        else list.push(pi);
+    const hit = lbParamCache.get(lb);
+    if (hit !== undefined) return hit.list;
+    const chain = [];
+    let cur = lb;
+    while (cur && cur !== Object.prototype && !lbParamCache.has(cur)) {
+      chain.push(cur);
+      cur = Object.getPrototypeOf(cur);
+    }
+    let parentInfo = (cur && cur !== Object.prototype) ? lbParamCache.get(cur) : EMPTY_LB_PARAM_INFO;
+    for (let ci = chain.length - 1; ci >= 0; ci--) {
+      const node = chain[ci];
+      const ownKs = Object.keys(node);
+      const pMap = parentInfo.map;
+      let changed = false;
+      for (let ki = 0; ki < ownKs.length; ki++) {
+        const k = ownKs[ki];
+        const r = node[k];
+        const pi = typeof r === 'string' ? paramRegToIdx.get(r) : undefined;
+        if (pi !== undefined) {
+          if (!pMap || pMap.get(k) !== pi) { changed = true; break; }
+        } else if (pMap && pMap.has(k)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) {
+        lbParamCache.set(node, parentInfo);
+      } else {
+        const nextMap = pMap ? new Map(pMap) : new Map();
+        for (let ki = 0; ki < ownKs.length; ki++) {
+          const k = ownKs[ki];
+          const r = node[k];
+          const pi = typeof r === 'string' ? paramRegToIdx.get(r) : undefined;
+          if (pi !== undefined) nextMap.set(k, pi);
+          else nextMap.delete(k);
+        }
+        let info;
+        if (nextMap.size === 0) {
+          info = EMPTY_LB_PARAM_INFO;
+        } else {
+          const list = [];
+          for (const pi of nextMap.values()) list.push(pi);
+          info = { map: nextMap, list };
+        }
+        lbParamCache.set(node, info);
+        parentInfo = info;
       }
     }
-    lbParamCache.set(lb, list);
-    return list;
+    return parentInfo.list;
   };
 
   for (let bi = 0; bi < numBlocks; bi++) {
