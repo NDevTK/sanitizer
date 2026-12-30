@@ -30987,6 +30987,7 @@ class WorklistSession {
       ownLoopPhiRegs: null,
       entryHeap: initialState.heap,
       ctrlLengthRegs: cfgInfo.ctrlLengthRegs,
+      ctrlPropScope: cfgInfo.ctrlPropScope,
       diagOut: null,
       inLoopBlock: false,
       inExactLoop: false,
@@ -51156,7 +51157,7 @@ function hasCallabilityConflict(va, vb, db) {
   return !!cb && ca !== cb;
 }
 
-function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB) {
+function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB, isPropCtrlForCell) {
   if (!heapA || !heapB) return false;
   let hasNonObj = false;
   const collectIds = (root, out) => {
@@ -51185,6 +51186,7 @@ function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB) {
   const idsB = new Set();
   if (!collectIds(va, idsA) || !collectIds(vb, idsB)) return false;
   const allCells = [];
+  const allIds = [];
   const checkSet = (ids, heap) => {
     for (const id of ids) {
       const c = overlayGetRaw(heap, id);
@@ -51192,13 +51194,22 @@ function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB) {
       if (c.getters || c.setters || cellMeta(c, 'hasAccessor')) return false;
       if (c.protoUnknown || cellMeta(c, 'protoOpaque')) return false;
       allCells.push(c);
+      allIds.push(id);
     }
     return true;
   };
   if (!checkSet(idsA, heapA) || !checkSet(idsB, heapB)) return false;
   if (ctrlProps && ctrlProps.size > 0 && allCells.length > 0) {
+    const propActiveForAny = (cp) => {
+      if (!isPropCtrlForCell) return true;
+      for (let i = 0; i < allIds.length; i++) {
+        if (isPropCtrlForCell(allIds[i], cp)) return true;
+      }
+      return false;
+    };
     if (hasNonObj) {
       for (const cp of ctrlProps) {
+        if (!propActiveForAny(cp)) continue;
         for (let i = 0; i < allCells.length; i++) {
           if (allCells[i].fields && Object.prototype.hasOwnProperty.call(allCells[i].fields, cp)) {
             return false;
@@ -51208,6 +51219,7 @@ function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB) {
     } else if (allCells.length > 1) {
       const ref0 = allCells[0];
       for (const cp of ctrlProps) {
+        if (!propActiveForAny(cp)) continue;
         const v0 = (ref0.fields && Object.prototype.hasOwnProperty.call(ref0.fields, cp)) ? ref0.fields[cp] : null;
         for (let i = 1; i < allCells.length; i++) {
           const ci = allCells[i];
@@ -51250,6 +51262,65 @@ function sameObjRefSigSet(va, vb) {
   if (!sb || sa.size !== sb.size) return false;
   for (const s of sa) {
     if (!sb.has(s)) return false;
+  }
+  return true;
+}
+
+// Check whether `va` and `vb` carry the exact same set of recency-normalized
+// allocation-site object refs (ignoring `#r` summary suffix) AND identical
+// non-Object sibling variants, with equal top-level labels/sanitization and
+// zero closures/DOM/promise-box opaques. Collapses 2^K loop recency permutations
+// like `Disj[A#r, B]` vs `Disj[A, B#r]` on the same path with zero aliasing loss.
+function sameRecencyObjSigSet(va, vb) {
+  if (!va || !vb) return false;
+  if (!labelsEqual(va, vb) || !sanitizedForEqual(va.sanitizedFor, vb.sanitizedFor)) return false;
+  const extract = (root) => {
+    const objSigs = new Set();
+    const nonObjs = [];
+    const stk = [root];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || cur.kind === V.BOTTOM) continue;
+      if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+        continue;
+      }
+      if (cur.kind === V.CLOSURE) return null;
+      if (cur.kind === V.OPAQUE && (cur.domCell || cur.boundCall || cur._promiseBox)) return null;
+      if (cur.kind === V.OBJECT) {
+        if (!cur.objId || typeof cur.objId !== 'string') return null;
+        const baseId = cur.objId.endsWith('#r') ? cur.objId.slice(0, -2) : cur.objId;
+        const lbl = cur.labels && cur.labels.size > 0 ? Array.from(cur.labels).sort().join(',') : '';
+        const san = cur.sanitizedFor && cur.sanitizedFor.size > 0 ? Array.from(cur.sanitizedFor).sort().join(',') : '';
+        const ipk = cur.implicitProtoKey || '';
+        const vid = cur.valId || '';
+        objSigs.add(baseId + '|' + (cur.typeName || '') + '|' + lbl + '|' + san + '|' + ipk + '|' + vid);
+      } else {
+        nonObjs.push(cur);
+      }
+    }
+    return objSigs.size > 0 ? { objSigs, nonObjs } : null;
+  };
+  const ra = extract(va);
+  if (!ra) return false;
+  const rb = extract(vb);
+  if (!rb || ra.objSigs.size !== rb.objSigs.size || ra.nonObjs.length !== rb.nonObjs.length) return false;
+  for (const s of ra.objSigs) {
+    if (!rb.objSigs.has(s)) return false;
+  }
+  if (ra.nonObjs.length > 0) {
+    const used = new Uint8Array(rb.nonObjs.length);
+    for (let i = 0; i < ra.nonObjs.length; i++) {
+      let matched = false;
+      for (let j = 0; j < rb.nonObjs.length; j++) {
+        if (!used[j] && (ra.nonObjs[i] === rb.nonObjs[j] || valueEquivalentForMerge(ra.nonObjs[i], rb.nonObjs[j]))) {
+          used[j] = 1;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
   }
   return true;
 }
@@ -51839,6 +51910,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     singleUseReadRegs = null,
     entryHeap = null,
     ctrlLengthRegs = null,
+    ctrlPropScope = null,
     diagOut = null,
     typeDB = null,
     inLoopBlock = false,
@@ -51945,7 +52017,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
   const canJoinFieldNonRelational = (va, vb, isPlainObj) => {
     if (canJoinNonRelational(va, vb)) return true;
     if (!samePath || !isPlainObj) return false;
-    if (hasObjectRefRec(va) && hasObjectRefRec(vb)) return false;
+    if (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+        !(inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb))) return false;
     if (hasClosureRec(va) && hasClosureRec(vb)) return false;
     if (hasCallabilityConflict(va, vb, typeDB)) return false;
     if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
@@ -52270,6 +52343,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
       if (samePath && (leq(va, vb) || leq(vb, va))) return true;
+      if (samePath && inLoopBlock && sameRecencyObjSigSet(va, vb)) return true;
       return homogeneousPlainObjMergeable(regKey, va, vb);
     }
     return true;
@@ -52700,14 +52774,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
       sanitizedForEqual(diffReg.va && diffReg.va.sanitizedFor, diffReg.vb && diffReg.vb.sanitizedFor) &&
       (leq(diffReg.va, diffReg.vb) || leq(diffReg.vb, diffReg.va)));
     const allowSameRecencyBase = !!(samePath && inLoopBlock &&
-      diffReg.va && diffReg.vb &&
-      diffReg.va.kind === V.OBJECT && diffReg.vb.kind === V.OBJECT &&
-      diffReg.va.objId && diffReg.vb.objId &&
-      diffReg.va.typeName === diffReg.vb.typeName &&
-      labelsEqual(diffReg.va, diffReg.vb) &&
-      sanitizedForEqual(diffReg.va.sanitizedFor, diffReg.vb.sanitizedFor) &&
-      (diffReg.va.objId.endsWith('#r') ? diffReg.va.objId.slice(0, -2) : diffReg.va.objId) ===
-      (diffReg.vb.objId.endsWith('#r') ? diffReg.vb.objId.slice(0, -2) : diffReg.vb.objId));
+      !hasCallabilityConflict(diffReg.va, diffReg.vb, typeDB) &&
+      sameRecencyObjSigSet(diffReg.va, diffReg.vb));
     if (!allowSingleReadObj && !allowSamePathSubObj && !allowSameRecencyBase &&
         hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb) &&
         !homogeneousPlainObjMergeable(diffReg.key, diffReg.va, diffReg.vb, true)) {
@@ -52721,6 +52789,112 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (hasClosureRec(diffReg.va) && hasClosureRec(diffReg.vb)) return reject('regClosure', diffReg.key, diffReg.va, diffReg.vb);
   }
+
+  let _propCtrlCache = null;
+  let _escapedLocalIds = undefined;
+  let _dynReadIds = undefined;
+  const isPropCtrlForCell = (k, f) => {
+    if (!ctrlProps || !ctrlProps.has(f)) return false;
+    if (!ctrlPropScope || !entryHeap || typeof k !== 'string') return true;
+    if (isDomCellKey(k) || k.startsWith('builtin:') || k.startsWith('env:')) return true;
+    if (overlayGetRaw(entryHeap, k)) return true;
+    const collectFromRegs = (regSet, walkHeap, out) => {
+      if (!regSet || regSet.size === 0) return;
+      const ta = overlayToTrie(existing.regs);
+      const tb = overlayToTrie(incoming.regs);
+      const q = [];
+      const addId = (id) => {
+        if (typeof id !== 'string') return;
+        if (!out.has(id)) {
+          out.add(id);
+          if (walkHeap) q.push(id);
+        }
+        const mate = id.endsWith('#r') ? id.slice(0, -2) : (id + '#r');
+        if (!out.has(mate)) {
+          out.add(mate);
+          if (walkHeap) q.push(mate);
+        }
+      };
+      const addVal = (root, h) => {
+        if (!root) return;
+        const stk = [root];
+        while (stk.length > 0) {
+          const cur = stk.pop();
+          if (!cur || cur.kind === V.BOTTOM) continue;
+          if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+            for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+            continue;
+          }
+          if (cur.kind === V.OBJECT && cur.objId) {
+            const wasSeen = out.has(cur.objId);
+            addId(cur.objId);
+            if (!wasSeen) {
+              const cc = h && overlayGetRaw(h, cur.objId);
+              if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v) stk.push(cc.fields.v);
+            }
+          }
+        }
+      };
+      for (const r of regSet) {
+        addVal(trieGet(ta, r), existing.heap);
+        addVal(trieGet(tb, r), incoming.heap);
+      }
+      if (walkHeap) {
+        for (let qi = 0; qi < q.length; qi++) {
+          const id = q[qi];
+          if (overlayGetRaw(entryHeap, id) || id.startsWith('builtin:') || id.startsWith('dom:') || id.startsWith('env:')) continue;
+          const caH = overlayGetRaw(existing.heap, id);
+          if (caH) scanReachableCell(caH, addId);
+          const cbH = overlayGetRaw(incoming.heap, id);
+          if (cbH && cbH !== caH) scanReachableCell(cbH, addId);
+        }
+      }
+    };
+    const checkEscaped = () => {
+      if (_heapReachEx === undefined) {
+        _heapReachEx = computeHeapRootReach(overlayToTrie(entryHeap), overlayToTrie(existing.heap), heapReachCache);
+      }
+      if (_heapReachEx !== null && _heapReachEx.has(k)) return true;
+      if (_heapReachIn === undefined) {
+        _heapReachIn = computeHeapRootReach(overlayToTrie(entryHeap), overlayToTrie(incoming.heap), heapReachCache);
+      }
+      if (_heapReachIn !== null && _heapReachIn.has(k)) return true;
+      if (_escapedLocalIds === undefined) {
+        const ids = new Set();
+        collectFromRegs(ctrlPropScope.escapedRegs, true, ids);
+        if (ctrlPropScope.pushStoredRegs && ctrlPropScope.pushStoredRegs.size > 0) {
+          const apA = overlayGetRaw(existing.heap, 'builtin:Array.prototype');
+          const apB = overlayGetRaw(incoming.heap, 'builtin:Array.prototype');
+          const pushTampered = !!(
+            (apA && apA.fields && (apA.fields.push || apA.fields.unshift)) ||
+            (apB && apB.fields && (apB.fields.push || apB.fields.unshift))
+          );
+          if (pushTampered) collectFromRegs(ctrlPropScope.pushStoredRegs, true, ids);
+        }
+        _escapedLocalIds = ids;
+      }
+      return _escapedLocalIds.has(k);
+    };
+    if (_dynReadIds === undefined) {
+      const dIds = new Set();
+      collectFromRegs(ctrlPropScope.dynReadRegs, false, dIds);
+      collectFromRegs(ctrlPropScope.dynReadContainers, true, dIds);
+      _dynReadIds = dIds;
+    }
+    if (_dynReadIds.has(k)) return true;
+    if (ctrlPropScope.dynReadExternal && checkEscaped()) return true;
+    if (!_propCtrlCache) _propCtrlCache = new Map();
+    let pIds = _propCtrlCache.get(f);
+    if (pIds === undefined) {
+      pIds = new Set();
+      collectFromRegs(ctrlPropScope.byProp.get(f), false, pIds);
+      collectFromRegs(ctrlPropScope.containersByProp.get(f), true, pIds);
+      _propCtrlCache.set(f, pIds);
+    }
+    if (pIds.has(k)) return true;
+    if (ctrlPropScope.externalProps.has(f) && checkEscaped()) return true;
+    return false;
+  };
 
   const recordFieldDiff = (entry) => {
     totalDiffs++;
@@ -52747,7 +52921,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
       } else if (diffField) {
         if ((!samePath && !(diffField.isPlainDataObj && isCompPaths())) ||
-            (ctrlProps && ctrlProps.has(diffField.field)) ||
+            isPropCtrlForCell(diffField.cellKey, diffField.field) ||
             !canJoinFieldNonRelational(diffField.va, diffField.vb, diffField.isPlainDataObj)) {
           return false;
         }
@@ -52764,7 +52938,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       }
     } else {
       if ((!samePath && !(entry.isPlainDataObj && isCompPaths())) ||
-          (ctrlProps && ctrlProps.has(entry.field)) ||
+          isPropCtrlForCell(entry.cellKey, entry.field) ||
           !canJoinFieldNonRelational(entry.va, entry.vb, entry.isPlainDataObj)) {
         return false;
       }
@@ -53196,7 +53370,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
                 if (hasClosureRec(va) && hasClosureRec(vb)) return false;
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                   if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
-                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+                      !(samePath && inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb)) &&
+                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB, isPropCtrlForCell)) {
                     return false;
                   }
                 }
@@ -53271,7 +53446,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
               const vb = hasB ? (fb[f] || bottom()) : bottom();
               if (hasB && va === vb) return true;
               if (!hasB || !valueEquivalentForMerge(va, vb)) {
-                if (ctrlProps && ctrlProps.has(f)) {
+                if (isPropCtrlForCell(k, f)) {
                   if (!hasB || !samePath || totalDiffs >= 1) return false;
                   noCtrlDiff = false;
                 }
@@ -53287,7 +53462,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
                 if (hasClosureRec(va) && hasClosureRec(vb)) return false;
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                   if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
-                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) {
+                      !(samePath && inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb)) &&
+                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB, isPropCtrlForCell)) {
                     return false;
                   }
                 }
@@ -53301,7 +53477,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
             };
             const checkPlainMetaBOnly = (f) => {
               const vb = fb[f] || bottom();
-              if (ctrlProps && ctrlProps.has(f)) return false;
+              if (isPropCtrlForCell(k, f)) return false;
               if (!valueEquivalentForMerge(bottom(), vb)) {
                 if (hasFormulaRec(vb)) {
                   if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
@@ -53380,14 +53556,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
             if (!formulaBad && (hasFormulaRec(va) || hasFormulaRec(vb)) && !sameTopFormula(va, vb)) {
               plainHasUnconstrainedFormula = true;
             }
-            if ((ctrlProps && ctrlProps.has(f)) || formulaBad ||
+            const isRecencySame = !!(samePath && inLoopBlock &&
+              !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb));
+            if (isPropCtrlForCell(k, f) || formulaBad ||
                 (hasClosureRec(va) && hasClosureRec(vb)) ||
                 (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
                   !(samePath && (leq(va, vb) || leq(vb, va))) &&
-                  !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB))) {
+                  !isRecencySame &&
+                  !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB, isPropCtrlForCell))) {
               plainAllNonCtrl = false;
             } else {
-              if (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) {
+              if (!isRecencySame && (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
                 plainNoConcreteDiff = false;
               }
               if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
@@ -53447,7 +53626,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
             const vb = hasB ? (fb[f] || bottom()) : bottom();
             if (hasB && va === vb) return true;
             if (!hasB || !valueEquivalentForMerge(va, vb)) {
-              if (ctrlProps && ctrlProps.has(f)) return false;
+              if (isPropCtrlForCell(k, f)) return false;
               if (hasFormulaRec(va) || hasFormulaRec(vb)) {
                 if (!samePath ||
                     (!sameTopFormula(va, vb) &&
@@ -53460,7 +53639,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
               if (hasClosureRec(va) && hasClosureRec(vb)) return false;
               if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                 if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
-                    !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) {
+                    !(samePath && inLoopBlock && !hasCallabilityConflict(va, vb, typeDB) && sameRecencyObjSigSet(va, vb)) &&
+                    !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB, isPropCtrlForCell)) {
                   return false;
                 }
               }
@@ -53474,7 +53654,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           };
           const checkMissBOnly = (f) => {
             const vb = fb[f] || bottom();
-            if (ctrlProps && ctrlProps.has(f)) return false;
+            if (isPropCtrlForCell(k, f)) return false;
             if (!valueEquivalentForMerge(bottom(), vb)) {
               if (hasFormulaRec(vb)) {
                 if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
@@ -53557,14 +53737,14 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (!samePath && !(diffField.isWholeCell && diffField.allowAnyPath) &&
         !(((diffField.isWholeCell && diffField.allowCompPath) ||
            (diffField.isPlainDataObj && !sharedEntryConcrete &&
-            !(ctrlProps && ctrlProps.has(diffField.field)) &&
+            !isPropCtrlForCell(diffField.cellKey, diffField.field) &&
             canJoinNonRelational(diffField.va, diffField.vb))) && isCompPaths())) {
       return reject('fieldPathMismatch', fKey);
     }
     if (!diffField.isWholeCell) {
       if (hasFormulaRec(diffField.va) || hasFormulaRec(diffField.vb)) {
         const plainUnconstrained = !!(samePath && diffField.isPlainDataObj &&
-          !(ctrlProps && ctrlProps.has(diffField.field)) &&
+          !isPropCtrlForCell(diffField.cellKey, diffField.field) &&
           labelsEqual(diffField.va, diffField.vb) &&
           sanitizedForEqual(diffField.va && diffField.va.sanitizedFor, diffField.vb && diffField.vb.sanitizedFor) &&
           !hasPathConstrainedFormula(diffField.va, existing.path, incoming.path) &&
@@ -53579,8 +53759,10 @@ function tryMergeVariantStates(existing, incoming, opts) {
       }
       if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb) &&
           !(samePath && (leq(diffField.va, diffField.vb) || leq(diffField.vb, diffField.va))) &&
-          !(diffField.isPlainDataObj && !(ctrlProps && ctrlProps.has(diffField.field)) &&
-            plainDataObjectRefsMergeable(diffField.va, diffField.vb, existing.heap, incoming.heap, ctrlProps, typeDB))) {
+          !(samePath && inLoopBlock && !hasCallabilityConflict(diffField.va, diffField.vb, typeDB) &&
+            sameRecencyObjSigSet(diffField.va, diffField.vb)) &&
+          !(diffField.isPlainDataObj && !isPropCtrlForCell(diffField.cellKey, diffField.field) &&
+            plainDataObjectRefsMergeable(diffField.va, diffField.vb, existing.heap, incoming.heap, ctrlProps, typeDB, isPropCtrlForCell))) {
         return reject('fieldObjectRef', fKey);
       }
       if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return reject('fieldClosure', fKey);
@@ -198582,7 +198764,7 @@ function getFnCfgAnalysis(fn, cfg) {
   if (cached && cached.cfg === cfg) return cached;
   const defs = buildDefs(fn);
   const liveAfterPhis = computeBlockLiveIn(fn, defs);
-  const { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs } = computeControlRelevant(fn, defs);
+  const { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs, ctrlPropScope } = computeControlRelevant(fn, defs);
   fn._ctrlRegs = ctrlRegs;
   fn._ctrlOrRetRegs = ctrlOrRetRegs;
   fn._ctrlProps = ctrlProps;
@@ -199947,6 +200129,7 @@ function getFnCfgAnalysis(fn, cfg) {
     ctrlAfterPhis,
     ctrlProps,
     ctrlLengthRegs,
+    ctrlPropScope,
     noMergeRegs,
     blockOrder,
     topoLevel,
@@ -202148,7 +202331,319 @@ function computeControlRelevant(fn, defs) {
       }
     }
   }
-  const res = { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs };
+  // Generalize `ctrlLengthRegs` to every property in `ctrlProps`: compute
+  // receiver-scoped alias metadata (`ctrlPropScope`) so a control-flow read on
+  // an input/parameter object (e.g. `if (options.accept != null) opts.accept = ...`
+  // or `if (Array.isArray(f.sinks)) findings.push({ sinks: ... })`) does not
+  // block merging on an unrelated write-only freshly-allocated local object.
+  // Strictly conservative & sound:
+  //   - Caller/global/closure cells (`entryHeap`) always obey `ctrlProps`.
+  //   - Any local object escaping via CALL/NEW/SET_GLOBAL/THROW/OP.FUNC or a
+  //     non-local container store is tracked in `escapedRegs` (and matched
+  //     whenever `externalProps.has(p)` or `dynReadExternal` is true).
+  //   - Container stores (`OP.ALLOC`, `SET_PROP`, `SET_INDEX`, local-Array
+  //     `push`/`unshift`) propagate backwards through `storedInto` so indirect
+  //     reads (`wrap.inner.flag`, `findings[k].severity`) remain exact.
+  let ctrlPropScope = null;
+  if (ctrlProps.size > 0) {
+    const storedInto = new Map();
+    const addStore = (dst, val) => {
+      if (typeof dst !== 'string' || typeof val !== 'string') return;
+      let s = storedInto.get(dst);
+      if (!s) { s = new Set(); storedInto.set(dst, s); }
+      s.add(val);
+    };
+    const pureLocalCache = new Map();
+    const pureLocalArrCache = new Map();
+    const isPureLocalAlloc = (root, requireArray) => {
+      if (typeof root !== 'string') return false;
+      const cache = requireArray ? pureLocalArrCache : pureLocalCache;
+      const hit = cache.get(root);
+      if (hit !== undefined) return hit;
+      const seen = new Set();
+      const stk = [root];
+      let sawAlloc = false;
+      let ok = true;
+      while (stk.length > 0 && ok) {
+        const r = stk.pop();
+        if (seen.has(r)) continue;
+        seen.add(r);
+        const d = defs.get(r);
+        if (!d) { ok = false; break; }
+        if (d.op === OP.ALLOC) {
+          if (requireArray && d.kind !== 'Array' && d.kind !== 'array') { ok = false; break; }
+          sawAlloc = true;
+        } else if (d.op === OP.COPY) {
+          const s = d.src || d.source;
+          if (typeof s === 'string') stk.push(s);
+          else { ok = false; break; }
+        } else if (d.op === OP.CAST) {
+          if (typeof d.source === 'string') stk.push(d.source);
+          else { ok = false; break; }
+        } else if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string') stk.push(iv);
+            else { ok = false; break; }
+          }
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      const resOk = ok && sawAlloc;
+      cache.set(root, resOk);
+      return resOk;
+    };
+    const addStoreToAllocLeaves = (dst, val) => {
+      if (typeof dst !== 'string' || typeof val !== 'string') return;
+      const seen = new Set();
+      const stk = [dst];
+      while (stk.length > 0) {
+        const r = stk.pop();
+        if (seen.has(r)) continue;
+        seen.add(r);
+        addStore(r, val);
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') stk.push(d.src || d.source);
+        else if (d.op === OP.CAST && typeof d.source === 'string') stk.push(d.source);
+        else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') stk.push(d.cellReg);
+        else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string') stk.push(iv);
+          }
+        }
+      }
+    };
+
+    const escapedRegs = new Set();
+    const pushStoredRegs = new Set();
+    const markEscaped = (r) => {
+      if (typeof r === 'string') escapedRegs.add(r);
+    };
+    for (const [, block] of cfg.blocks) {
+      for (let ii = 0; ii < block.instructions.length; ii++) {
+        const instr = block.instructions[ii];
+        if (!instr) continue;
+        if (instr.op === OP.ALLOC && instr.dest != null) {
+          if (instr.entries) {
+            for (let ei = 0; ei < instr.entries.length; ei++) {
+              const e = instr.entries[ei];
+              if (!e) continue;
+              addStore(instr.dest, e.valReg);
+              addStore(instr.dest, e.reg);
+            }
+          }
+          if (instr.fields) {
+            for (let fi = 0; fi < instr.fields.length; fi++) {
+              const pair = instr.fields[fi];
+              if (Array.isArray(pair)) addStore(instr.dest, pair[1]);
+            }
+          }
+          if (instr.computed) {
+            for (let ci = 0; ci < instr.computed.length; ci++) {
+              const p = instr.computed[ci];
+              if (p) addStore(instr.dest, p.valReg);
+            }
+          }
+          if (instr.spreads) {
+            for (let si = 0; si < instr.spreads.length; si++) {
+              const sp = instr.spreads[si];
+              const sr = typeof sp === 'string' ? sp : (sp && sp.reg);
+              if (typeof sr === 'string') markEscaped(sr);
+            }
+          }
+          if (typeof instr.restSource === 'string') markEscaped(instr.restSource);
+        } else if (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX) {
+          if (typeof instr.object === 'string' && typeof instr.value === 'string') {
+            addStoreToAllocLeaves(instr.object, instr.value);
+            if (!isPureLocalAlloc(instr.object, false)) {
+              markEscaped(instr.value);
+            }
+          }
+        } else if (instr.op === OP.SET_GLOBAL) {
+          markEscaped(instr.value);
+        } else if (instr.op === OP.FUNC && instr.captures) {
+          for (let ci = 0; ci < instr.captures.length; ci++) {
+            const c = instr.captures[ci];
+            if (!c) continue;
+            markEscaped(c.outerReg);
+            markEscaped(c.finalOuterReg);
+          }
+        } else if (instr.op === OP.CALL) {
+          if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
+              typeof instr.thisArg === 'string' && isPureLocalAlloc(instr.thisArg, true)) {
+            if (instr.args) {
+              for (let ai = 0; ai < instr.args.length; ai++) {
+                const ar = instr.args[ai];
+                if (typeof ar === 'string') {
+                  addStoreToAllocLeaves(instr.thisArg, ar);
+                  pushStoredRegs.add(ar);
+                }
+              }
+            }
+          } else {
+            markEscaped(instr.thisArg);
+            if (instr.args) {
+              for (let ai = 0; ai < instr.args.length; ai++) markEscaped(instr.args[ai]);
+            }
+          }
+        } else if (instr.op === OP.NEW) {
+          if (instr.args) {
+            for (let ai = 0; ai < instr.args.length; ai++) markEscaped(instr.args[ai]);
+          }
+        } else if (instr.op === OP.YIELD) {
+          markEscaped(instr.value);
+        }
+      }
+      const term = block.terminator;
+      if (term && term.op === OP.THROW) {
+        markEscaped(term.value);
+      }
+    }
+
+    // Transitively close `escapedRegs` and `pushStoredRegs` through aliases and `storedInto`.
+    const closeRegSet = (regSet) => {
+      const stk = Array.from(regSet);
+      while (stk.length > 0) {
+        const r = stk.pop();
+        const stored = storedInto.get(r);
+        if (stored) {
+          for (const sv of stored) {
+            if (!regSet.has(sv)) { regSet.add(sv); stk.push(sv); }
+          }
+        }
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') {
+          const s = d.src || d.source;
+          if (!regSet.has(s)) { regSet.add(s); stk.push(s); }
+        } else if (d.op === OP.CAST && typeof d.source === 'string') {
+          if (!regSet.has(d.source)) { regSet.add(d.source); stk.push(d.source); }
+        } else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') {
+          if (!regSet.has(d.cellReg)) { regSet.add(d.cellReg); stk.push(d.cellReg); }
+        } else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string' && !regSet.has(iv)) { regSet.add(iv); stk.push(iv); }
+          }
+        }
+      }
+    };
+    closeRegSet(escapedRegs);
+    closeRegSet(pushStoredRegs);
+
+    const byProp = new Map();
+    const containersByProp = new Map();
+    const externalProps = new Set();
+    const dynReadRegs = new Set();
+    const dynReadContainers = new Set();
+    let dynReadExternal = false;
+
+    const traceReceiver = (objReg, directOut, containerOut, markExternal) => {
+      const seenDirect = new Set();
+      const seenContainer = new Set();
+      const valStk = [objReg];
+      const walkContainer = (baseReg) => {
+        const cStk = [baseReg];
+        while (cStk.length > 0) {
+          const cr = cStk.pop();
+          if (typeof cr !== 'string' || seenContainer.has(cr)) continue;
+          seenContainer.add(cr);
+          containerOut.add(cr);
+          const stored = storedInto.get(cr);
+          if (stored) {
+            for (const sv of stored) {
+              if (!seenDirect.has(sv)) valStk.push(sv);
+            }
+          }
+          const cd = defs.get(cr);
+          if (!cd) {
+            markExternal();
+            continue;
+          }
+          if (cd.op === OP.ALLOC) {
+            continue;
+          } else if (cd.op === OP.COPY && typeof (cd.src || cd.source) === 'string') {
+            cStk.push(cd.src || cd.source);
+          } else if (cd.op === OP.CAST && typeof cd.source === 'string') {
+            cStk.push(cd.source);
+          } else if (cd.op === OP.LOAD_CELL && typeof cd.cellReg === 'string') {
+            cStk.push(cd.cellReg);
+          } else if (cd.op === OP.PHI && Array.isArray(cd.incoming)) {
+            for (let i = 0; i < cd.incoming.length; i++) {
+              const iv = cd.incoming[i] && cd.incoming[i].value;
+              if (typeof iv === 'string') cStk.push(iv);
+            }
+          } else if (cd.op === OP.GET_PROP || cd.op === OP.GET_INDEX) {
+            if (typeof cd.object === 'string') cStk.push(cd.object);
+            else markExternal();
+          } else {
+            markExternal();
+          }
+        }
+      };
+      while (valStk.length > 0) {
+        const r = valStk.pop();
+        if (typeof r !== 'string' || seenDirect.has(r)) continue;
+        seenDirect.add(r);
+        directOut.add(r);
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.ALLOC) continue;
+        if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') {
+          valStk.push(d.src || d.source);
+        } else if (d.op === OP.CAST && typeof d.source === 'string') {
+          valStk.push(d.source);
+        } else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') {
+          valStk.push(d.cellReg);
+        } else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string') valStk.push(iv);
+          }
+        } else if (d.op === OP.GET_PROP || d.op === OP.GET_INDEX) {
+          if (typeof d.object === 'string') walkContainer(d.object);
+          else markExternal();
+        } else if (d.op !== OP.CONST) {
+          markExternal();
+        }
+      }
+    };
+
+    for (const [, block] of cfg.blocks) {
+      for (let ii = 0; ii < block.instructions.length; ii++) {
+        const instr = block.instructions[ii];
+        if (!instr) continue;
+        if (instr.op === OP.GET_PROP && typeof instr.propName === 'string' &&
+            ctrlProps.has(instr.propName) && !isBuiltinGlobalProtoRead(instr) &&
+            typeof instr.object === 'string') {
+          const p = instr.propName;
+          let dSet = byProp.get(p);
+          if (!dSet) { dSet = new Set(); byProp.set(p, dSet); }
+          let cSet = containersByProp.get(p);
+          if (!cSet) { cSet = new Set(); containersByProp.set(p, cSet); }
+          traceReceiver(instr.object, dSet, cSet, () => { externalProps.add(p); });
+        } else if (instr.op === OP.GET_INDEX && typeof instr.object === 'string') {
+          traceReceiver(instr.object, dynReadRegs, dynReadContainers, () => { dynReadExternal = true; });
+        }
+      }
+    }
+
+    ctrlPropScope = {
+      byProp,
+      containersByProp,
+      externalProps,
+      escapedRegs,
+      pushStoredRegs,
+      dynReadRegs,
+      dynReadContainers,
+      dynReadExternal,
+    };
+  }
+  const res = { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs, ctrlPropScope };
   fn._controlRelevant = res;
   return res;
 }
@@ -204833,6 +205328,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     ownLoopPhiRegs = null,
     entryHeap = null,
     ctrlLengthRegs = null,
+    ctrlPropScope = null,
     diagOut = null,
     inLoopBlock = false,
     inExactLoop = false,
@@ -205764,7 +206260,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       mergeOpts = {
         liveRegs: null, liveRegsHashed: null, keepDeadRegs: null, deadOnlyKeepHashed: null,
         noMergeRegs: null, ctrlRegs: null, ctrlProps: null, singleUseReadRegs: null,
-        entryHeap: null, ctrlLengthRegs: null, diagOut: null, typeDB: null,
+        entryHeap: null, ctrlLengthRegs: null, ctrlPropScope: null, diagOut: null, typeDB: null,
         inLoopBlock: false, reachCache: null, heapReachCache: null, mergeWitness: null,
       };
       list._mergeOpts = mergeOpts;
@@ -205779,6 +206275,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     mergeOpts.singleUseReadRegs = singleUseReadRegs;
     mergeOpts.entryHeap = entryHeap;
     mergeOpts.ctrlLengthRegs = ctrlLengthRegs;
+    mergeOpts.ctrlPropScope = ctrlPropScope;
     mergeOpts.diagOut = diagOut;
     mergeOpts.typeDB = typeDB;
     mergeOpts.inLoopBlock = inLoopBlock;

@@ -1461,6 +1461,7 @@ class WorklistSession {
       ownLoopPhiRegs: null,
       entryHeap: initialState.heap,
       ctrlLengthRegs: cfgInfo.ctrlLengthRegs,
+      ctrlPropScope: cfgInfo.ctrlPropScope,
       diagOut: null,
       inLoopBlock: false,
       inExactLoop: false,

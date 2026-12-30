@@ -1638,7 +1638,319 @@ function computeControlRelevant(fn, defs) {
       }
     }
   }
-  const res = { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs };
+  // Generalize `ctrlLengthRegs` to every property in `ctrlProps`: compute
+  // receiver-scoped alias metadata (`ctrlPropScope`) so a control-flow read on
+  // an input/parameter object (e.g. `if (options.accept != null) opts.accept = ...`
+  // or `if (Array.isArray(f.sinks)) findings.push({ sinks: ... })`) does not
+  // block merging on an unrelated write-only freshly-allocated local object.
+  // Strictly conservative & sound:
+  //   - Caller/global/closure cells (`entryHeap`) always obey `ctrlProps`.
+  //   - Any local object escaping via CALL/NEW/SET_GLOBAL/THROW/OP.FUNC or a
+  //     non-local container store is tracked in `escapedRegs` (and matched
+  //     whenever `externalProps.has(p)` or `dynReadExternal` is true).
+  //   - Container stores (`OP.ALLOC`, `SET_PROP`, `SET_INDEX`, local-Array
+  //     `push`/`unshift`) propagate backwards through `storedInto` so indirect
+  //     reads (`wrap.inner.flag`, `findings[k].severity`) remain exact.
+  let ctrlPropScope = null;
+  if (ctrlProps.size > 0) {
+    const storedInto = new Map();
+    const addStore = (dst, val) => {
+      if (typeof dst !== 'string' || typeof val !== 'string') return;
+      let s = storedInto.get(dst);
+      if (!s) { s = new Set(); storedInto.set(dst, s); }
+      s.add(val);
+    };
+    const pureLocalCache = new Map();
+    const pureLocalArrCache = new Map();
+    const isPureLocalAlloc = (root, requireArray) => {
+      if (typeof root !== 'string') return false;
+      const cache = requireArray ? pureLocalArrCache : pureLocalCache;
+      const hit = cache.get(root);
+      if (hit !== undefined) return hit;
+      const seen = new Set();
+      const stk = [root];
+      let sawAlloc = false;
+      let ok = true;
+      while (stk.length > 0 && ok) {
+        const r = stk.pop();
+        if (seen.has(r)) continue;
+        seen.add(r);
+        const d = defs.get(r);
+        if (!d) { ok = false; break; }
+        if (d.op === OP.ALLOC) {
+          if (requireArray && d.kind !== 'Array' && d.kind !== 'array') { ok = false; break; }
+          sawAlloc = true;
+        } else if (d.op === OP.COPY) {
+          const s = d.src || d.source;
+          if (typeof s === 'string') stk.push(s);
+          else { ok = false; break; }
+        } else if (d.op === OP.CAST) {
+          if (typeof d.source === 'string') stk.push(d.source);
+          else { ok = false; break; }
+        } else if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string') stk.push(iv);
+            else { ok = false; break; }
+          }
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      const resOk = ok && sawAlloc;
+      cache.set(root, resOk);
+      return resOk;
+    };
+    const addStoreToAllocLeaves = (dst, val) => {
+      if (typeof dst !== 'string' || typeof val !== 'string') return;
+      const seen = new Set();
+      const stk = [dst];
+      while (stk.length > 0) {
+        const r = stk.pop();
+        if (seen.has(r)) continue;
+        seen.add(r);
+        addStore(r, val);
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') stk.push(d.src || d.source);
+        else if (d.op === OP.CAST && typeof d.source === 'string') stk.push(d.source);
+        else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') stk.push(d.cellReg);
+        else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string') stk.push(iv);
+          }
+        }
+      }
+    };
+
+    const escapedRegs = new Set();
+    const pushStoredRegs = new Set();
+    const markEscaped = (r) => {
+      if (typeof r === 'string') escapedRegs.add(r);
+    };
+    for (const [, block] of cfg.blocks) {
+      for (let ii = 0; ii < block.instructions.length; ii++) {
+        const instr = block.instructions[ii];
+        if (!instr) continue;
+        if (instr.op === OP.ALLOC && instr.dest != null) {
+          if (instr.entries) {
+            for (let ei = 0; ei < instr.entries.length; ei++) {
+              const e = instr.entries[ei];
+              if (!e) continue;
+              addStore(instr.dest, e.valReg);
+              addStore(instr.dest, e.reg);
+            }
+          }
+          if (instr.fields) {
+            for (let fi = 0; fi < instr.fields.length; fi++) {
+              const pair = instr.fields[fi];
+              if (Array.isArray(pair)) addStore(instr.dest, pair[1]);
+            }
+          }
+          if (instr.computed) {
+            for (let ci = 0; ci < instr.computed.length; ci++) {
+              const p = instr.computed[ci];
+              if (p) addStore(instr.dest, p.valReg);
+            }
+          }
+          if (instr.spreads) {
+            for (let si = 0; si < instr.spreads.length; si++) {
+              const sp = instr.spreads[si];
+              const sr = typeof sp === 'string' ? sp : (sp && sp.reg);
+              if (typeof sr === 'string') markEscaped(sr);
+            }
+          }
+          if (typeof instr.restSource === 'string') markEscaped(instr.restSource);
+        } else if (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX) {
+          if (typeof instr.object === 'string' && typeof instr.value === 'string') {
+            addStoreToAllocLeaves(instr.object, instr.value);
+            if (!isPureLocalAlloc(instr.object, false)) {
+              markEscaped(instr.value);
+            }
+          }
+        } else if (instr.op === OP.SET_GLOBAL) {
+          markEscaped(instr.value);
+        } else if (instr.op === OP.FUNC && instr.captures) {
+          for (let ci = 0; ci < instr.captures.length; ci++) {
+            const c = instr.captures[ci];
+            if (!c) continue;
+            markEscaped(c.outerReg);
+            markEscaped(c.finalOuterReg);
+          }
+        } else if (instr.op === OP.CALL) {
+          if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
+              typeof instr.thisArg === 'string' && isPureLocalAlloc(instr.thisArg, true)) {
+            if (instr.args) {
+              for (let ai = 0; ai < instr.args.length; ai++) {
+                const ar = instr.args[ai];
+                if (typeof ar === 'string') {
+                  addStoreToAllocLeaves(instr.thisArg, ar);
+                  pushStoredRegs.add(ar);
+                }
+              }
+            }
+          } else {
+            markEscaped(instr.thisArg);
+            if (instr.args) {
+              for (let ai = 0; ai < instr.args.length; ai++) markEscaped(instr.args[ai]);
+            }
+          }
+        } else if (instr.op === OP.NEW) {
+          if (instr.args) {
+            for (let ai = 0; ai < instr.args.length; ai++) markEscaped(instr.args[ai]);
+          }
+        } else if (instr.op === OP.YIELD) {
+          markEscaped(instr.value);
+        }
+      }
+      const term = block.terminator;
+      if (term && term.op === OP.THROW) {
+        markEscaped(term.value);
+      }
+    }
+
+    // Transitively close `escapedRegs` and `pushStoredRegs` through aliases and `storedInto`.
+    const closeRegSet = (regSet) => {
+      const stk = Array.from(regSet);
+      while (stk.length > 0) {
+        const r = stk.pop();
+        const stored = storedInto.get(r);
+        if (stored) {
+          for (const sv of stored) {
+            if (!regSet.has(sv)) { regSet.add(sv); stk.push(sv); }
+          }
+        }
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') {
+          const s = d.src || d.source;
+          if (!regSet.has(s)) { regSet.add(s); stk.push(s); }
+        } else if (d.op === OP.CAST && typeof d.source === 'string') {
+          if (!regSet.has(d.source)) { regSet.add(d.source); stk.push(d.source); }
+        } else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') {
+          if (!regSet.has(d.cellReg)) { regSet.add(d.cellReg); stk.push(d.cellReg); }
+        } else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string' && !regSet.has(iv)) { regSet.add(iv); stk.push(iv); }
+          }
+        }
+      }
+    };
+    closeRegSet(escapedRegs);
+    closeRegSet(pushStoredRegs);
+
+    const byProp = new Map();
+    const containersByProp = new Map();
+    const externalProps = new Set();
+    const dynReadRegs = new Set();
+    const dynReadContainers = new Set();
+    let dynReadExternal = false;
+
+    const traceReceiver = (objReg, directOut, containerOut, markExternal) => {
+      const seenDirect = new Set();
+      const seenContainer = new Set();
+      const valStk = [objReg];
+      const walkContainer = (baseReg) => {
+        const cStk = [baseReg];
+        while (cStk.length > 0) {
+          const cr = cStk.pop();
+          if (typeof cr !== 'string' || seenContainer.has(cr)) continue;
+          seenContainer.add(cr);
+          containerOut.add(cr);
+          const stored = storedInto.get(cr);
+          if (stored) {
+            for (const sv of stored) {
+              if (!seenDirect.has(sv)) valStk.push(sv);
+            }
+          }
+          const cd = defs.get(cr);
+          if (!cd) {
+            markExternal();
+            continue;
+          }
+          if (cd.op === OP.ALLOC) {
+            continue;
+          } else if (cd.op === OP.COPY && typeof (cd.src || cd.source) === 'string') {
+            cStk.push(cd.src || cd.source);
+          } else if (cd.op === OP.CAST && typeof cd.source === 'string') {
+            cStk.push(cd.source);
+          } else if (cd.op === OP.LOAD_CELL && typeof cd.cellReg === 'string') {
+            cStk.push(cd.cellReg);
+          } else if (cd.op === OP.PHI && Array.isArray(cd.incoming)) {
+            for (let i = 0; i < cd.incoming.length; i++) {
+              const iv = cd.incoming[i] && cd.incoming[i].value;
+              if (typeof iv === 'string') cStk.push(iv);
+            }
+          } else if (cd.op === OP.GET_PROP || cd.op === OP.GET_INDEX) {
+            if (typeof cd.object === 'string') cStk.push(cd.object);
+            else markExternal();
+          } else {
+            markExternal();
+          }
+        }
+      };
+      while (valStk.length > 0) {
+        const r = valStk.pop();
+        if (typeof r !== 'string' || seenDirect.has(r)) continue;
+        seenDirect.add(r);
+        directOut.add(r);
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.ALLOC) continue;
+        if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') {
+          valStk.push(d.src || d.source);
+        } else if (d.op === OP.CAST && typeof d.source === 'string') {
+          valStk.push(d.source);
+        } else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') {
+          valStk.push(d.cellReg);
+        } else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+          for (let i = 0; i < d.incoming.length; i++) {
+            const iv = d.incoming[i] && d.incoming[i].value;
+            if (typeof iv === 'string') valStk.push(iv);
+          }
+        } else if (d.op === OP.GET_PROP || d.op === OP.GET_INDEX) {
+          if (typeof d.object === 'string') walkContainer(d.object);
+          else markExternal();
+        } else if (d.op !== OP.CONST) {
+          markExternal();
+        }
+      }
+    };
+
+    for (const [, block] of cfg.blocks) {
+      for (let ii = 0; ii < block.instructions.length; ii++) {
+        const instr = block.instructions[ii];
+        if (!instr) continue;
+        if (instr.op === OP.GET_PROP && typeof instr.propName === 'string' &&
+            ctrlProps.has(instr.propName) && !isBuiltinGlobalProtoRead(instr) &&
+            typeof instr.object === 'string') {
+          const p = instr.propName;
+          let dSet = byProp.get(p);
+          if (!dSet) { dSet = new Set(); byProp.set(p, dSet); }
+          let cSet = containersByProp.get(p);
+          if (!cSet) { cSet = new Set(); containersByProp.set(p, cSet); }
+          traceReceiver(instr.object, dSet, cSet, () => { externalProps.add(p); });
+        } else if (instr.op === OP.GET_INDEX && typeof instr.object === 'string') {
+          traceReceiver(instr.object, dynReadRegs, dynReadContainers, () => { dynReadExternal = true; });
+        }
+      }
+    }
+
+    ctrlPropScope = {
+      byProp,
+      containersByProp,
+      externalProps,
+      escapedRegs,
+      pushStoredRegs,
+      dynReadRegs,
+      dynReadContainers,
+      dynReadExternal,
+    };
+  }
+  const res = { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs, ctrlPropScope };
   fn._controlRelevant = res;
   return res;
 }

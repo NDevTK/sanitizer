@@ -479,7 +479,7 @@ function getFnCfgAnalysis(fn, cfg) {
   if (cached && cached.cfg === cfg) return cached;
   const defs = buildDefs(fn);
   const liveAfterPhis = computeBlockLiveIn(fn, defs);
-  const { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs } = computeControlRelevant(fn, defs);
+  const { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs, ctrlPropScope } = computeControlRelevant(fn, defs);
   fn._ctrlRegs = ctrlRegs;
   fn._ctrlOrRetRegs = ctrlOrRetRegs;
   fn._ctrlProps = ctrlProps;
@@ -1844,6 +1844,7 @@ function getFnCfgAnalysis(fn, cfg) {
     ctrlAfterPhis,
     ctrlProps,
     ctrlLengthRegs,
+    ctrlPropScope,
     noMergeRegs,
     blockOrder,
     topoLevel,

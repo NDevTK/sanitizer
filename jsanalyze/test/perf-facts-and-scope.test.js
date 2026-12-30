@@ -268,6 +268,91 @@ const tests = [
       assertEqual(rRefute.taintFlows.length, 0, 'nested short-circuit refinement must refute contradictory inner branch');
     },
   },
+  {
+    name: 'receiver-scoped ctrlPropScope collapses write-only builder variants while preserving direct, nested, and escaped control guards',
+    async fn() {
+      // 1. Write-only options builder reading `options.<k>` in guards and copying into
+      //    a fresh local `opts = {}` must stay compact (no 2^N -> 16 variant explosion).
+      const builderTr = await api.analyze(`
+        function buildOpts(options) {
+          var opts = {};
+          if (options && options.accept != null) opts.accept = options.accept;
+          if (options && options.smtTimeoutMs != null) opts.smtTimeoutMs = options.smtTimeoutMs;
+          if (options && options.contextUrl) opts.contextUrl = options.contextUrl;
+          if (options && options.fetchExternal) opts.fetchExternal = options.fetchExternal;
+          if (options && typeof options.loadExternal === 'function') opts.loadExternal = options.loadExternal;
+          if (options && typeof options.z3 === 'boolean') opts.z3 = options.z3;
+          if (options && typeof options.platform === 'string') opts.platform = options.platform;
+          if (options && options.signal) opts.signal = options.signal;
+          return opts;
+        }
+        window.out = buildOpts(window.unknownOpts);
+      `, { profile: true, z3: false });
+      const bHot = builderTr.stats.hotspots.find(h => h.name === 'buildOpts');
+      assert(bHot && bHot.maxVariants <= 4,
+        'write-only options builder must collapse variants cleanly, got maxVariants=' + (bHot && bHot.maxVariants));
+
+      // 2. Direct control-flow read on local object (`o.safe`) MUST keep correlated
+      //    tag/payload branches separate (0 FP when `o.safe === true` guards safe value).
+      const rDirect = await api.analyze(`
+        function directGuard(cond, raw) {
+          var o = {};
+          if (cond) { o.safe = true; o.val = 'static'; }
+          else { o.safe = false; o.val = raw; }
+          if (o.safe) document.body.innerHTML = o.val;
+        }
+        directGuard(location.search === '?ok', location.hash.slice(1));
+      `, { z3: false });
+      assertEqual(rDirect.taintFlows.length, 0, 'direct local object ctrlProp guard must stay exact (0 FP)');
+
+      // 3. Container-nested control-flow read (`wrap.inner.safe`) where `wrap` is
+      //    constructed AFTER the branch merge MUST keep correlated branches separate (0 FP).
+      const rNested = await api.analyze(`
+        function nestedGuard(cond, raw) {
+          var inner = {};
+          if (cond) { inner.safe = true; inner.val = 'static'; }
+          else { inner.safe = false; inner.val = raw; }
+          var wrap = { inner: inner };
+          if (wrap.inner.safe) document.body.innerHTML = wrap.inner.val;
+        }
+        nestedGuard(location.search === '?ok', location.hash.slice(1));
+      `, { z3: false });
+      assertEqual(rNested.taintFlows.length, 0, 'container-nested ctrlProp guard must stay exact (0 FP)');
+
+      // 4. Escaped local object inspected by a helper MUST keep correlated branches separate (0 FP).
+      const rEscaped = await api.analyze(`
+        function isSafeObj(x) { return x.safe === true; }
+        function escapedGuard(cond, raw) {
+          var o = {};
+          if (cond) { o.safe = true; o.val = 'static'; }
+          else { o.safe = false; o.val = raw; }
+          if (isSafeObj(o)) document.body.innerHTML = o.val;
+        }
+        escapedGuard(location.search === '?ok', location.hash.slice(1));
+      `, { z3: false });
+      assertEqual(rEscaped.taintFlows.length, 0, 'escaped local object ctrlProp guard must stay exact (0 FP)');
+
+      // 5. Loop DTO builder with conditional nested arrays/objects must still preserve
+      //    real taint flow through the built array without recency-permutation blowup.
+      const rLoopDto = await api.analyze(`
+        function mapItems(items, raw) {
+          var out = [];
+          for (var i = 0; i < items.length; i++) {
+            var it = items[i];
+            out.push({
+              tags: Array.isArray(it.tags) ? it.tags.slice() : [],
+              loc: it.loc ? { line: it.loc.line || 0 } : null,
+              html: raw,
+            });
+          }
+          return out;
+        }
+        var mapped = mapItems(window.unknownItems, location.hash.slice(1));
+        if (mapped.length > 0) document.body.innerHTML = mapped[0].html;
+      `, { z3: false });
+      assert(rLoopDto.taintFlows.length >= 1, 'loop DTO builder must preserve taint flow through pushed object');
+    },
+  },
 ];
 
 module.exports = { tests };
