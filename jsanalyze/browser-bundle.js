@@ -99666,6 +99666,161 @@ function createConstructEs(deps) {
       }
       return { state, value: wRef };
     }
+
+    // ECMA-262 §21.4.2.1 `new Date(...values)` with 1+ arguments:
+    // materialize a live `Date` heap cell storing `meta.dateTs` (`[[DateValue]]`)
+    // when the argument(s) fold cleanly, while preserving ToPrimitive / ToNumber
+    // side effects and Symbol/BigInt TypeErrors. Zero-arg `new Date()` stays on
+    // the lightweight `validDateNow` opaque path in typedb-calls.js.
+    if (ctorBuiltin === 'Date' && effectiveArgs.length >= 1) {
+      const origState = state;
+      const isSymOrBigInt = (v) => !!(v && (
+        (v.kind === D.V.CONCRETE && (typeof v.value === 'symbol' || typeof v.value === 'bigint')) ||
+        (v.kind === D.V.OPAQUE && (v.typeName === 'Symbol' || v.typeName === 'BigInt'))
+      ));
+      const allocDateCell = (st, tsVal, refLabels, refIds) => {
+        const dtId = siteObjId(ctx, st, instr, 'dt');
+        const dtCell = Object.freeze({
+          kind: 'Date',
+          fields: Object.freeze(Object.create(null)),
+          proto: 'builtin:Date.prototype',
+          meta: Object.freeze({ dateTs: tsVal }),
+          typeName: 'Date',
+          origin: loc,
+        });
+        st = writeHeapCell(st, dtId, dtCell);
+        let dtRef = D.objectRef(dtId, 'Date', loc, refLabels);
+        if (refIds && refIds.length > 0) dtRef = D.withAssumptionIds(dtRef, refIds);
+        return { state: st, value: dtRef };
+      };
+      if (effectiveArgs.length === 1) {
+        let raw0 = unwrapPromiseValue(effectiveArgs[0]);
+        if (!raw0 || raw0.kind === D.V.BOTTOM) return null;
+        if (raw0.kind === D.V.OBJECT && raw0.objId) {
+          const c0 = D.overlayGet(state.heap, raw0.objId);
+          if (c0 && c0.kind === 'Date') {
+            const prevTs = D.cellMeta(c0, 'dateTs') || D.opaque([], 'Number', loc);
+            const dtLabels = mergeLabelSets(raw0.labels, prevTs.labels);
+            const dtIds = [];
+            if (raw0.assumptionIds) for (let i = 0; i < raw0.assumptionIds.length; i++) dtIds.push(raw0.assumptionIds[i]);
+            if (prevTs.assumptionIds) for (let i = 0; i < prevTs.assumptionIds.length; i++) dtIds.push(prevTs.assumptionIds[i]);
+            return allocDateCell(state, prevTs, dtLabels, dtIds);
+          }
+          if (coerceObjectToPrimitive) {
+            const cr = await coerceObjectToPrimitive(ctx, state, instr, raw0, 'default', loc);
+            state = cr.state;
+            if (cr.threw || D.isDefiniteThrow(state)) {
+              state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+              return { state, value: D.bottom() };
+            }
+            if (cr.value && cr.value.kind !== D.V.BOTTOM) raw0 = cr.value;
+          }
+        } else if (raw0.kind === D.V.DISJUNCT && Array.isArray(raw0.variants)) {
+          const hasDateObj = raw0.variants.some(v => {
+            if (!v) return false;
+            if (v.typeName === 'Date') return true;
+            if (v.kind === D.V.OBJECT && v.objId) {
+              const vc = D.overlayGet(state.heap, v.objId);
+              return !!(vc && vc.kind === 'Date');
+            }
+            return false;
+          });
+          if (!hasDateObj && coerceObjectToPrimitive && raw0.variants.some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+            const cr = await coerceObjectToPrimitive(ctx, state, instr, raw0, 'default', loc);
+            state = cr.state;
+            if (cr.threw || D.isDefiniteThrow(state)) {
+              state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+              return { state, value: D.bottom() };
+            }
+            if (cr.value && cr.value.kind !== D.V.BOTTOM) raw0 = cr.value;
+          }
+        }
+        if (isSymOrBigInt(raw0)) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (raw0.kind === D.V.CONCRETE) {
+          const v = raw0.value;
+          const ts = typeof v === 'string' ? Date.parse(v) : new Date(Number(v)).getTime();
+          let tsVal = D.withFormula(D.concrete(ts, 'number', loc, raw0.labels), SMT.mkConst(ts));
+          if (raw0.assumptionIds && raw0.assumptionIds.length > 0) tsVal = D.withAssumptionIds(tsVal, raw0.assumptionIds);
+          return allocDateCell(state, tsVal, raw0.labels, raw0.assumptionIds);
+        }
+        if (raw0.kind === D.V.ONE_OF && Array.isArray(raw0.values) && raw0.values.length > 0) {
+          const parts = [];
+          let anyThrow = false;
+          for (let i = 0; i < raw0.values.length; i++) {
+            const v = raw0.values[i];
+            if (typeof v === 'symbol' || typeof v === 'bigint') { anyThrow = true; continue; }
+            const ts = typeof v === 'string' ? Date.parse(v) : new Date(Number(v)).getTime();
+            let cv = D.concrete(ts, 'number', loc, raw0.labels);
+            if (raw0.assumptionIds && raw0.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, raw0.assumptionIds);
+            parts.push(cv);
+          }
+          if (anyThrow && parts.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (anyThrow) state = markMayThrow(state);
+          if (parts.length > 0) {
+            return allocDateCell(state, D.joinMany(parts, ctx.typeDB), raw0.labels, raw0.assumptionIds);
+          }
+        }
+        if (state !== origState) {
+          const reached = collectReachableHeapTaint(state, [raw0]);
+          return { state, value: D.opaque(reached.chainIds, 'Date', loc, reached.labels) };
+        }
+        return null;
+      }
+      // 2+ arguments: ECMA-262 §21.4.2.1 Step 4 runs ToNumber on up to 7 args.
+      const lim = Math.min(effectiveArgs.length, 7);
+      const numArgs = [];
+      let allConc = true;
+      let labels = D.EMPTY_LABELS;
+      const ids = [];
+      for (let i = 0; i < lim; i++) {
+        let a = unwrapPromiseValue(effectiveArgs[i]);
+        if (a && a.labels && a.labels.size > 0) labels = mergeLabelSets(labels, a.labels);
+        if (a && a.assumptionIds) for (let j = 0; j < a.assumptionIds.length; j++) ids.push(a.assumptionIds[j]);
+        if (a && (a.kind === D.V.OBJECT || a.kind === D.V.DISJUNCT) && coerceObjectToPrimitive &&
+            D.disjunctVariants(a).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, a, 'number', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) a = cr.value;
+        }
+        if (isSymOrBigInt(a)) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (a && a.kind === D.V.CONCRETE) {
+          numArgs.push(Number(a.value));
+        } else {
+          allConc = false;
+        }
+      }
+      if (allConc) {
+        const ts = new Date(...numArgs).getTime();
+        let tsVal;
+        if (Number.isNaN(ts)) {
+          tsVal = D.withFormula(D.concrete(NaN, 'number', loc, labels), SMT.mkConst(NaN));
+        } else {
+          const lo = Math.max(-8640000000000000, ts - 86400000);
+          const hi = Math.min(8640000000000000, ts + 86400000);
+          tsVal = D.interval(lo, hi, loc, labels, true);
+        }
+        if (ids.length > 0) tsVal = D.withAssumptionIds(tsVal, ids);
+        return allocDateCell(state, tsVal, labels, ids);
+      }
+      if (state !== origState) {
+        const reached = collectReachableHeapTaint(state, effectiveArgs);
+        return { state, value: D.opaque(reached.chainIds, 'Date', loc, reached.labels) };
+      }
+      return null;
+    }
     return null;
   }
 
@@ -129630,6 +129785,42 @@ function createCoreBuiltins(deps) {
         if (mv && mv.length > 0) out = D.withVia(out, mv);
         return { state, value: out };
       }
+      if (bc && bc.kind === 'Date') {
+        const dt = D.cellMeta(bc, 'dateTs');
+        if (m === 'valueOf' || m === 'getTime') {
+          if (dt && dt.kind !== D.V.BOTTOM) {
+            let out = dt;
+            const labels = mergeLabelSets(tv.labels, dt.labels);
+            if (labels && labels.size > 0 && (!out.labels || out.labels.size === 0)) out = D.withLabels(out, labels);
+            const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            if (dt.assumptionIds) for (let i = 0; i < dt.assumptionIds.length; i++) ids.push(dt.assumptionIds[i]);
+            if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+            return { state, value: out };
+          }
+          return { state, value: D.opaque(tv.assumptionIds || [], 'Number', loc, tv.labels) };
+        }
+        if (dt && dt.kind === D.V.CONCRETE && typeof dt.value === 'number') {
+          const ts = dt.value;
+          if (m === 'getUTCFullYear' || m === 'getUTCMonth' || m === 'getUTCDate' || m === 'getUTCDay' ||
+              m === 'getUTCHours' || m === 'getUTCMinutes' || m === 'getUTCSeconds' || m === 'getUTCMilliseconds') {
+            return derive(new Date(ts)[m](), 'number', [dt]);
+          }
+          if (m === 'toISOString') {
+            if (!Number.isFinite(ts)) {
+              return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+            }
+            return derive(new Date(ts).toISOString(), 'string', [dt]);
+          }
+          if (m === 'toUTCString' || m === 'toGMTString') {
+            return derive(new Date(ts).toUTCString(), 'string', [dt]);
+          }
+          if (m === 'toJSON') {
+            return Number.isFinite(ts)
+              ? derive(new Date(ts).toISOString(), 'string', [dt])
+              : derive(null, undefined, [dt]);
+          }
+        }
+      }
       const bp = D.cellMeta(bc, 'primitiveValue');
       if (bp && bp.kind !== D.V.BOTTOM) {
         if (m === 'valueOf' || (m === 'toString' && tv.typeName === 'String')) {
@@ -129685,16 +129876,59 @@ function createCoreBuiltins(deps) {
       setHours: 4, setUTCHours: 4, setDate: 1, setUTCDate: 1,
       setMonth: 2, setUTCMonth: 2, setFullYear: 3, setUTCFullYear: 3,
     };
+    const DATE_UTC_SETTERS = {
+      setTime: true, setUTCMilliseconds: true, setUTCSeconds: true,
+      setUTCMinutes: true, setUTCHours: true, setUTCDate: true,
+      setUTCMonth: true, setUTCFullYear: true,
+    };
     if (hasOwn(DATE_SET_ARITY, m) && tv.typeName === 'Date' && !(tv.typeNames && tv.typeNames.size > 1)) {
       const maxArgs = Math.min(args.length, DATE_SET_ARITY[m]);
-      if (maxArgs > 0) {
+      const isDateCellObj = !!(tv.kind === D.V.OBJECT && tv.objId && state && state.heap);
+      if (maxArgs > 0 || isDateCellObj) {
         return (async () => {
+          const numArgs = [];
+          let allConc = true;
+          let labels = tv.labels || D.EMPTY_LABELS;
+          const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
           for (let i = 0; i < maxArgs; i++) {
             const cr = await coerceToNumberArg(ctx, state, instr, args[i], loc);
             state = cr.state;
             if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+            const cv = cr.value;
+            if (cv && cv.labels && cv.labels.size > 0) labels = mergeLabelSets(labels, cv.labels);
+            if (cv && cv.assumptionIds) for (let j = 0; j < cv.assumptionIds.length; j++) ids.push(cv.assumptionIds[j]);
+            if (cv && cv.kind === D.V.CONCRETE && typeof cv.value === 'number') {
+              numArgs.push(cv.value);
+            } else {
+              allConc = false;
+            }
           }
-          return { state, value: D.opaque([], 'Number', loc) };
+          if (isDateCellObj) {
+            const dc = D.overlayGet(state.heap, tv.objId);
+            if (dc && dc.kind === 'Date') {
+              const prevTs = D.cellMeta(dc, 'dateTs');
+              if (prevTs && prevTs.labels && prevTs.labels.size > 0 && m !== 'setTime') {
+                labels = mergeLabelSets(labels, prevTs.labels);
+              }
+              let nextTs;
+              if (maxArgs === 0) {
+                nextTs = D.withFormula(D.concrete(NaN, 'number', loc, labels), SMT.mkConst(NaN));
+              } else if (m === 'setTime' && allConc && numArgs.length === 1) {
+                const nt = new Date(numArgs[0]).getTime();
+                nextTs = D.withFormula(D.concrete(nt, 'number', loc, labels), SMT.mkConst(nt));
+              } else if (hasOwn(DATE_UTC_SETTERS, m) && allConc && prevTs && prevTs.kind === D.V.CONCRETE && typeof prevTs.value === 'number') {
+                const tmp = new Date(prevTs.value);
+                const nt = tmp[m].apply(tmp, numArgs);
+                nextTs = D.withFormula(D.concrete(nt, 'number', loc, labels), SMT.mkConst(nt));
+              } else {
+                nextTs = D.opaque(ids, 'Number', loc, labels);
+              }
+              if (ids.length > 0 && nextTs.kind !== D.V.OPAQUE) nextTs = D.withAssumptionIds(nextTs, ids);
+              state = replaceHeapCell(state, tv.objId, D.cellWithMeta(dc, 'dateTs', nextTs), !!(weak || dc.isSummary));
+              return { state, value: nextTs };
+            }
+          }
+          return { state, value: D.opaque(ids, 'Number', loc, labels) };
         })();
       }
     }
@@ -146767,6 +147001,29 @@ function createCoercionIter(deps) {
       if (boxedPrim && boxedPrim.kind !== D.V.BOTTOM) {
         return storeMemo(st, boxedPrim);
       }
+      if (effCell.kind === 'Date') {
+        const dt = D.cellMeta(effCell, 'dateTs');
+        const dtIds = effVal.assumptionIds ? effVal.assumptionIds.slice() : [];
+        if (dt && dt.assumptionIds) {
+          for (let i = 0; i < dt.assumptionIds.length; i++) dtIds.push(dt.assumptionIds[i]);
+        }
+        const dtLabels = mergeLabelSets(effVal.labels, dt && dt.labels);
+        if (hint === 'number') {
+          if (dt && dt.kind !== D.V.BOTTOM) {
+            let out = dt;
+            if (dtLabels && dtLabels.size > 0 && (!out.labels || out.labels.size === 0)) out = D.withLabels(out, dtLabels);
+            if (dtIds.length > 0) out = D.withAssumptionIds(out, dtIds);
+            return storeMemo(st, out);
+          }
+          return storeMemo(st, D.opaque(dtIds, 'Number', loc, dtLabels));
+        }
+        if (dt && dt.kind === D.V.CONCRETE && typeof dt.value === 'number' && Number.isNaN(dt.value)) {
+          let out = D.withFormula(D.concrete('Invalid Date', 'string', loc, dtLabels), SMT.mkConst('Invalid Date'));
+          if (dtIds.length > 0) out = D.withAssumptionIds(out, dtIds);
+          return storeMemo(st, out);
+        }
+        return storeMemo(st, D.opaque(dtIds, 'String', loc, dtLabels));
+      }
       if (hint !== 'number') {
         if (effCell.kind === 'URLSearchParams' || effVal.typeName === 'URLSearchParams') {
           const ser = serializeUrlSearchParamsValue(st, effVal, loc);
@@ -147115,7 +147372,7 @@ function createCoercionIter(deps) {
                 continue;
               }
               if (ec.kind !== 'Proxy' && !D.cellMeta(ec, 'primitiveValue') &&
-                  ec.kind !== 'URLSearchParams' && ec.kind !== 'URL' && ec.kind !== 'RegExp' &&
+                  ec.kind !== 'URLSearchParams' && ec.kind !== 'URL' && ec.kind !== 'RegExp' && ec.kind !== 'Date' &&
                   ev.typeName !== 'URLSearchParams' && ev.typeName !== 'URL' &&
                   !(ev.typeName && ERROR_CTORS.has(ev.typeName)) &&
                   fastCheckNoCustomToPrim(st, ev)) {

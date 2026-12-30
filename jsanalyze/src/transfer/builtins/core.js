@@ -628,6 +628,42 @@ function createCoreBuiltins(deps) {
         if (mv && mv.length > 0) out = D.withVia(out, mv);
         return { state, value: out };
       }
+      if (bc && bc.kind === 'Date') {
+        const dt = D.cellMeta(bc, 'dateTs');
+        if (m === 'valueOf' || m === 'getTime') {
+          if (dt && dt.kind !== D.V.BOTTOM) {
+            let out = dt;
+            const labels = mergeLabelSets(tv.labels, dt.labels);
+            if (labels && labels.size > 0 && (!out.labels || out.labels.size === 0)) out = D.withLabels(out, labels);
+            const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            if (dt.assumptionIds) for (let i = 0; i < dt.assumptionIds.length; i++) ids.push(dt.assumptionIds[i]);
+            if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+            return { state, value: out };
+          }
+          return { state, value: D.opaque(tv.assumptionIds || [], 'Number', loc, tv.labels) };
+        }
+        if (dt && dt.kind === D.V.CONCRETE && typeof dt.value === 'number') {
+          const ts = dt.value;
+          if (m === 'getUTCFullYear' || m === 'getUTCMonth' || m === 'getUTCDate' || m === 'getUTCDay' ||
+              m === 'getUTCHours' || m === 'getUTCMinutes' || m === 'getUTCSeconds' || m === 'getUTCMilliseconds') {
+            return derive(new Date(ts)[m](), 'number', [dt]);
+          }
+          if (m === 'toISOString') {
+            if (!Number.isFinite(ts)) {
+              return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+            }
+            return derive(new Date(ts).toISOString(), 'string', [dt]);
+          }
+          if (m === 'toUTCString' || m === 'toGMTString') {
+            return derive(new Date(ts).toUTCString(), 'string', [dt]);
+          }
+          if (m === 'toJSON') {
+            return Number.isFinite(ts)
+              ? derive(new Date(ts).toISOString(), 'string', [dt])
+              : derive(null, undefined, [dt]);
+          }
+        }
+      }
       const bp = D.cellMeta(bc, 'primitiveValue');
       if (bp && bp.kind !== D.V.BOTTOM) {
         if (m === 'valueOf' || (m === 'toString' && tv.typeName === 'String')) {
@@ -683,16 +719,59 @@ function createCoreBuiltins(deps) {
       setHours: 4, setUTCHours: 4, setDate: 1, setUTCDate: 1,
       setMonth: 2, setUTCMonth: 2, setFullYear: 3, setUTCFullYear: 3,
     };
+    const DATE_UTC_SETTERS = {
+      setTime: true, setUTCMilliseconds: true, setUTCSeconds: true,
+      setUTCMinutes: true, setUTCHours: true, setUTCDate: true,
+      setUTCMonth: true, setUTCFullYear: true,
+    };
     if (hasOwn(DATE_SET_ARITY, m) && tv.typeName === 'Date' && !(tv.typeNames && tv.typeNames.size > 1)) {
       const maxArgs = Math.min(args.length, DATE_SET_ARITY[m]);
-      if (maxArgs > 0) {
+      const isDateCellObj = !!(tv.kind === D.V.OBJECT && tv.objId && state && state.heap);
+      if (maxArgs > 0 || isDateCellObj) {
         return (async () => {
+          const numArgs = [];
+          let allConc = true;
+          let labels = tv.labels || D.EMPTY_LABELS;
+          const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
           for (let i = 0; i < maxArgs; i++) {
             const cr = await coerceToNumberArg(ctx, state, instr, args[i], loc);
             state = cr.state;
             if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+            const cv = cr.value;
+            if (cv && cv.labels && cv.labels.size > 0) labels = mergeLabelSets(labels, cv.labels);
+            if (cv && cv.assumptionIds) for (let j = 0; j < cv.assumptionIds.length; j++) ids.push(cv.assumptionIds[j]);
+            if (cv && cv.kind === D.V.CONCRETE && typeof cv.value === 'number') {
+              numArgs.push(cv.value);
+            } else {
+              allConc = false;
+            }
           }
-          return { state, value: D.opaque([], 'Number', loc) };
+          if (isDateCellObj) {
+            const dc = D.overlayGet(state.heap, tv.objId);
+            if (dc && dc.kind === 'Date') {
+              const prevTs = D.cellMeta(dc, 'dateTs');
+              if (prevTs && prevTs.labels && prevTs.labels.size > 0 && m !== 'setTime') {
+                labels = mergeLabelSets(labels, prevTs.labels);
+              }
+              let nextTs;
+              if (maxArgs === 0) {
+                nextTs = D.withFormula(D.concrete(NaN, 'number', loc, labels), SMT.mkConst(NaN));
+              } else if (m === 'setTime' && allConc && numArgs.length === 1) {
+                const nt = new Date(numArgs[0]).getTime();
+                nextTs = D.withFormula(D.concrete(nt, 'number', loc, labels), SMT.mkConst(nt));
+              } else if (hasOwn(DATE_UTC_SETTERS, m) && allConc && prevTs && prevTs.kind === D.V.CONCRETE && typeof prevTs.value === 'number') {
+                const tmp = new Date(prevTs.value);
+                const nt = tmp[m].apply(tmp, numArgs);
+                nextTs = D.withFormula(D.concrete(nt, 'number', loc, labels), SMT.mkConst(nt));
+              } else {
+                nextTs = D.opaque(ids, 'Number', loc, labels);
+              }
+              if (ids.length > 0 && nextTs.kind !== D.V.OPAQUE) nextTs = D.withAssumptionIds(nextTs, ids);
+              state = replaceHeapCell(state, tv.objId, D.cellWithMeta(dc, 'dateTs', nextTs), !!(weak || dc.isSummary));
+              return { state, value: nextTs };
+            }
+          }
+          return { state, value: D.opaque(ids, 'Number', loc, labels) };
         })();
       }
     }

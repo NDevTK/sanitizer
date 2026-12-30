@@ -1813,6 +1813,161 @@ function createConstructEs(deps) {
       }
       return { state, value: wRef };
     }
+
+    // ECMA-262 §21.4.2.1 `new Date(...values)` with 1+ arguments:
+    // materialize a live `Date` heap cell storing `meta.dateTs` (`[[DateValue]]`)
+    // when the argument(s) fold cleanly, while preserving ToPrimitive / ToNumber
+    // side effects and Symbol/BigInt TypeErrors. Zero-arg `new Date()` stays on
+    // the lightweight `validDateNow` opaque path in typedb-calls.js.
+    if (ctorBuiltin === 'Date' && effectiveArgs.length >= 1) {
+      const origState = state;
+      const isSymOrBigInt = (v) => !!(v && (
+        (v.kind === D.V.CONCRETE && (typeof v.value === 'symbol' || typeof v.value === 'bigint')) ||
+        (v.kind === D.V.OPAQUE && (v.typeName === 'Symbol' || v.typeName === 'BigInt'))
+      ));
+      const allocDateCell = (st, tsVal, refLabels, refIds) => {
+        const dtId = siteObjId(ctx, st, instr, 'dt');
+        const dtCell = Object.freeze({
+          kind: 'Date',
+          fields: Object.freeze(Object.create(null)),
+          proto: 'builtin:Date.prototype',
+          meta: Object.freeze({ dateTs: tsVal }),
+          typeName: 'Date',
+          origin: loc,
+        });
+        st = writeHeapCell(st, dtId, dtCell);
+        let dtRef = D.objectRef(dtId, 'Date', loc, refLabels);
+        if (refIds && refIds.length > 0) dtRef = D.withAssumptionIds(dtRef, refIds);
+        return { state: st, value: dtRef };
+      };
+      if (effectiveArgs.length === 1) {
+        let raw0 = unwrapPromiseValue(effectiveArgs[0]);
+        if (!raw0 || raw0.kind === D.V.BOTTOM) return null;
+        if (raw0.kind === D.V.OBJECT && raw0.objId) {
+          const c0 = D.overlayGet(state.heap, raw0.objId);
+          if (c0 && c0.kind === 'Date') {
+            const prevTs = D.cellMeta(c0, 'dateTs') || D.opaque([], 'Number', loc);
+            const dtLabels = mergeLabelSets(raw0.labels, prevTs.labels);
+            const dtIds = [];
+            if (raw0.assumptionIds) for (let i = 0; i < raw0.assumptionIds.length; i++) dtIds.push(raw0.assumptionIds[i]);
+            if (prevTs.assumptionIds) for (let i = 0; i < prevTs.assumptionIds.length; i++) dtIds.push(prevTs.assumptionIds[i]);
+            return allocDateCell(state, prevTs, dtLabels, dtIds);
+          }
+          if (coerceObjectToPrimitive) {
+            const cr = await coerceObjectToPrimitive(ctx, state, instr, raw0, 'default', loc);
+            state = cr.state;
+            if (cr.threw || D.isDefiniteThrow(state)) {
+              state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+              return { state, value: D.bottom() };
+            }
+            if (cr.value && cr.value.kind !== D.V.BOTTOM) raw0 = cr.value;
+          }
+        } else if (raw0.kind === D.V.DISJUNCT && Array.isArray(raw0.variants)) {
+          const hasDateObj = raw0.variants.some(v => {
+            if (!v) return false;
+            if (v.typeName === 'Date') return true;
+            if (v.kind === D.V.OBJECT && v.objId) {
+              const vc = D.overlayGet(state.heap, v.objId);
+              return !!(vc && vc.kind === 'Date');
+            }
+            return false;
+          });
+          if (!hasDateObj && coerceObjectToPrimitive && raw0.variants.some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+            const cr = await coerceObjectToPrimitive(ctx, state, instr, raw0, 'default', loc);
+            state = cr.state;
+            if (cr.threw || D.isDefiniteThrow(state)) {
+              state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+              return { state, value: D.bottom() };
+            }
+            if (cr.value && cr.value.kind !== D.V.BOTTOM) raw0 = cr.value;
+          }
+        }
+        if (isSymOrBigInt(raw0)) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (raw0.kind === D.V.CONCRETE) {
+          const v = raw0.value;
+          const ts = typeof v === 'string' ? Date.parse(v) : new Date(Number(v)).getTime();
+          let tsVal = D.withFormula(D.concrete(ts, 'number', loc, raw0.labels), SMT.mkConst(ts));
+          if (raw0.assumptionIds && raw0.assumptionIds.length > 0) tsVal = D.withAssumptionIds(tsVal, raw0.assumptionIds);
+          return allocDateCell(state, tsVal, raw0.labels, raw0.assumptionIds);
+        }
+        if (raw0.kind === D.V.ONE_OF && Array.isArray(raw0.values) && raw0.values.length > 0) {
+          const parts = [];
+          let anyThrow = false;
+          for (let i = 0; i < raw0.values.length; i++) {
+            const v = raw0.values[i];
+            if (typeof v === 'symbol' || typeof v === 'bigint') { anyThrow = true; continue; }
+            const ts = typeof v === 'string' ? Date.parse(v) : new Date(Number(v)).getTime();
+            let cv = D.concrete(ts, 'number', loc, raw0.labels);
+            if (raw0.assumptionIds && raw0.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, raw0.assumptionIds);
+            parts.push(cv);
+          }
+          if (anyThrow && parts.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (anyThrow) state = markMayThrow(state);
+          if (parts.length > 0) {
+            return allocDateCell(state, D.joinMany(parts, ctx.typeDB), raw0.labels, raw0.assumptionIds);
+          }
+        }
+        if (state !== origState) {
+          const reached = collectReachableHeapTaint(state, [raw0]);
+          return { state, value: D.opaque(reached.chainIds, 'Date', loc, reached.labels) };
+        }
+        return null;
+      }
+      // 2+ arguments: ECMA-262 §21.4.2.1 Step 4 runs ToNumber on up to 7 args.
+      const lim = Math.min(effectiveArgs.length, 7);
+      const numArgs = [];
+      let allConc = true;
+      let labels = D.EMPTY_LABELS;
+      const ids = [];
+      for (let i = 0; i < lim; i++) {
+        let a = unwrapPromiseValue(effectiveArgs[i]);
+        if (a && a.labels && a.labels.size > 0) labels = mergeLabelSets(labels, a.labels);
+        if (a && a.assumptionIds) for (let j = 0; j < a.assumptionIds.length; j++) ids.push(a.assumptionIds[j]);
+        if (a && (a.kind === D.V.OBJECT || a.kind === D.V.DISJUNCT) && coerceObjectToPrimitive &&
+            D.disjunctVariants(a).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, a, 'number', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) a = cr.value;
+        }
+        if (isSymOrBigInt(a)) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (a && a.kind === D.V.CONCRETE) {
+          numArgs.push(Number(a.value));
+        } else {
+          allConc = false;
+        }
+      }
+      if (allConc) {
+        const ts = new Date(...numArgs).getTime();
+        let tsVal;
+        if (Number.isNaN(ts)) {
+          tsVal = D.withFormula(D.concrete(NaN, 'number', loc, labels), SMT.mkConst(NaN));
+        } else {
+          const lo = Math.max(-8640000000000000, ts - 86400000);
+          const hi = Math.min(8640000000000000, ts + 86400000);
+          tsVal = D.interval(lo, hi, loc, labels, true);
+        }
+        if (ids.length > 0) tsVal = D.withAssumptionIds(tsVal, ids);
+        return allocDateCell(state, tsVal, labels, ids);
+      }
+      if (state !== origState) {
+        const reached = collectReachableHeapTaint(state, effectiveArgs);
+        return { state, value: D.opaque(reached.chainIds, 'Date', loc, reached.labels) };
+      }
+      return null;
+    }
     return null;
   }
 

@@ -444,7 +444,53 @@ const tests = [
       assertEqual(trace.taintFlows.length, 0, 'new Function("return this")() inside strict code must bind this to globalThis while explicit "use strict" binds undefined');
     },
   },
+  {
+    name: 'ECMA-262 §21.4: new Date() concrete timestamps, ToPrimitive, UTC getters, mutating setters, and override soundness',
+    async fn() {
+      const code = `
+        var d = new Date("2000-01-01T00:00:00.000Z");
+        var ts = +d;
+        var ok1 = ts === 946684800000 && d.getTime() === 946684800000 && d.valueOf() === 946684800000;
+        var ok2 = d.getUTCFullYear() === 2000 && d.getUTCMonth() === 0 && d.getUTCDate() === 1;
+        var ok3 = d.toISOString() === "2000-01-01T00:00:00.000Z" && d.toJSON() === "2000-01-01T00:00:00.000Z";
+        var copy = new Date(d);
+        var ok4 = +copy === 946684800000;
+        d.setTime(0);
+        var ok5 = +d === 0 && d.toISOString() === "1970-01-01T00:00:00.000Z" && +copy === 946684800000;
+        d.setUTCFullYear(2025);
+        var ok6 = d.getUTCFullYear() === 2025;
+        var bad = new Date("not-a-date");
+        var badRange = false;
+        try { bad.toISOString(); } catch (e) { badRange = e instanceof RangeError; }
+        var ok7 = Number.isNaN(+bad) && String(bad) === "Invalid Date" && bad.toJSON() === null && badRange;
+        var symThrow = false, bigThrow = false;
+        try { new Date(Symbol()); } catch (e) { symThrow = e instanceof TypeError; }
+        try { new Date(1n); } catch (e) { bigThrow = e instanceof TypeError; }
+        var custom = new Date(0);
+        custom.valueOf = function () { return 42; };
+        var ok8 = (+custom === 42) && symThrow && bigThrow;
+        if (!ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'ECMA-262 Date test must converge full');
+      assertEqual(trace.taintFlows.length, 0, 'Date construction, coercion, UTC getters, setters, and overrides must match ECMA-262');
+
+      // Soundness: mutating via local setter or opaque setTime must invalidate stale concrete timestamp.
+      const soundCode = `
+        var d = new Date("2000-01-01T00:00:00.000Z");
+        d.setTime(Number(location.search));
+        if (+d !== 946684800000) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const soundTrace = await api.analyze(soundCode, { z3: false });
+      assertEqual(soundTrace.taintFlows.length, 1, 'opaque setTime must invalidate prior concrete dateTs');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 

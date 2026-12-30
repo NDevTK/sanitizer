@@ -757,6 +757,29 @@ function createCoercionIter(deps) {
       if (boxedPrim && boxedPrim.kind !== D.V.BOTTOM) {
         return storeMemo(st, boxedPrim);
       }
+      if (effCell.kind === 'Date') {
+        const dt = D.cellMeta(effCell, 'dateTs');
+        const dtIds = effVal.assumptionIds ? effVal.assumptionIds.slice() : [];
+        if (dt && dt.assumptionIds) {
+          for (let i = 0; i < dt.assumptionIds.length; i++) dtIds.push(dt.assumptionIds[i]);
+        }
+        const dtLabels = mergeLabelSets(effVal.labels, dt && dt.labels);
+        if (hint === 'number') {
+          if (dt && dt.kind !== D.V.BOTTOM) {
+            let out = dt;
+            if (dtLabels && dtLabels.size > 0 && (!out.labels || out.labels.size === 0)) out = D.withLabels(out, dtLabels);
+            if (dtIds.length > 0) out = D.withAssumptionIds(out, dtIds);
+            return storeMemo(st, out);
+          }
+          return storeMemo(st, D.opaque(dtIds, 'Number', loc, dtLabels));
+        }
+        if (dt && dt.kind === D.V.CONCRETE && typeof dt.value === 'number' && Number.isNaN(dt.value)) {
+          let out = D.withFormula(D.concrete('Invalid Date', 'string', loc, dtLabels), SMT.mkConst('Invalid Date'));
+          if (dtIds.length > 0) out = D.withAssumptionIds(out, dtIds);
+          return storeMemo(st, out);
+        }
+        return storeMemo(st, D.opaque(dtIds, 'String', loc, dtLabels));
+      }
       if (hint !== 'number') {
         if (effCell.kind === 'URLSearchParams' || effVal.typeName === 'URLSearchParams') {
           const ser = serializeUrlSearchParamsValue(st, effVal, loc);
@@ -1105,7 +1128,7 @@ function createCoercionIter(deps) {
                 continue;
               }
               if (ec.kind !== 'Proxy' && !D.cellMeta(ec, 'primitiveValue') &&
-                  ec.kind !== 'URLSearchParams' && ec.kind !== 'URL' && ec.kind !== 'RegExp' &&
+                  ec.kind !== 'URLSearchParams' && ec.kind !== 'URL' && ec.kind !== 'RegExp' && ec.kind !== 'Date' &&
                   ev.typeName !== 'URLSearchParams' && ev.typeName !== 'URL' &&
                   !(ev.typeName && ERROR_CTORS.has(ev.typeName)) &&
                   fastCheckNoCustomToPrim(st, ev)) {
