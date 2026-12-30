@@ -6808,6 +6808,7 @@ module.exports = {
   hasSafeArrayTailProtos: denseRelMod.hasSafeArrayTailProtos,
   isSafeArrayTailCell: denseRelMod.isSafeArrayTailCell,
   isSafeArrayElemCell: denseRelMod.isSafeArrayElemCell,
+  stripKeyFreshFromValue: stateMod.stripKeyFreshFromValue,
   stripKeyFreshFromState: stateMod.stripKeyFreshFromState,
   OPAQUE_JSON_COV_ID: dynIdxMod.OPAQUE_JSON_COV_ID,
   OPAQUE_JSON_OR_PROTO_COV_ID: dynIdxMod.OPAQUE_JSON_OR_PROTO_COV_ID,
@@ -56703,6 +56704,7 @@ module.exports = {
   setDenseElem,
   aliasDenseRelReg,
   aliasDenseRelPhis,
+  stripKeyFreshFromValue,
   stripKeyFreshFromState,
   unfreezeState,
   freezeState,
@@ -57957,6 +57959,8 @@ const {
   V,
   labelsLeq,
   sanitizedForLeq,
+  valueExcludesKey,
+  formulaHasSym,
   SEMANTIC_FACETS,
   productFacetsLeq,
 } = require('./product.js');
@@ -58411,6 +58415,65 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     }
     for (let i = 0; i < bvs.length; i++) {
       if (leq(a, bvs[i], db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, true) : true;
+    }
+    if (a.kind === V.OPAQUE && a.typeName === 'String' && (!a.typeNames || a.typeNames.size <= 1)) {
+      for (let i = 0; i < bvs.length; i++) {
+        const bo = bvs[i];
+        if (!bo || bo.kind !== V.OPAQUE || !bo.sanitizedFor || bo.sanitizedFor.size === 0) continue;
+        let missingKeys = null;
+        let dropToks = null;
+        let validSplit = true;
+        for (const tok of bo.sanitizedFor) {
+          if (valueExcludesKey(a, tok)) continue;
+          let keyName = null;
+          if (tok === '!__proto__' || tok === '!constructor' || tok === '!prototype') {
+            keyName = tok.slice(1);
+          } else if (typeof tok === 'string' && tok.startsWith('!str:')) {
+            keyName = tok.slice(5);
+          } else {
+            validSplit = false;
+            break;
+          }
+          if (!missingKeys) { missingKeys = []; dropToks = new Set(); }
+          missingKeys.push(keyName);
+          dropToks.add(tok);
+        }
+        if (!validSplit || !missingKeys) continue;
+        const keptSan = new Set();
+        for (const tok of bo.sanitizedFor) {
+          if (!dropToks.has(tok)) keptSan.add(tok);
+        }
+        const boRelaxed = Object.assign({}, bo, { sanitizedFor: keptSan.size > 0 ? keptSan : null });
+        if (!leq(a, boRelaxed, db, _memo, ignoreAssumptions)) continue;
+        let allMissingCovered = true;
+        for (let mi = 0; mi < missingKeys.length; mi++) {
+          const mk = missingKeys[mi];
+          let mkCovered = false;
+          for (let j = 0; j < bvs.length; j++) {
+            const bv = bvs[j];
+            if (!bv) continue;
+            if (bv.kind === V.CONCRETE && bv.value === mk) {
+              const elem = Object.assign({}, a, {
+                kind: V.CONCRETE,
+                value: mk,
+                typeName: 'string',
+                formula: a.formula || (bv.formula && !formulaHasSym(bv.formula) ? bv.formula : null),
+              });
+              if (leq(elem, bv, db, _memo, ignoreAssumptions)) { mkCovered = true; break; }
+            } else if (bv.kind === V.ONE_OF && _oneOfHasValue(bv, mk)) {
+              const elem = Object.assign({}, a, {
+                kind: V.CONCRETE,
+                value: mk,
+                typeName: 'string',
+                formula: a.formula || (bv.formula && !formulaHasSym(bv.formula) ? bv.formula : null),
+              });
+              if (leq(elem, bv, db, _memo, ignoreAssumptions)) { mkCovered = true; break; }
+            }
+          }
+          if (!mkCovered) { allMissingCovered = false; break; }
+        }
+        if (allMissingCovered) return _memo ? _pairSet(_memo, a, b, true) : true;
+      }
     }
     if (a.kind === V.ONE_OF && Array.isArray(a.values) && a.values.length > 0) {
       let allCov = true;
@@ -79906,6 +79969,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     activeScheduleItem: null,
     pausedColdCalleeFns: null,
     yieldedForColdCallee: null,
+    exploredWidenedScalars: new WeakMap(),
     callbackProgress: null,
     taintSites: new Map(),
     ctrlTaintedFns: new Map(),
@@ -105956,8 +106020,19 @@ function createInterproc(deps) {
           if (av && av.kind !== D.V.BOTTOM) {
             ancUnion = ancUnion ? D.join(ancUnion, av, ctx.typeDB) : av;
           }
+          const exMap = ctx && ctx.walk && ctx.walk.exploredWidenedScalars
+            ? ctx.walk.exploredWidenedScalars.get(af)
+            : null;
+          if (exMap) {
+            const exv = exMap.get(slot.ai);
+            if (exv && exv.kind !== D.V.BOTTOM) {
+              ancUnion = ancUnion ? D.join(ancUnion, exv, ctx.typeDB) : exv;
+            }
+          }
         }
-        if (!ancUnion || !D.leq(slot.wv, ancUnion, ctx.typeDB, null, true)) {
+        const wvCmp = D.stripKeyFreshFromValue(slot.wv);
+        const ancCmp = ancUnion ? D.stripKeyFreshFromValue(ancUnion) : null;
+        if (!ancCmp || !D.leq(wvCmp, ancCmp, ctx.typeDB, null, true)) {
           hasFreshWidenedScalar = true;
           break;
         }
@@ -106471,6 +106546,20 @@ function createInterproc(deps) {
         if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
           ctx.step.instrSliced = true;
           return { state, value: D.bottom(), sliced: true };
+        }
+        if (hasFreshWidenedScalar && prevRecFrame && widenedScalarSlots &&
+            (existingRecRoot || enclosingSccHead) && !(ctx.budget && ctx.budget.exceeded) &&
+            ctx && ctx.walk && ctx.walk.exploredWidenedScalars) {
+          let exMap = ctx.walk.exploredWidenedScalars.get(prevRecFrame);
+          if (!exMap) {
+            exMap = new Map();
+            ctx.walk.exploredWidenedScalars.set(prevRecFrame, exMap);
+          }
+          for (let wi = 0; wi < widenedScalarSlots.length; wi++) {
+            const slot = widenedScalarSlots[wi];
+            const prevE = exMap.get(slot.ai);
+            exMap.set(slot.ai, prevE ? D.join(prevE, slot.wv, ctx.typeDB) : slot.wv);
+          }
         }
         return finishPostWalk();
       };
@@ -151576,10 +151665,147 @@ function createAlphaCanonBuilders(args) {
     const aFpAnyP = 'afp=' + calleeFn.id + '|a=' + alphaCacheArgsFp + '|p=*' + epKeyStr;
     const siteSfxNoFk = '|cs=' + instr._id;
     const siteSfx = activeForInKey ? (siteSfxNoFk + '|fk=' + activeForInKey) : siteSfxNoFk;
+    const symSet = new Set(symToIdx.keys());
+    let _noFormKeys = undefined;
+    const stripAlphaFormulas = (rootVal) => {
+      if (!rootVal) return rootVal;
+      const formOnlyAlpha = (f) => {
+        if (!f || !f.sorts) return false;
+        let hasAny = false;
+        for (const sn in f.sorts) {
+          hasAny = true;
+          if (!symSet.has(sn)) return false;
+        }
+        return hasAny;
+      };
+      const memo = new Map();
+      const stripVal = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return v;
+        if (memo.has(v)) return memo.get(v);
+        memo.set(v, v);
+        let out = v;
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          let changed = false;
+          const nv = new Array(v.variants.length);
+          for (let i = 0; i < v.variants.length; i++) {
+            const sv = stripVal(v.variants[i]);
+            nv[i] = sv;
+            if (sv !== v.variants[i]) changed = true;
+          }
+          const stripF = formOnlyAlpha(v.formula);
+          if (changed || stripF) {
+            const next = Object.assign({}, v, { variants: Object.freeze(nv) });
+            if (stripF) next.formula = null;
+            out = Object.freeze(next);
+          }
+        } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures) && v.captures.length > 0) {
+          let changed = false;
+          const nextCaps = new Array(v.captures.length);
+          for (let i = 0; i < v.captures.length; i++) {
+            const c = v.captures[i];
+            if (c && c.value) {
+              const sv = stripVal(c.value);
+              if (sv !== c.value) {
+                changed = true;
+                nextCaps[i] = Object.freeze(Object.assign({}, c, { value: sv }));
+                continue;
+              }
+            }
+            nextCaps[i] = c;
+          }
+          if (changed) out = Object.freeze(Object.assign({}, v, { captures: nextCaps }));
+        } else {
+          let needCopy = formOnlyAlpha(v.formula);
+          let nextRes = v.resolutionValue;
+          let nextRej = v.rejectionValue;
+          if (v.kind === D.V.OPAQUE) {
+            if (nextRes) {
+              const sr = stripVal(nextRes);
+              if (sr !== nextRes) { nextRes = sr; needCopy = true; }
+            }
+            if (nextRej) {
+              const sj = stripVal(nextRej);
+              if (sj !== nextRej) { nextRej = sj; needCopy = true; }
+            }
+          }
+          if (needCopy) {
+            const next = Object.assign({}, v);
+            if (formOnlyAlpha(next.formula)) next.formula = null;
+            if (nextRes !== v.resolutionValue) next.resolutionValue = nextRes;
+            if (nextRej !== v.rejectionValue) next.rejectionValue = nextRej;
+            out = Object.freeze(next);
+          }
+        }
+        memo.set(v, out);
+        return out;
+      };
+      return stripVal(rootVal);
+    };
+    const getNoFormKeys = () => {
+      if (_noFormKeys !== undefined) return _noFormKeys;
+      const fpStripped = (v) => D.valueFingerprint(stripAlphaFormulas(v), true);
+      const nfParts = [];
+      if (maskStr) {
+        nfParts.push('pm=', maskStr, '|p=');
+        for (let i = 0; i < paramCount; i++) {
+          if (maskStr[i] !== '1') nfParts.push('*', ',');
+          else nfParts.push(paramHits[i] ? fpStripped(paramVals[i]) : recFpParts.paramFps[i], ',');
+        }
+      } else {
+        if (paramCount > 0) {
+          nfParts.push('p=');
+          for (let i = 0; i < paramCount; i++) {
+            nfParts.push(paramHits[i] ? fpStripped(paramVals[i]) : recFpParts.paramFps[i], ',');
+          }
+        }
+        if (extraHits) {
+          let anyExtra = false;
+          for (let i = 0; i < extraHits.length; i++) if (extraHits[i]) { anyExtra = true; break; }
+          if (anyExtra) {
+            nfParts.push('|ea=');
+            for (let i = 0; i < extraHits.length; i++) {
+              const ev = effectiveArgs[paramCount + i];
+              nfParts.push(extraHits[i] ? fpStripped(ev) : D.valueFingerprint(ev, true), ',');
+            }
+          } else if (recFpParts.extraArgsPart) {
+            nfParts.push(recFpParts.extraArgsPart);
+          }
+        }
+      }
+      if (capVals) {
+        if (capAnyHit) {
+          nfParts.push('|c=');
+          for (let ci = 0; ci < closureCaptures.length; ci++) {
+            if (!closureCaptures[ci]) continue;
+            nfParts.push(fpStripped(capVals[ci]), ',');
+          }
+        } else if (recFpParts.capsPart) {
+          nfParts.push(recFpParts.capsPart);
+        }
+      }
+      if (!noThisSafe && thisValue) {
+        nfParts.push(thisHit ? ('|t=' + fpStripped(thisValue)) : recFpParts.thisPart);
+      }
+      if (extraArgsTag) nfParts.push(extraArgsTag);
+      const nfArgsFp = nfParts.join('');
+      const nfFpBase = 'fp=' + calleeFn.id + '|a=' + nfArgsFp + '|p=' + pathKey + epKeyStr;
+      const nfFpAnyP = 'fp=' + calleeFn.id + '|a=' + nfArgsFp + '|p=*' + epKeyStr;
+      _noFormKeys = {
+        pureKey: allowPure ? ('b=' + calleeFn.id + '|a=' + nfArgsFp + '|p=' + pathKey + epKeyStr) : null,
+        pureAnyPKey: allowPure ? ('b=' + calleeFn.id + '|a=' + nfArgsFp + '|p=*' + epKeyStr) : null,
+        fpBaseKey: nfFpBase,
+        fpSiteKey: nfFpBase + siteSfx,
+        fpSiteKeyNoFk: nfFpBase + siteSfxNoFk,
+        fpAnyPBaseKey: nfFpAnyP,
+        fpAnyPSiteKey: nfFpAnyP + siteSfx,
+        fpAnyPSiteKeyNoFk: nfFpAnyP + siteSfxNoFk,
+      };
+      return _noFormKeys;
+    };
     return {
       symToIdx,
       idxToSym,
-      symSet: new Set(symToIdx.keys()),
+      symSet,
       pureKey: alphaPureFp ? ('ab=' + calleeFn.id + '|a=' + alphaPureFp + '|p=' + pathKey + epKeyStr) : null,
       pureAnyPKey: alphaPureFp ? ('ab=' + calleeFn.id + '|a=' + alphaPureFp + '|p=*' + epKeyStr) : null,
       fpBaseKey: aFpBase,
@@ -151588,6 +151814,7 @@ function createAlphaCanonBuilders(args) {
       fpAnyPBaseKey: aFpAnyP,
       fpAnyPSiteKey: aFpAnyP + siteSfx,
       fpAnyPSiteKeyNoFk: aFpAnyP + siteSfxNoFk,
+      getNoFormKeys,
     };
   };
   let alphaCanon = undefined;
@@ -168098,6 +168325,9 @@ function buildRecursionFrame(args) {
     if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
     if (typeof objId === 'string' && objId.startsWith('builtin:') && isCleanBuiltinCell(objId)) {
       if (calleeReadOnlyOnInputs) return true;
+      if (objId === 'builtin:Function.prototype' && activeRecursiveSameFn && hasOpaqueArg && activeHasOpaqueArg) {
+        return true;
+      }
       if (hasOpaquePrim && objId !== 'builtin:Object.prototype' && isSlotReadOnly(slotIdx)) {
         return true;
       }
@@ -173597,6 +173827,21 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
       : (siteFreeEntry ? ac.fpBaseKey : (forInKeyFree ? ac.fpSiteKeyNoFk : ac.fpSiteKey));
     storeFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
   }
+  if (!needClone && !cacheEntry.emittedFlows && ac.getNoFormKeys) {
+    const nf = ac.getNoFormKeys();
+    if (nf) {
+      if (allowPure && nf.pureKey) {
+        const npk = (anyPathAllowed && nf.pureAnyPKey) ? nf.pureAnyPKey : nf.pureKey;
+        storeMapSlot(storeTargetMap, npk, cacheEntry, !!(alphaTestedSyms || needListSlot));
+      }
+      if (allowFp && readSnap && nf.fpBaseKey) {
+        const nfpKey = anyPathAllowed
+          ? (siteFreeEntry ? nf.fpAnyPBaseKey : (forInKeyFree ? nf.fpAnyPSiteKeyNoFk : nf.fpAnyPSiteKey))
+          : (siteFreeEntry ? nf.fpBaseKey : (forInKeyFree ? nf.fpSiteKeyNoFk : nf.fpSiteKey));
+        storeFpBucket(storeTargetMap, nfpKey, cacheEntry, readSnap);
+      }
+    }
+  }
   calleeFn._hasAlphaCache = true;
 }
 
@@ -176709,7 +176954,8 @@ function storeCallSummary(args) {
     let skipSplitStoreReason = null;
     const canFpCacheBase = cbsAfter === cbsBefore &&
       calleeReadLog && !calleeReadLog._fullScan &&
-      epochCacheTag(postEp, false) === baseEpochKey;
+      postEp.tamperEpoch === preEp.tamperEpoch &&
+      postEp.tamperedMethodsKey === preEp.tamperedMethodsKey;
     let splitExtraFpKeys = null;
     if (hasDiscriminatedExitSplits) {
       const splitRes = buildExitSplitSummaries(args, {

@@ -892,7 +892,8 @@ function storeCallSummary(args) {
     let skipSplitStoreReason = null;
     const canFpCacheBase = cbsAfter === cbsBefore &&
       calleeReadLog && !calleeReadLog._fullScan &&
-      epochCacheTag(postEp, false) === baseEpochKey;
+      postEp.tamperEpoch === preEp.tamperEpoch &&
+      postEp.tamperedMethodsKey === preEp.tamperedMethodsKey;
     let splitExtraFpKeys = null;
     if (hasDiscriminatedExitSplits) {
       const splitRes = buildExitSplitSummaries(args, {

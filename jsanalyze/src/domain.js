@@ -155,6 +155,7 @@ module.exports = {
   hasSafeArrayTailProtos: denseRelMod.hasSafeArrayTailProtos,
   isSafeArrayTailCell: denseRelMod.isSafeArrayTailCell,
   isSafeArrayElemCell: denseRelMod.isSafeArrayElemCell,
+  stripKeyFreshFromValue: stateMod.stripKeyFreshFromValue,
   stripKeyFreshFromState: stateMod.stripKeyFreshFromState,
   OPAQUE_JSON_COV_ID: dynIdxMod.OPAQUE_JSON_COV_ID,
   OPAQUE_JSON_OR_PROTO_COV_ID: dynIdxMod.OPAQUE_JSON_OR_PROTO_COV_ID,

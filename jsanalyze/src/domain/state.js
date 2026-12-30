@@ -2106,6 +2106,7 @@ module.exports = {
   setDenseElem,
   aliasDenseRelReg,
   aliasDenseRelPhis,
+  stripKeyFreshFromValue,
   stripKeyFreshFromState,
   unfreezeState,
   freezeState,

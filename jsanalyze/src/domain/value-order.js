@@ -9,6 +9,8 @@ const {
   V,
   labelsLeq,
   sanitizedForLeq,
+  valueExcludesKey,
+  formulaHasSym,
   SEMANTIC_FACETS,
   productFacetsLeq,
 } = require('./product.js');
@@ -463,6 +465,65 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     }
     for (let i = 0; i < bvs.length; i++) {
       if (leq(a, bvs[i], db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, true) : true;
+    }
+    if (a.kind === V.OPAQUE && a.typeName === 'String' && (!a.typeNames || a.typeNames.size <= 1)) {
+      for (let i = 0; i < bvs.length; i++) {
+        const bo = bvs[i];
+        if (!bo || bo.kind !== V.OPAQUE || !bo.sanitizedFor || bo.sanitizedFor.size === 0) continue;
+        let missingKeys = null;
+        let dropToks = null;
+        let validSplit = true;
+        for (const tok of bo.sanitizedFor) {
+          if (valueExcludesKey(a, tok)) continue;
+          let keyName = null;
+          if (tok === '!__proto__' || tok === '!constructor' || tok === '!prototype') {
+            keyName = tok.slice(1);
+          } else if (typeof tok === 'string' && tok.startsWith('!str:')) {
+            keyName = tok.slice(5);
+          } else {
+            validSplit = false;
+            break;
+          }
+          if (!missingKeys) { missingKeys = []; dropToks = new Set(); }
+          missingKeys.push(keyName);
+          dropToks.add(tok);
+        }
+        if (!validSplit || !missingKeys) continue;
+        const keptSan = new Set();
+        for (const tok of bo.sanitizedFor) {
+          if (!dropToks.has(tok)) keptSan.add(tok);
+        }
+        const boRelaxed = Object.assign({}, bo, { sanitizedFor: keptSan.size > 0 ? keptSan : null });
+        if (!leq(a, boRelaxed, db, _memo, ignoreAssumptions)) continue;
+        let allMissingCovered = true;
+        for (let mi = 0; mi < missingKeys.length; mi++) {
+          const mk = missingKeys[mi];
+          let mkCovered = false;
+          for (let j = 0; j < bvs.length; j++) {
+            const bv = bvs[j];
+            if (!bv) continue;
+            if (bv.kind === V.CONCRETE && bv.value === mk) {
+              const elem = Object.assign({}, a, {
+                kind: V.CONCRETE,
+                value: mk,
+                typeName: 'string',
+                formula: a.formula || (bv.formula && !formulaHasSym(bv.formula) ? bv.formula : null),
+              });
+              if (leq(elem, bv, db, _memo, ignoreAssumptions)) { mkCovered = true; break; }
+            } else if (bv.kind === V.ONE_OF && _oneOfHasValue(bv, mk)) {
+              const elem = Object.assign({}, a, {
+                kind: V.CONCRETE,
+                value: mk,
+                typeName: 'string',
+                formula: a.formula || (bv.formula && !formulaHasSym(bv.formula) ? bv.formula : null),
+              });
+              if (leq(elem, bv, db, _memo, ignoreAssumptions)) { mkCovered = true; break; }
+            }
+          }
+          if (!mkCovered) { allMissingCovered = false; break; }
+        }
+        if (allMissingCovered) return _memo ? _pairSet(_memo, a, b, true) : true;
+      }
     }
     if (a.kind === V.ONE_OF && Array.isArray(a.values) && a.values.length > 0) {
       let allCov = true;

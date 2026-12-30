@@ -651,6 +651,9 @@ function buildRecursionFrame(args) {
     if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
     if (typeof objId === 'string' && objId.startsWith('builtin:') && isCleanBuiltinCell(objId)) {
       if (calleeReadOnlyOnInputs) return true;
+      if (objId === 'builtin:Function.prototype' && activeRecursiveSameFn && hasOpaqueArg && activeHasOpaqueArg) {
+        return true;
+      }
       if (hasOpaquePrim && objId !== 'builtin:Object.prototype' && isSlotReadOnly(slotIdx)) {
         return true;
       }

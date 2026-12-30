@@ -1384,6 +1384,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     activeScheduleItem: null,
     pausedColdCalleeFns: null,
     yieldedForColdCallee: null,
+    exploredWidenedScalars: new WeakMap(),
     callbackProgress: null,
     taintSites: new Map(),
     ctrlTaintedFns: new Map(),

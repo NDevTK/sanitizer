@@ -1348,10 +1348,147 @@ function createAlphaCanonBuilders(args) {
     const aFpAnyP = 'afp=' + calleeFn.id + '|a=' + alphaCacheArgsFp + '|p=*' + epKeyStr;
     const siteSfxNoFk = '|cs=' + instr._id;
     const siteSfx = activeForInKey ? (siteSfxNoFk + '|fk=' + activeForInKey) : siteSfxNoFk;
+    const symSet = new Set(symToIdx.keys());
+    let _noFormKeys = undefined;
+    const stripAlphaFormulas = (rootVal) => {
+      if (!rootVal) return rootVal;
+      const formOnlyAlpha = (f) => {
+        if (!f || !f.sorts) return false;
+        let hasAny = false;
+        for (const sn in f.sorts) {
+          hasAny = true;
+          if (!symSet.has(sn)) return false;
+        }
+        return hasAny;
+      };
+      const memo = new Map();
+      const stripVal = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return v;
+        if (memo.has(v)) return memo.get(v);
+        memo.set(v, v);
+        let out = v;
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          let changed = false;
+          const nv = new Array(v.variants.length);
+          for (let i = 0; i < v.variants.length; i++) {
+            const sv = stripVal(v.variants[i]);
+            nv[i] = sv;
+            if (sv !== v.variants[i]) changed = true;
+          }
+          const stripF = formOnlyAlpha(v.formula);
+          if (changed || stripF) {
+            const next = Object.assign({}, v, { variants: Object.freeze(nv) });
+            if (stripF) next.formula = null;
+            out = Object.freeze(next);
+          }
+        } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures) && v.captures.length > 0) {
+          let changed = false;
+          const nextCaps = new Array(v.captures.length);
+          for (let i = 0; i < v.captures.length; i++) {
+            const c = v.captures[i];
+            if (c && c.value) {
+              const sv = stripVal(c.value);
+              if (sv !== c.value) {
+                changed = true;
+                nextCaps[i] = Object.freeze(Object.assign({}, c, { value: sv }));
+                continue;
+              }
+            }
+            nextCaps[i] = c;
+          }
+          if (changed) out = Object.freeze(Object.assign({}, v, { captures: nextCaps }));
+        } else {
+          let needCopy = formOnlyAlpha(v.formula);
+          let nextRes = v.resolutionValue;
+          let nextRej = v.rejectionValue;
+          if (v.kind === D.V.OPAQUE) {
+            if (nextRes) {
+              const sr = stripVal(nextRes);
+              if (sr !== nextRes) { nextRes = sr; needCopy = true; }
+            }
+            if (nextRej) {
+              const sj = stripVal(nextRej);
+              if (sj !== nextRej) { nextRej = sj; needCopy = true; }
+            }
+          }
+          if (needCopy) {
+            const next = Object.assign({}, v);
+            if (formOnlyAlpha(next.formula)) next.formula = null;
+            if (nextRes !== v.resolutionValue) next.resolutionValue = nextRes;
+            if (nextRej !== v.rejectionValue) next.rejectionValue = nextRej;
+            out = Object.freeze(next);
+          }
+        }
+        memo.set(v, out);
+        return out;
+      };
+      return stripVal(rootVal);
+    };
+    const getNoFormKeys = () => {
+      if (_noFormKeys !== undefined) return _noFormKeys;
+      const fpStripped = (v) => D.valueFingerprint(stripAlphaFormulas(v), true);
+      const nfParts = [];
+      if (maskStr) {
+        nfParts.push('pm=', maskStr, '|p=');
+        for (let i = 0; i < paramCount; i++) {
+          if (maskStr[i] !== '1') nfParts.push('*', ',');
+          else nfParts.push(paramHits[i] ? fpStripped(paramVals[i]) : recFpParts.paramFps[i], ',');
+        }
+      } else {
+        if (paramCount > 0) {
+          nfParts.push('p=');
+          for (let i = 0; i < paramCount; i++) {
+            nfParts.push(paramHits[i] ? fpStripped(paramVals[i]) : recFpParts.paramFps[i], ',');
+          }
+        }
+        if (extraHits) {
+          let anyExtra = false;
+          for (let i = 0; i < extraHits.length; i++) if (extraHits[i]) { anyExtra = true; break; }
+          if (anyExtra) {
+            nfParts.push('|ea=');
+            for (let i = 0; i < extraHits.length; i++) {
+              const ev = effectiveArgs[paramCount + i];
+              nfParts.push(extraHits[i] ? fpStripped(ev) : D.valueFingerprint(ev, true), ',');
+            }
+          } else if (recFpParts.extraArgsPart) {
+            nfParts.push(recFpParts.extraArgsPart);
+          }
+        }
+      }
+      if (capVals) {
+        if (capAnyHit) {
+          nfParts.push('|c=');
+          for (let ci = 0; ci < closureCaptures.length; ci++) {
+            if (!closureCaptures[ci]) continue;
+            nfParts.push(fpStripped(capVals[ci]), ',');
+          }
+        } else if (recFpParts.capsPart) {
+          nfParts.push(recFpParts.capsPart);
+        }
+      }
+      if (!noThisSafe && thisValue) {
+        nfParts.push(thisHit ? ('|t=' + fpStripped(thisValue)) : recFpParts.thisPart);
+      }
+      if (extraArgsTag) nfParts.push(extraArgsTag);
+      const nfArgsFp = nfParts.join('');
+      const nfFpBase = 'fp=' + calleeFn.id + '|a=' + nfArgsFp + '|p=' + pathKey + epKeyStr;
+      const nfFpAnyP = 'fp=' + calleeFn.id + '|a=' + nfArgsFp + '|p=*' + epKeyStr;
+      _noFormKeys = {
+        pureKey: allowPure ? ('b=' + calleeFn.id + '|a=' + nfArgsFp + '|p=' + pathKey + epKeyStr) : null,
+        pureAnyPKey: allowPure ? ('b=' + calleeFn.id + '|a=' + nfArgsFp + '|p=*' + epKeyStr) : null,
+        fpBaseKey: nfFpBase,
+        fpSiteKey: nfFpBase + siteSfx,
+        fpSiteKeyNoFk: nfFpBase + siteSfxNoFk,
+        fpAnyPBaseKey: nfFpAnyP,
+        fpAnyPSiteKey: nfFpAnyP + siteSfx,
+        fpAnyPSiteKeyNoFk: nfFpAnyP + siteSfxNoFk,
+      };
+      return _noFormKeys;
+    };
     return {
       symToIdx,
       idxToSym,
-      symSet: new Set(symToIdx.keys()),
+      symSet,
       pureKey: alphaPureFp ? ('ab=' + calleeFn.id + '|a=' + alphaPureFp + '|p=' + pathKey + epKeyStr) : null,
       pureAnyPKey: alphaPureFp ? ('ab=' + calleeFn.id + '|a=' + alphaPureFp + '|p=*' + epKeyStr) : null,
       fpBaseKey: aFpBase,
@@ -1360,6 +1497,7 @@ function createAlphaCanonBuilders(args) {
       fpAnyPBaseKey: aFpAnyP,
       fpAnyPSiteKey: aFpAnyP + siteSfx,
       fpAnyPSiteKeyNoFk: aFpAnyP + siteSfxNoFk,
+      getNoFormKeys,
     };
   };
   let alphaCanon = undefined;

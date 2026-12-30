@@ -401,6 +401,21 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
       : (siteFreeEntry ? ac.fpBaseKey : (forInKeyFree ? ac.fpSiteKeyNoFk : ac.fpSiteKey));
     storeFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
   }
+  if (!needClone && !cacheEntry.emittedFlows && ac.getNoFormKeys) {
+    const nf = ac.getNoFormKeys();
+    if (nf) {
+      if (allowPure && nf.pureKey) {
+        const npk = (anyPathAllowed && nf.pureAnyPKey) ? nf.pureAnyPKey : nf.pureKey;
+        storeMapSlot(storeTargetMap, npk, cacheEntry, !!(alphaTestedSyms || needListSlot));
+      }
+      if (allowFp && readSnap && nf.fpBaseKey) {
+        const nfpKey = anyPathAllowed
+          ? (siteFreeEntry ? nf.fpAnyPBaseKey : (forInKeyFree ? nf.fpAnyPSiteKeyNoFk : nf.fpAnyPSiteKey))
+          : (siteFreeEntry ? nf.fpBaseKey : (forInKeyFree ? nf.fpSiteKeyNoFk : nf.fpSiteKey));
+        storeFpBucket(storeTargetMap, nfpKey, cacheEntry, readSnap);
+      }
+    }
+  }
   calleeFn._hasAlphaCache = true;
 }
 

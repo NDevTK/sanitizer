@@ -810,8 +810,19 @@ function createInterproc(deps) {
           if (av && av.kind !== D.V.BOTTOM) {
             ancUnion = ancUnion ? D.join(ancUnion, av, ctx.typeDB) : av;
           }
+          const exMap = ctx && ctx.walk && ctx.walk.exploredWidenedScalars
+            ? ctx.walk.exploredWidenedScalars.get(af)
+            : null;
+          if (exMap) {
+            const exv = exMap.get(slot.ai);
+            if (exv && exv.kind !== D.V.BOTTOM) {
+              ancUnion = ancUnion ? D.join(ancUnion, exv, ctx.typeDB) : exv;
+            }
+          }
         }
-        if (!ancUnion || !D.leq(slot.wv, ancUnion, ctx.typeDB, null, true)) {
+        const wvCmp = D.stripKeyFreshFromValue(slot.wv);
+        const ancCmp = ancUnion ? D.stripKeyFreshFromValue(ancUnion) : null;
+        if (!ancCmp || !D.leq(wvCmp, ancCmp, ctx.typeDB, null, true)) {
           hasFreshWidenedScalar = true;
           break;
         }
@@ -1325,6 +1336,20 @@ function createInterproc(deps) {
         if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
           ctx.step.instrSliced = true;
           return { state, value: D.bottom(), sliced: true };
+        }
+        if (hasFreshWidenedScalar && prevRecFrame && widenedScalarSlots &&
+            (existingRecRoot || enclosingSccHead) && !(ctx.budget && ctx.budget.exceeded) &&
+            ctx && ctx.walk && ctx.walk.exploredWidenedScalars) {
+          let exMap = ctx.walk.exploredWidenedScalars.get(prevRecFrame);
+          if (!exMap) {
+            exMap = new Map();
+            ctx.walk.exploredWidenedScalars.set(prevRecFrame, exMap);
+          }
+          for (let wi = 0; wi < widenedScalarSlots.length; wi++) {
+            const slot = widenedScalarSlots[wi];
+            const prevE = exMap.get(slot.ai);
+            exMap.set(slot.ai, prevE ? D.join(prevE, slot.wv, ctx.typeDB) : slot.wv);
+          }
         }
         return finishPostWalk();
       };

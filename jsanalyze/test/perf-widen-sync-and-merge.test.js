@@ -263,7 +263,61 @@ const tests = [
       }
     },
   },
+  {
+    name: 'recursive merge with key exclusions and unused input formulas converges FULL with prototype pollution precision',
+    fn: async () => {
+      // Exercises exact key-exclusion set inclusion (`!__proto__` vs `"constructor"` U `!__proto__,!constructor`),
+      // `keyFresh`-stripped widened scalar reuse across sibling recursive calls, and formula-erased FP summary hits.
+      const vulnCode = [
+        'function deepMerge(dst, src) {',
+        '  for (var k in src) {',
+        '    var sv = src[k];',
+        '    var dv = dst[k];',
+        '    if (sv && typeof sv === "object" && dv && typeof dv === "object") {',
+        '      deepMerge(dv, sv);',
+        '    } else if (dv === undefined) {',
+        '      dst[k] = sv;',
+        '    }',
+        '  }',
+        '  return dst;',
+        '}',
+        'var payload = JSON.parse(location.hash.slice(1));',
+        'deepMerge({}, payload);',
+        'var clean = {};',
+        'if (clean.polluted) document.getElementById("out").innerHTML = clean.polluted;',
+      ].join('\n');
+      const vulnTrace = await api.analyze(vulnCode, { inputType: 'js', z3: false });
+      assertEqual(vulnTrace.partial, false, 'recursive deepMerge vuln must converge FULL');
+      assertEqual(vulnTrace.warnings.length, 0, 'must produce zero warnings');
+      assert(vulnTrace.taintFlows.length >= 1, 'recursive deepMerge vuln must detect prototype pollution flow');
+
+      const safeCode = [
+        'function safeMerge(dst, src) {',
+        '  for (var k in src) {',
+        '    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;',
+        '    var sv = src[k];',
+        '    var dv = dst[k];',
+        '    if (sv && typeof sv === "object" && dv && typeof dv === "object") {',
+        '      safeMerge(dv, sv);',
+        '    } else if (dv === undefined) {',
+        '      dst[k] = sv;',
+        '    }',
+        '  }',
+        '  return dst;',
+        '}',
+        'var payload = JSON.parse(location.hash.slice(1));',
+        'safeMerge({}, payload);',
+        'var clean = {};',
+        'if (clean.polluted) document.getElementById("out").innerHTML = clean.polluted;',
+      ].join('\n');
+      const safeTrace = await api.analyze(safeCode, { inputType: 'js', z3: false });
+      assertEqual(safeTrace.partial, false, 'guarded recursive safeMerge must converge FULL');
+      assertEqual(safeTrace.warnings.length, 0, 'must produce zero warnings');
+      assertEqual(safeTrace.taintFlows.length, 0, 'guarded recursive safeMerge must produce zero false positives');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 
