@@ -14,6 +14,7 @@ const {
   KNOWN_BUILTIN_CTOR_PROPS,
   KNOWN_JSON_PROTO_PROPS,
   boundMethodCellKey,
+  builtinIteratorSpec,
   builtinProtoHasUnknownSymbol,
   cwKeyCouldMatchProp,
   globalVarAliasGap,
@@ -812,8 +813,13 @@ function createProps(deps) {
               }
             }
           }
-          if (symName === 'iterator' && (jt === 'Array' || jt === 'String')) {
-            symParts.push(D.boundMethod(jt, DEFAULT_ITERATOR_METHOD, loc, pLabels, pAssump));
+          if (symName === 'iterator') {
+            const itSpec = builtinIteratorSpec(jt, DEFAULT_ITERATOR_METHOD);
+            if (itSpec) {
+              symParts.push(D.boundMethod(itSpec.ownerType, itSpec.methodName, loc, pLabels, pAssump));
+            } else {
+              symParts.push(D.concrete(undefined, undefined, loc));
+            }
           } else if (symName === 'unscopables' && jt === 'Array') {
             const unscopExtra = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated))
               ? { notArray: true, jsonOrProto: true }
@@ -1352,15 +1358,19 @@ function createProps(deps) {
           const owner = isIntrinsic ? cid.slice(8, -10) : null;
           if (targetMap === 'symbols') {
             if (owner && cHit === undefined && propName !== 'any') {
-              if (propName === 'iterator' && (owner === 'Array' || owner === 'String')) {
-                parts.push(D.boundMethod(owner, DEFAULT_ITERATOR_METHOD, loc));
-              } else if (propName === 'unscopables' && owner === 'Array') {
-                const unscopExtra = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated))
-                  ? { notArray: true, jsonOrProto: true }
-                  : { notArray: true };
-                parts.push(Object.freeze(Object.assign({}, D.opaque([], 'Object', loc), unscopExtra)));
-              } else if (propName === 'hasInstance' && owner === 'Function') {
-                parts.push(Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { jsonOrProto: true })));
+              const isDeletedSym = !!(cc && cc.absentOwn && cc.absentOwn.has('\x01sym:' + propName));
+              if (!isDeletedSym) {
+                if (propName === 'iterator') {
+                  const itSpec = builtinIteratorSpec(owner, DEFAULT_ITERATOR_METHOD);
+                  if (itSpec) parts.push(D.boundMethod(itSpec.ownerType, itSpec.methodName, loc));
+                } else if (propName === 'unscopables' && owner === 'Array') {
+                  const unscopExtra = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated))
+                    ? { notArray: true, jsonOrProto: true }
+                    : { notArray: true };
+                  parts.push(Object.freeze(Object.assign({}, D.opaque([], 'Object', loc), unscopExtra)));
+                } else if (propName === 'hasInstance' && owner === 'Function') {
+                  parts.push(Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { jsonOrProto: true })));
+                }
               }
             }
           } else {

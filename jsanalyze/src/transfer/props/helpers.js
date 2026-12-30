@@ -114,6 +114,132 @@ const KNOWN_BUILTIN_CTOR_PROPS = Object.freeze({
   GlobalBigUint64ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
 });
 
+// ECMA-262 standard `@@toStringTag` own properties on built-in prototypes
+// (`{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }`).
+const BUILTIN_TO_STRING_TAG = Object.freeze({
+  ArrayBuffer: 'ArrayBuffer',
+  SharedArrayBuffer: 'SharedArrayBuffer',
+  DataView: 'DataView',
+  BigInt: 'BigInt',
+  Symbol: 'Symbol',
+  Map: 'Map',
+  Set: 'Set',
+  WeakMap: 'WeakMap',
+  WeakSet: 'WeakSet',
+  Promise: 'Promise',
+  FinalizationRegistry: 'FinalizationRegistry',
+  WeakRef: 'WeakRef',
+  GeneratorFunction: 'GeneratorFunction',
+  AsyncGeneratorFunction: 'AsyncGeneratorFunction',
+  AsyncFunction: 'AsyncFunction',
+  Generator: 'Generator',
+  AsyncGenerator: 'AsyncGenerator',
+  Iterator: 'Iterator',
+  URL: 'URL',
+  URLSearchParams: 'URLSearchParams',
+  Headers: 'Headers',
+  Request: 'Request',
+  Response: 'Response',
+  FormData: 'FormData',
+  Blob: 'Blob',
+  AbortController: 'AbortController',
+  AbortSignal: 'AbortSignal',
+  DOMException: 'DOMException',
+});
+
+// ECMA-262 standard `@@toStringTag` own properties on built-in namespace objects
+// (`{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }`).
+const GLOBAL_TO_STRING_TAG = Object.freeze({
+  GlobalMath: 'Math',
+  GlobalJSON: 'JSON',
+  GlobalReflect: 'Reflect',
+  GlobalAtomics: 'Atomics',
+  GlobalIntl: 'Intl',
+});
+
+// ECMA-262 §23.2.5.1: TypedArray constructor BYTES_PER_ELEMENT constants
+// (`{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`).
+const GLOBAL_TYPED_ARRAY_BPE = Object.freeze({
+  GlobalInt8ArrayCtor: 1,
+  GlobalUint8ArrayCtor: 1,
+  GlobalUint8ClampedArrayCtor: 1,
+  GlobalInt16ArrayCtor: 2,
+  GlobalUint16ArrayCtor: 2,
+  GlobalFloat16ArrayCtor: 2,
+  GlobalInt32ArrayCtor: 4,
+  GlobalUint32ArrayCtor: 4,
+  GlobalFloat32ArrayCtor: 4,
+  GlobalFloat64ArrayCtor: 8,
+  GlobalBigInt64ArrayCtor: 8,
+  GlobalBigUint64ArrayCtor: 8,
+});
+
+const BPE_CONST_SET = new Set(['BYTES_PER_ELEMENT']);
+
+// ECMA-262 §21.1.2 / §21.3.1 / §23.2.5.1: non-writable, non-configurable built-in numeric constants.
+const GLOBAL_NON_WRITABLE_CONSTANTS = Object.freeze({
+  GlobalMath: new Set(['E', 'LN10', 'LN2', 'LOG10E', 'LOG2E', 'PI', 'SQRT1_2', 'SQRT2']),
+  GlobalNumber: new Set([
+    'EPSILON', 'MAX_SAFE_INTEGER', 'MAX_VALUE', 'MIN_SAFE_INTEGER',
+    'MIN_VALUE', 'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY',
+  ]),
+  GlobalInt8ArrayCtor: BPE_CONST_SET,
+  GlobalUint8ArrayCtor: BPE_CONST_SET,
+  GlobalUint8ClampedArrayCtor: BPE_CONST_SET,
+  GlobalInt16ArrayCtor: BPE_CONST_SET,
+  GlobalUint16ArrayCtor: BPE_CONST_SET,
+  GlobalFloat16ArrayCtor: BPE_CONST_SET,
+  GlobalInt32ArrayCtor: BPE_CONST_SET,
+  GlobalUint32ArrayCtor: BPE_CONST_SET,
+  GlobalFloat32ArrayCtor: BPE_CONST_SET,
+  GlobalFloat64ArrayCtor: BPE_CONST_SET,
+  GlobalBigInt64ArrayCtor: BPE_CONST_SET,
+  GlobalBigUint64ArrayCtor: BPE_CONST_SET,
+});
+
+// ECMA-262 built-in constructors with an own `[Symbol.species]` accessor getter
+// (`{ get, set: undefined, enumerable: false, configurable: true }`).
+const BUILTIN_SPECIES_CTORS = new Set([
+  'GlobalArrayCtor', 'GlobalRegExpCtor', 'GlobalMapCtor', 'GlobalSetCtor',
+  'GlobalPromiseCtor', 'GlobalArrayBufferCtor', 'GlobalSharedArrayBufferCtor',
+  'GlobalTypedArrayCtor', 'GlobalInt8ArrayCtor', 'GlobalUint8ArrayCtor',
+  'GlobalUint8ClampedArrayCtor', 'GlobalInt16ArrayCtor', 'GlobalUint16ArrayCtor',
+  'GlobalInt32ArrayCtor', 'GlobalUint32ArrayCtor', 'GlobalFloat16ArrayCtor',
+  'GlobalFloat32ArrayCtor', 'GlobalFloat64ArrayCtor',
+  'GlobalBigInt64ArrayCtor', 'GlobalBigUint64ArrayCtor',
+]);
+
+const TYPED_ARRAY_TYPE_SET = new Set([
+  'TypedArray', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+  'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+  'Float16Array', 'Float32Array', 'Float64Array',
+  'BigInt64Array', 'BigUint64Array',
+]);
+
+// ECMA-262 standard `@@iterator` method identity per built-in type:
+// Array/Arguments -> Array.prototype.values; TypedArray -> TypedArray.prototype.values;
+// Set -> Set.prototype.values; Map/URLSearchParams/Headers/FormData -> *.prototype.entries;
+// String/Generator/Iterator -> unique `@@iterator`.
+function builtinIteratorSpec(typeName, defaultMethod) {
+  if (typeName === 'Array' || typeName === 'Arguments') {
+    return { ownerType: 'Array', methodName: 'values' };
+  }
+  if (typeName === 'Set') {
+    return { ownerType: 'Set', methodName: 'values' };
+  }
+  if (TYPED_ARRAY_TYPE_SET.has(typeName)) {
+    return { ownerType: 'TypedArray', methodName: 'values' };
+  }
+  if (typeName === 'Map' || typeName === 'URLSearchParams' ||
+      typeName === 'Headers' || typeName === 'FormData') {
+    return { ownerType: typeName, methodName: 'entries' };
+  }
+  if (typeName === 'String' || typeName === 'Generator' || typeName === 'Iterator') {
+    return { ownerType: typeName, methodName: defaultMethod };
+  }
+  return null;
+}
+
 function boundMethodCellKey(v) {
   return 'dom:bound:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
 }
@@ -1068,8 +1194,13 @@ function isDefinitelyNullishVariant(v) {
 }
 
 module.exports = Object.freeze({
+  BUILTIN_SPECIES_CTORS,
+  BUILTIN_TO_STRING_TAG,
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
+  GLOBAL_NON_WRITABLE_CONSTANTS,
+  GLOBAL_TO_STRING_TAG,
+  GLOBAL_TYPED_ARRAY_BPE,
   KNOWN_BUILTIN_CTOR_PROPS,
   KNOWN_ERROR_PROTO_SET,
   KNOWN_JSON_PROTO_PROPS,
@@ -1077,6 +1208,7 @@ module.exports = Object.freeze({
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
   buildComputedWriteMetaPatch,
+  builtinIteratorSpec,
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknown,
   builtinProtoHasUnknownSymbol,

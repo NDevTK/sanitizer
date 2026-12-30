@@ -794,14 +794,18 @@ const tests = [
         'intrinsic prototypes must match their ECMA-262 @@toStringTag strings');
 
       const tOverride = await analyze([
-        'Map.prototype[Symbol.toStringTag] = "CustomMap";',
+        'Map.prototype[Symbol.toStringTag] = "IgnoredAssign";',
+        'if (Object.prototype.toString.call(Map.prototype) === "[object IgnoredAssign]") {',
+        '  document.body.innerHTML = location.search;',
+        '}',
+        'Object.defineProperty(Map.prototype, Symbol.toStringTag, { value: "CustomMap" });',
         'if (Object.prototype.toString.call(Map.prototype) === "[object CustomMap]") {',
         '  document.body.innerHTML = location.hash;',
         '}',
       ].join('\n'), { z3: false });
       assertEqual(tOverride.partial, false);
       assertEqual(tOverride.taintFlows.length, 1,
-        'custom Symbol.toStringTag override on an intrinsic prototype must still take precedence');
+        'custom Symbol.toStringTag override via Object.defineProperty on an intrinsic prototype must still take precedence while plain assignment is ignored');
     },
   },
   {

@@ -8,7 +8,15 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
-const { cwKeyCouldMatchProp, cwKeyCouldMatchPat, cellSpecialCwForProp } = require('../props/helpers.js');
+const {
+  BUILTIN_SPECIES_CTORS,
+  BUILTIN_TO_STRING_TAG,
+  GLOBAL_TO_STRING_TAG,
+  builtinIteratorSpec,
+  cwKeyCouldMatchProp,
+  cwKeyCouldMatchPat,
+  cellSpecialCwForProp,
+} = require('../props/helpers.js');
 
 const { OBJECT_PROTO_KEYS } = D;
 
@@ -604,7 +612,17 @@ function createHasKey(deps) {
       const pc = D.overlayGet(state.heap, obj0.objId);
       const protoType = obj0.objId.slice('builtin:'.length, -'.prototype'.length);
       const ks0 = kv0.value;
-      if (!(pc && D.cellMeta(pc, 'hasDeletedProp'))) {
+      const pcHasOwn = !!(pc && (
+        (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, ks0)) ||
+        (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, ks0)) ||
+        (pc.setters && Object.prototype.hasOwnProperty.call(pc.setters, ks0)) ||
+        D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+        (D.cellMeta(pc, 'computedWrite') && cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), ks0))
+      ));
+      if (!includeProto && !pcHasOwn && pc && pc.absentOwn && pc.absentOwn.has(ks0)) {
+        return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+      }
+      if (!(pc && (D.cellMeta(pc, 'hasDeletedProp') || (pc.absentOwn && pc.absentOwn.has(ks0))))) {
         const tDesc = db.types[protoType];
         if (ks0 === 'constructor' ||
             (protoType === 'Object' && OBJECT_PROTO_KEYS.indexOf(ks0) !== -1) ||
@@ -616,25 +634,14 @@ function createHasKey(deps) {
       // closed standard own-property set (`OBJECT_PROTO_KEYS`). When unpolluted
       // for `ks0`, both `hasOwnProperty` and `in` are provably `false`.
       if (protoType === 'Object' && OBJECT_PROTO_KEYS.indexOf(ks0) === -1) {
-        const hasPcField = !!(pc && (
-          (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, ks0)) ||
-          (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, ks0)) ||
-          (pc.setters && Object.prototype.hasOwnProperty.call(pc.setters, ks0)) ||
-          D.cellMeta(pc, 'any') ||
-          D.cellMeta(pc, 'widened') ||
-          D.cellMeta(pc, 'opaqueSource') ||
-          (D.cellMeta(pc, 'computedWrite') && cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), ks0))
-        ));
-        if (!hasPcField) {
+        if (!pcHasOwn) {
           return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
         }
       }
     }
     // ECMA-262 §13.10.1 / §20.1.2 / §20.2.2: own `prototype` (non-configurable on
-    // built-in constructors) and own static methods on built-in `Global*`
-    // constructors/namespaces (applies to both `in` and `hasOwnProperty`; negative
-    // `noPrototype` folding stays restricted to `!includeProto` so prototype-chain
-    // writes to `Object.prototype.prototype` remain sound).
+    // built-in constructors), own `length`/`name` on built-in functions, and own
+    // static methods/constants on built-in `Global*` constructors/namespaces.
     if (db && db.types && obj0 && obj0.kind === D.V.OPAQUE &&
         typeof obj0.typeName === 'string' && obj0.typeName.startsWith('Global') &&
         kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
@@ -642,20 +649,53 @@ function createHasKey(deps) {
       const tDesc = db.types[obj0.typeName];
       const bName = TDB.builtinNameOf(db, obj0);
       const gc = (bName && state && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
+      const gcHasOwn = !!(gc && (
+        (gc.fields && Object.prototype.hasOwnProperty.call(gc.fields, ks0)) ||
+        (gc.getters && Object.prototype.hasOwnProperty.call(gc.getters, ks0)) ||
+        (gc.setters && Object.prototype.hasOwnProperty.call(gc.setters, ks0)) ||
+        D.cellMeta(gc, 'any') || D.cellMeta(gc, 'widened') || D.cellMeta(gc, 'opaqueSource') ||
+        (D.cellMeta(gc, 'computedWrite') && cwKeyCouldMatchProp(D.cellMeta(gc, 'computedWriteKey'), ks0))
+      ));
+      if (!includeProto && !gcHasOwn && gc && gc.absentOwn && gc.absentOwn.has(ks0)) {
+        return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+      }
       if (ks0 === 'prototype') {
         if (tDesc && tDesc.noPrototype) {
-          if (!includeProto && (!gc || (!D.cellMeta(gc, 'computedWrite') && !D.cellMeta(gc, 'any') && !D.cellMeta(gc, 'opaqueSource') &&
-              !(gc.fields && Object.prototype.hasOwnProperty.call(gc.fields, 'prototype')) &&
-              !(gc.getters && Object.prototype.hasOwnProperty.call(gc.getters, 'prototype'))))) {
+          if (!includeProto && !gcHasOwn) {
             return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
           }
         } else if (builtinInstanceTypeOfCtor(db, obj0)) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
-      } else if (tDesc && tDesc.methods && Object.prototype.hasOwnProperty.call(tDesc.methods, ks0)) {
+      } else if ((tDesc && tDesc.methods && Object.prototype.hasOwnProperty.call(tDesc.methods, ks0)) ||
+          (tDesc && tDesc.props && Object.prototype.hasOwnProperty.call(tDesc.props, ks0)) ||
+          (ks0 === 'BYTES_PER_ELEMENT' && /^Global(?:Int|Uint|Float|BigInt|BigUint)\d*(?:Clamped)?ArrayCtor$/.test(obj0.typeName)) ||
+          ((ks0 === 'length' || ks0 === 'name') && tDesc && (tDesc.construct || tDesc.call || tDesc.prototypeName))) {
         if (!(gc && (D.cellMeta(gc, 'hasDeletedProp') || (gc.absentOwn && gc.absentOwn.has(ks0))))) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
+      }
+    }
+    // ECMA-262 §10.2.9 / §10.2.10 / §10.3.3: built-in bound methods have own
+    // `length` and `name` properties (`configurable: true, writable: false`).
+    if (obj0 && obj0.kind === D.V.BOUND_METHOD &&
+        kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string' &&
+        (kv0.value === 'length' || kv0.value === 'name')) {
+      const ks0 = kv0.value;
+      const bmKey = boundMethodCellKey(obj0);
+      const bmCell = (bmKey && state && state.heap) ? D.overlayGet(state.heap, bmKey) : null;
+      const bmHasOwn = !!(bmCell && (
+        (bmCell.fields && Object.prototype.hasOwnProperty.call(bmCell.fields, ks0)) ||
+        (bmCell.getters && Object.prototype.hasOwnProperty.call(bmCell.getters, ks0)) ||
+        (bmCell.setters && Object.prototype.hasOwnProperty.call(bmCell.setters, ks0)) ||
+        D.cellMeta(bmCell, 'any') || D.cellMeta(bmCell, 'widened') || D.cellMeta(bmCell, 'opaqueSource') ||
+        (D.cellMeta(bmCell, 'computedWrite') && cwKeyCouldMatchProp(D.cellMeta(bmCell, 'computedWriteKey'), ks0))
+      ));
+      if (!includeProto && !bmHasOwn && bmCell && bmCell.absentOwn && bmCell.absentOwn.has(ks0)) {
+        return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+      }
+      if (!(bmCell && (D.cellMeta(bmCell, 'hasDeletedProp') || (bmCell.absentOwn && bmCell.absentOwn.has(ks0))))) {
+        return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
       }
     }
     // ECMA-262 §25.5.1 + §6.1.5: JSON.parse only produces string-keyed data
@@ -667,6 +707,51 @@ function createHasKey(deps) {
     if (obj0 && kv0 && kv0.kind === D.V.OPAQUE && kv0.typeName === 'Symbol' &&
         kv0.symbolName && kv0.symbolName !== 'any') {
       const symKey = kv0.symbolName;
+      const symAbsKey = '\x01sym:' + symKey;
+      // Built-in prototypes (`builtin:<Type>.prototype`) own standard Symbol properties
+      // (`@@toStringTag`, `@@iterator`, `@@unscopables`, `@@hasInstance`), unless deleted.
+      if (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' &&
+          obj0.objId.startsWith('builtin:') && obj0.objId.endsWith('.prototype')) {
+        const ptName = obj0.objId.slice('builtin:'.length, -'.prototype'.length);
+        const pc = state && state.heap ? D.overlayGet(state.heap, obj0.objId) : null;
+        const pcHasSym = !!(pc && (
+          (pc.symbols && Object.prototype.hasOwnProperty.call(pc.symbols, symKey)) ||
+          (pc.symbolGetters && Object.prototype.hasOwnProperty.call(pc.symbolGetters, symKey)) ||
+          (pc.symbolSetters && Object.prototype.hasOwnProperty.call(pc.symbolSetters, symKey)) ||
+          D.cellMeta(pc, 'anySymbol') || D.cellMeta(pc, 'opaqueSource')
+        ));
+        if (!includeProto && !pcHasSym && pc && pc.absentOwn && pc.absentOwn.has(symAbsKey)) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        const isStdOwnSym =
+          (symKey === 'toStringTag' && Object.prototype.hasOwnProperty.call(BUILTIN_TO_STRING_TAG, ptName)) ||
+          (symKey === 'iterator' && !!builtinIteratorSpec(ptName, '@@iterator')) ||
+          (symKey === 'unscopables' && ptName === 'Array') ||
+          (symKey === 'hasInstance' && ptName === 'Function');
+        if (isStdOwnSym && !(pc && (D.cellMeta(pc, 'hasDeletedProp') || (pc.absentOwn && pc.absentOwn.has(symAbsKey))))) {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+      }
+      // Built-in `Global*` objects own `@@toStringTag` (namespaces) and `@@species` (constructors).
+      if (obj0.kind === D.V.OPAQUE && typeof obj0.typeName === 'string' && obj0.typeName.startsWith('Global')) {
+        const bName = db ? TDB.builtinNameOf(db, obj0) : null;
+        const gc = (bName && state && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
+        const gcHasSym = !!(gc && (
+          (gc.symbols && Object.prototype.hasOwnProperty.call(gc.symbols, symKey)) ||
+          (gc.symbolGetters && Object.prototype.hasOwnProperty.call(gc.symbolGetters, symKey)) ||
+          (gc.symbolSetters && Object.prototype.hasOwnProperty.call(gc.symbolSetters, symKey)) ||
+          D.cellMeta(gc, 'anySymbol') || D.cellMeta(gc, 'opaqueSource')
+        ));
+        if (!includeProto && !gcHasSym && gc && gc.absentOwn && gc.absentOwn.has(symAbsKey)) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        const isStdGlobalSym =
+          (symKey === 'toStringTag' && Object.prototype.hasOwnProperty.call(GLOBAL_TO_STRING_TAG, obj0.typeName)) ||
+          (symKey === 'species' && BUILTIN_SPECIES_CTORS.has(obj0.typeName));
+        if (isStdGlobalSym && !(gc && (D.cellMeta(gc, 'hasDeletedProp') || (gc.absentOwn && gc.absentOwn.has(symAbsKey))))) {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+      }
       const protoHasSym = (pid) => {
         if (!includeProto || !state || !state.heap) return false;
         const pc = D.overlayGet(state.heap, pid);

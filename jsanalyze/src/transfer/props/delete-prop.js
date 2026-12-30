@@ -6,8 +6,11 @@
 'use strict';
 
 const D = require('../../domain.js');
+const TDB = require('../../typedb.js');
 const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
 const {
+  GLOBAL_NON_WRITABLE_CONSTANTS,
+  boundMethodCellKey,
   isDefinitelyNullishVariant,
   strPatternOfKey,
   strPatternsCouldOverlap,
@@ -19,11 +22,20 @@ function createDeleteProp(deps, hooks) {
   } = deps;
   const { toProxyTrapKey } = hooks;
 
+  function addAbsentOwnKey(cell, absKey) {
+    if (cell && cell.absentOwn && cell.absentOwn.has(absKey)) return cell;
+    const nextAo = new Set(cell && cell.absentOwn ? cell.absentOwn : null);
+    nextAo.add(absKey);
+    return Object.freeze(Object.assign({}, cell, { absentOwn: D.freezeSet(nextAo) }));
+  }
+
   function deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind) {
     if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) {
       return { state, result: D.opaque([], 'Boolean', loc), failed: false };
     }
     const isSym = propKind === 'symbol';
+    const isBuiltinProto = typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:');
+    const absKey = isSym ? ('\x01sym:' + propName) : propName;
     const isUserCtorProto = typeof objVal.objId === 'string' &&
       objVal.objId.endsWith(':proto') &&
       (objVal.objId.startsWith('O:fn:') || objVal.objId.startsWith('O:cls:'));
@@ -37,6 +49,17 @@ function createDeleteProp(deps, hooks) {
           origin: loc,
         });
         const nextProto = D.cellWithMeta(baseProto, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+        return { state: replaceHeapCell(state, objVal.objId, nextProto, false), result: D.concrete(true, 'boolean', loc), failed: false };
+      }
+      if (isBuiltinProto) {
+        const baseProto = Object.freeze({
+          kind: 'Object',
+          fields: Object.freeze(Object.create(null)),
+          typeName: objVal.typeName || null,
+          origin: null,
+        });
+        let nextProto = D.cellWithMeta(baseProto, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+        if (!weak && propName !== 'any') nextProto = addAbsentOwnKey(nextProto, absKey);
         return { state: replaceHeapCell(state, objVal.objId, nextProto, false), result: D.concrete(true, 'boolean', loc), failed: false };
       }
       return { state, result: D.opaque([], 'Boolean', loc), failed: false };
@@ -74,10 +97,13 @@ function createDeleteProp(deps, hooks) {
     };
     if (!hasData && !hasGet && !hasSet) {
       const omitted = appendRestOmit(cell);
-      if (omitted !== cell || hasImplicitCtor) {
+      if (omitted !== cell || hasImplicitCtor || isBuiltinProto) {
         let nextC = omitted;
         if (!D.cellMeta(nextC, 'hasDeletedProp')) {
           nextC = D.cellWithMeta(nextC, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+        }
+        if (isBuiltinProto && !weak && propName !== 'any') {
+          nextC = addAbsentOwnKey(nextC, absKey);
         }
         return { state: replaceHeapCell(state, objVal.objId, nextC, false), result: D.concrete(true, 'boolean', loc), failed: false };
       }
@@ -120,6 +146,11 @@ function createDeleteProp(deps, hooks) {
       if (!D.cellMeta(nextCell, 'hasDeletedProp')) {
         nextCell = D.cellWithMeta(nextCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
       }
+    } else if (isBuiltinProto && !D.cellMeta(nextCell, 'hasDeletedProp')) {
+      nextCell = D.cellWithMeta(nextCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+    }
+    if (isBuiltinProto && !weak && propName !== 'any') {
+      nextCell = addAbsentOwnKey(nextCell, absKey);
     }
     if (nextCell.denseBounded || nextCell.denseUpToLength) {
       const stripped = Object.assign({}, nextCell);
@@ -254,6 +285,91 @@ function createDeleteProp(deps, hooks) {
     return false;
   }
 
+  function deleteGlobalOrBoundCell(ctx, state, v, propNames, isSymKey, weak, loc) {
+    if (!ctx || !v) return null;
+    let cellId = null;
+    let isGlobal = false;
+    let globalTypeName = null;
+    if (v.kind === D.V.BOUND_METHOD) {
+      cellId = boundMethodCellKey(v);
+    } else if (v.kind === D.V.OPAQUE && !v.domCell && typeof v.typeName === 'string' &&
+        v.typeName.startsWith('Global') && ctx.typeDB) {
+      const bName = TDB.builtinNameOf(ctx.typeDB, v);
+      if (bName) {
+        cellId = 'dom:global:' + bName;
+        isGlobal = true;
+        globalTypeName = v.typeName;
+      }
+    }
+    if (!cellId) return null;
+    if (ctx.tamper) ctx.tamper.builtinProtoTouched = true;
+    const baseCell = D.overlayGet(state.heap, cellId) || Object.freeze({
+      kind: 'Object',
+      fields: Object.freeze(Object.create(null)),
+      typeName: isGlobal ? globalTypeName : 'Function',
+      origin: null,
+    });
+    if (!propNames) {
+      let nextCell = baseCell;
+      if (!D.cellMeta(nextCell, 'hasDeletedProp')) {
+        nextCell = D.cellWithMeta(nextCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+      }
+      return { state: replaceHeapCell(state, cellId, nextCell, false), result: D.opaque([], 'Boolean', loc) };
+    }
+    const td = (isGlobal && ctx.typeDB && ctx.typeDB.types) ? ctx.typeDB.types[globalTypeName] : null;
+    const hasNonConfigProto = !!(td && !td.noPrototype && (td.construct || td.prototypeName));
+    const nonConfigConsts = isGlobal ? GLOBAL_NON_WRITABLE_CONSTANTS[globalTypeName] : null;
+    let nextState = state;
+    let curCell = baseCell;
+    let accRes = null;
+    const dataMap = isSymKey ? 'symbols' : 'fields';
+    const getMap = isSymKey ? 'symbolGetters' : 'getters';
+    const setMap = isSymKey ? 'symbolSetters' : 'setters';
+    for (let pi = 0; pi < propNames.length; pi++) {
+      const pn = propNames[pi];
+      if (!isSymKey && isGlobal &&
+          ((pn === 'prototype' && hasNonConfigProto) || (nonConfigConsts && nonConfigConsts.has(pn)))) {
+        nextState = markMayThrow(nextState);
+        const fRes = D.concrete(false, 'boolean', loc);
+        accRes = accRes ? D.join(accRes, fRes, ctx.typeDB) : fRes;
+        continue;
+      }
+      if (curCell.frozen || curCell.sealed || (!isSymKey && curCell.nonConfig && curCell.nonConfig.has(pn))) {
+        nextState = markMayThrow(nextState);
+        const fRes = D.concrete(false, 'boolean', loc);
+        accRes = accRes ? D.join(accRes, fRes, ctx.typeDB) : fRes;
+        continue;
+      }
+      const hasData = !!(curCell[dataMap] && hasOwn(curCell[dataMap], pn));
+      const hasGet = !!(curCell[getMap] && hasOwn(curCell[getMap], pn));
+      const hasSet = !!(curCell[setMap] && hasOwn(curCell[setMap], pn));
+      if (hasData || hasGet || hasSet) {
+        const patch = Object.create(null);
+        if (weak) {
+          if (hasData) patch[dataMap] = { [pn]: D.join(curCell[dataMap][pn], D.concrete(undefined, undefined, loc)) };
+        } else {
+          if (hasData) patch[dataMap] = { [pn]: undefined };
+          if (hasGet) patch[getMap] = { [pn]: undefined };
+          if (hasSet) patch[setMap] = { [pn]: undefined };
+        }
+        if (Object.keys(patch).length > 0) curCell = D.cellPatchMaps(curCell, patch);
+      }
+      if (!D.cellMeta(curCell, 'hasDeletedProp')) {
+        curCell = D.cellWithMeta(curCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+      }
+      if (!weak && pn !== 'any') {
+        const absKey = isSymKey ? ('\x01sym:' + pn) : pn;
+        curCell = addAbsentOwnKey(curCell, absKey);
+      }
+      const tRes = D.concrete(true, 'boolean', loc);
+      accRes = accRes ? D.join(accRes, tRes, ctx.typeDB) : tRes;
+    }
+    if (curCell !== baseCell || !D.overlayGet(nextState.heap, cellId)) {
+      nextState = replaceHeapCell(nextState, cellId, curCell, false);
+    }
+    return { state: nextState, result: accRes || D.opaque([], 'Boolean', loc) };
+  }
+
   function applyDeleteProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
@@ -278,6 +394,10 @@ function createDeleteProp(deps, hooks) {
           accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
         }
       } else if (v && v.kind !== D.V.BOTTOM && !isDefinitelyNullishVariant(v)) {
+        const gbRes = deleteGlobalOrBoundCell(ctx, nextState, v, [instr.propName], instr.propKind === 'symbol', weak, loc);
+        if (gbRes) {
+          nextState = gbRes.state;
+        }
         if (ctx && instr.propKind !== 'symbol' &&
             (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
@@ -293,7 +413,7 @@ function createDeleteProp(deps, hooks) {
             ctx.opaque.arraySparseMutated = true;
           }
         }
-        const resV = D.opaque([], 'Boolean', loc);
+        const resV = gbRes ? gbRes.result : D.opaque([], 'Boolean', loc);
         accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
       return { state: nextState, accRes };
@@ -379,7 +499,7 @@ function createDeleteProp(deps, hooks) {
           const vc = D.overlayGet(nextState.heap, v.objId);
           if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
-          } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
+          } else if (typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
             if (ctx) {
               if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
                 profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, v, key, 'delete-index');
@@ -419,18 +539,22 @@ function createDeleteProp(deps, hooks) {
           if (v.typeName === 'DOMStringMap') {
             nextState = markDomAttrsDirty(nextState, v, null, false);
           }
-        } else if (ctx && !isSymKey && v &&
-            (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
-              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
-               v.typeName === 'Function' || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))))) {
-          if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
-            profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, key, 'delete-index');
-          }
-          ctx.opaque.jsonPropDeleted = true;
-          ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
-          nextState = D.stripKeyFreshFromState(nextState, true);
-          if (v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) {
-            ctx.opaque.arraySparseMutated = true;
+        } else if (v && v.kind !== D.V.BOTTOM) {
+          const gbRes = deleteGlobalOrBoundCell(ctx, nextState, v, null, isSymKey, true, loc);
+          if (gbRes) nextState = gbRes.state;
+          if (ctx && !isSymKey &&
+              (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
+                (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
+                 v.typeName === 'Function' || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))))) {
+            if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, key, 'delete-index');
+            }
+            ctx.opaque.jsonPropDeleted = true;
+            ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
+            nextState = D.stripKeyFreshFromState(nextState, true);
+            if (v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) {
+              ctx.opaque.arraySparseMutated = true;
+            }
           }
         }
         return nextState;
@@ -531,6 +655,10 @@ function createDeleteProp(deps, hooks) {
         }
       } else if (v && v.kind !== D.V.BOTTOM &&
           !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
+        const gbRes = deleteGlobalOrBoundCell(ctx, nextState, v, propNames, isSymKey, weak, loc);
+        if (gbRes) {
+          nextState = gbRes.state;
+        }
         if (ctx && !isSymKey &&
             (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
@@ -546,7 +674,7 @@ function createDeleteProp(deps, hooks) {
             ctx.opaque.arraySparseMutated = true;
           }
         }
-        const resV = D.opaque([], 'Boolean', loc);
+        const resV = gbRes ? gbRes.result : D.opaque([], 'Boolean', loc);
         accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
       return { state: nextState, accRes };

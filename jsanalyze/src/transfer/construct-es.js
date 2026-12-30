@@ -112,7 +112,7 @@ function createConstructEs(deps) {
     inspectArrayCell, allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow,
     resolveProxyChain, promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     writeHeapCell, materializeCustomIterable, coerceObjectToPrimitive, coerceTypedArrayWriteVal,
-    getSpreadTail,
+    getSpreadTail, accessorClosures, evalObjectHasKey, propLookupForVariant,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -122,16 +122,34 @@ function createConstructEs(deps) {
     Float64Array: 8, BigInt64Array: 8, BigUint64Array: 8,
   });
 
-  function buildErrorObject(ctx, state, instr, ctorName, args, loc) {
+  async function buildErrorObject(ctx, state, instr, ctorName, args, loc) {
     const isAgg = ctorName === 'AggregateError';
     const errorsArg = isAgg ? args[0] : null;
-    const msgArg = isAgg ? args[1] : args[0];
+    const rawMsgArg = isAgg ? args[1] : args[0];
     const optArg = isAgg ? args[2] : args[1];
-  
+
     const fields = Object.create(null);
     fields.name = D.concrete(ctorName, 'string', loc);
+    let msgArg = rawMsgArg ? unwrapPromiseValue(rawMsgArg) : null;
     if (msgArg && msgArg.kind !== D.V.BOTTOM &&
         !(msgArg.kind === D.V.CONCRETE && msgArg.value === undefined)) {
+      const mVars = D.disjunctVariants(msgArg);
+      const isSymVar = (v) => !!(v && ((v.kind === D.V.OPAQUE && v.typeName === 'Symbol') ||
+        (v.kind === D.V.CONCRETE && typeof v.value === 'symbol')));
+      if (mVars.length > 0 && mVars.every(isSymVar)) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return { state, value: D.bottom() };
+      }
+      if (mVars.some(isSymVar)) state = markMayThrow(state);
+      if (coerceObjectToPrimitive && mVars.some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+        const cr = await coerceObjectToPrimitive(ctx, state, instr, msgArg, 'string', loc);
+        state = cr.state;
+        if (cr.threw || D.isDefiniteThrow(state)) {
+          state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (cr.value && cr.value.kind !== D.V.BOTTOM) msgArg = cr.value;
+      }
       if (msgArg.kind === D.V.CONCRETE) {
         let mv = D.concrete(String(msgArg.value), 'string', loc, msgArg.labels);
         if (msgArg.assumptionIds) mv = D.withAssumptionIds(mv, msgArg.assumptionIds);
@@ -148,26 +166,216 @@ function createConstructEs(deps) {
     if (isAgg && errorsArg) {
       fields.errors = errorsArg;
     }
+
+    // ECMA-262 §20.5.8.1 InstallErrorCause(O, options):
+    // When Type(options) is Object, test `HasProperty(options, "cause")` (including
+    // prototype chain & Proxy `has` trap) and if true, read `Get(options, "cause")`
+    // (invoking getters & Proxy `get` trap, propagating abrupt completions) and
+    // install own non-enumerable `cause`.
+    let causeVal = null;
+    let causeMaybeAbsent = false;
     if (optArg && optArg.kind !== D.V.BOTTOM) {
-      let causeVal = null;
-      for (const ov of D.disjunctVariants(unwrapPromiseValue(optArg))) {
-        if (ov && ov.kind === D.V.OBJECT && ov.objId) {
-          const oc = D.overlayGet(state.heap, ov.objId);
-          if (oc && oc.fields && oc.fields.cause !== undefined) {
-            causeVal = causeVal ? D.join(causeVal, oc.fields.cause) : oc.fields.cause;
+      const optVars = D.disjunctVariants(unwrapPromiseValue(optArg));
+      const causeKey = D.concrete('cause', 'string', loc);
+      const savedInstrThrew = ctx.step.instrThrew;
+      let anyNormal = false;
+      let anyThrew = false;
+      let thrownErr = null;
+      let throwState = null;
+      let anyHasCause = false;
+      let anyNoCause = false;
+      let finalized = false;
+      const mergeThrowState = (st) => {
+        const cleanSt = D.setDefiniteThrow(st, false);
+        throwState = throwState ? D.joinStates(throwState, cleanSt, ctx.typeDB) : cleanSt;
+      };
+      try {
+        for (let oi = 0; oi < optVars.length; oi++) {
+          const ov = optVars[oi];
+          if (!ov || ov.kind === D.V.BOTTOM) continue;
+          if (ov.kind === D.V.CONCRETE || ov.kind === D.V.ONE_OF ||
+              ov.kind === D.V.INTERVAL || ov.kind === D.V.STR_PATTERN) {
+            anyNormal = true;
+            anyNoCause = true;
+            continue;
+          }
+          if (ov.kind === D.V.OBJECT && ov.objId) {
+            const oc = D.overlayGet(state.heap, ov.objId);
+            if (oc && oc.kind === 'Proxy') {
+              const hasChain = resolveProxyChain(state, ov, 'has');
+              if (hasChain.revoked && hasChain.traps.length === 0 && hasChain.targets.length === 0) {
+                anyThrew = true;
+                const te = D.opaque([], 'TypeError', loc);
+                thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                mergeThrowState(state);
+                continue;
+              }
+              if (hasChain.revoked) state = markMayThrow(state);
+              let hasCauseTruth = null;
+              let proxyHasThrew = false;
+              if (hasChain.traps.length > 0) {
+                let allTrue = true;
+                let allFalse = true;
+                let anyTrapNorm = false;
+                for (let ti = 0; ti < hasChain.traps.length; ti++) {
+                  const tr = hasChain.traps[ti];
+                  ctx.step.instrThrew = false;
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, causeKey], loc);
+                  const tThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                  ctx.step.instrThrew = false;
+                  if (tThrew) {
+                    anyThrew = true;
+                    mergeThrowState(r.state);
+                    const pt = D.pendingThrown(r.state);
+                    if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                  } else {
+                    anyTrapNorm = true;
+                    state = r.state;
+                    const tb = D.truthiness(r.value);
+                    if (tb !== true) allTrue = false;
+                    if (tb !== false) allFalse = false;
+                  }
+                }
+                if (!anyTrapNorm) { proxyHasThrew = true; }
+                else if (allTrue && hasChain.targets.length === 0) hasCauseTruth = true;
+                else if (allFalse && hasChain.targets.length === 0) hasCauseTruth = false;
+              }
+              if (proxyHasThrew) continue;
+              if (hasCauseTruth === false) {
+                anyNormal = true;
+                anyNoCause = true;
+                continue;
+              }
+              if (hasCauseTruth === null) anyNoCause = true;
+              const getChain = resolveProxyChain(state, ov, 'get');
+              if (getChain.revoked && getChain.traps.length === 0 && getChain.targets.length === 0) {
+                anyThrew = true;
+                const te = D.opaque([], 'TypeError', loc);
+                thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                mergeThrowState(state);
+                continue;
+              }
+              if (getChain.revoked) state = markMayThrow(state);
+              let gotAnyNorm = false;
+              for (let ti = 0; ti < getChain.traps.length; ti++) {
+                const tr = getChain.traps[ti];
+                ctx.step.instrThrew = false;
+                const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, causeKey, ov], loc);
+                const tThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                ctx.step.instrThrew = false;
+                if (tThrew) {
+                  anyThrew = true;
+                  mergeThrowState(r.state);
+                  const pt = D.pendingThrown(r.state);
+                  if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                } else {
+                  gotAnyNorm = true;
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    anyHasCause = true;
+                    causeVal = causeVal ? D.join(causeVal, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+              }
+              for (let ti = 0; ti < getChain.targets.length; ti++) {
+                gotAnyNorm = true;
+                const tv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: 'cause' }, loc);
+                if (tv && tv.kind !== D.V.BOTTOM) {
+                  anyHasCause = true;
+                  causeVal = causeVal ? D.join(causeVal, tv, ctx.typeDB) : tv;
+                }
+              }
+              if (gotAnyNorm) anyNormal = true;
+              continue;
+            }
+            const hasRes = evalObjectHasKey(ctx, state, ov, causeKey, true, loc);
+            const hasTruth = D.truthiness(hasRes);
+            if (hasTruth === false) {
+              anyNormal = true;
+              anyNoCause = true;
+              continue;
+            }
+            if (hasTruth === null) anyNoCause = true;
+            const getters = accessorClosures(state, ov, 'get', 'cause', 'field');
+            if (getters.length > 0) {
+              let gNorm = false;
+              for (let gi = 0; gi < getters.length; gi++) {
+                ctx.step.instrThrew = false;
+                const r = await invokeCalleeValue(ctx, state, instr, getters[gi], ov, [], loc);
+                const tThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                ctx.step.instrThrew = false;
+                if (tThrew) {
+                  anyThrew = true;
+                  mergeThrowState(r.state);
+                  const pt = D.pendingThrown(r.state);
+                  if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                } else {
+                  gNorm = true;
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    anyHasCause = true;
+                    causeVal = causeVal ? D.join(causeVal, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+              }
+              if (gNorm) anyNormal = true;
+              continue;
+            }
+            anyNormal = true;
+            const pv = propLookupForVariant(ctx, state, ov, { propName: 'cause' }, loc);
+            if (pv && pv.kind !== D.V.BOTTOM) {
+              anyHasCause = true;
+              causeVal = causeVal ? D.join(causeVal, pv, ctx.typeDB) : pv;
+            }
+            continue;
+          }
+          // Opaque / Function / Top options might carry a `cause` property or throw via getter.
+          anyNormal = true;
+          anyNoCause = true;
+          if (ov.kind === D.V.TOP || (ov.kind === D.V.OPAQUE &&
+              (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Function'))) {
+            state = markMayThrow(state);
+            const pv = propLookupForVariant(ctx, state, ov, { propName: 'cause' }, loc);
+            if (pv && pv.kind !== D.V.BOTTOM) {
+              anyHasCause = true;
+              causeVal = causeVal ? D.join(causeVal, pv, ctx.typeDB) : pv;
+            }
           }
         }
+        finalized = true;
+        ctx.step.instrThrew = savedInstrThrew;
+        if (anyThrew && !anyNormal) {
+          const baseThrowSt = throwState || state;
+          state = markDefiniteThrow(ctx, baseThrowSt, thrownErr || D.opaque([], 'Error', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (anyThrew) {
+          if (throwState) state = D.joinStates(state, throwState, ctx.typeDB);
+          if (thrownErr) state = D.addPendingThrown(state, thrownErr);
+          state = markMayThrow(state);
+        }
+        if (anyHasCause && anyNoCause) causeMaybeAbsent = true;
+      } finally {
+        if (!finalized) ctx.step.instrThrew = savedInstrThrew;
       }
-      if (causeVal) fields.cause = causeVal;
     }
-  
+    if (causeVal) fields.cause = causeVal;
+
     const objId = siteObjId(ctx, state, instr, 'err');
-    const cell = Object.freeze({
+    const nonEnumKeys = ['name', 'message', 'stack'];
+    if (causeVal) nonEnumKeys.push('cause');
+    if (isAgg && errorsArg) nonEnumKeys.push('errors');
+    const cellObj = {
       kind: 'Object',
       fields: Object.freeze(fields),
+      nonEnum: D.freezeSet(nonEnumKeys),
       typeName: ctorName,
       origin: loc,
-    });
+    };
+    if (causeMaybeAbsent) {
+      cellObj.maybeAbsentFields = D.freezeSet(['cause']);
+    }
+    const cell = Object.freeze(cellObj);
     state = writeHeapCell(state, objId, cell);
     let ref = D.objectRef(objId, ctorName, loc);
     const reached = collectReachableHeapTaint(state, args);

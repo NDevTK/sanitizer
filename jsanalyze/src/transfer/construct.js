@@ -43,8 +43,61 @@ function createConstruct(deps) {
     return D.setReg(res.state, instr.dest, res.value);
   }
 
+  // ECMA-262 §7.2.4 (`IsConstructor`): built-in methods (`BOUND_METHOD`),
+  // arrow/async/generator functions, `Function.prototype`, non-callable values,
+  // and non-constructible Global* intrinsics (Math, JSON, Reflect, Atomics,
+  // Symbol, BigInt, parseInt, ...) do not implement `[[Construct]]`.
+  function isDefinitelyNonConstructor(ctx, state, v, depth) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if ((depth || 0) > 8) return false;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+      let any = false;
+      for (let i = 0; i < v.variants.length; i++) {
+        const x = v.variants[i];
+        if (!x || x.kind === D.V.BOTTOM) continue;
+        any = true;
+        if (!isDefinitelyNonConstructor(ctx, state, x, (depth || 0) + 1)) return false;
+      }
+      return any;
+    }
+    if (v.boundCall) {
+      const ub = unwrapBoundCall(v, null, []);
+      if (ub && ub.callee && ub.callee !== v) {
+        return isDefinitelyNonConstructor(ctx, state, ub.callee, (depth || 0) + 1);
+      }
+      return false;
+    }
+    if (isNonCallableValue(state, v)) return true;
+    if (v.kind === D.V.BOUND_METHOD) return true;
+    if (v.kind === D.V.OBJECT && v.objId) {
+      if (v.objId === 'builtin:Function.prototype') return true;
+      const c = D.overlayGet(state.heap, v.objId);
+      if (c && c.kind === 'Proxy') {
+        const tgt = D.cellMeta(c, 'proxyTarget');
+        return !!(tgt && isDefinitelyNonConstructor(ctx, state, tgt, (depth || 0) + 1));
+      }
+    }
+    if (v.kind === D.V.CLOSURE && v.functionId) {
+      const fn = getFunctionById(ctx.module, v.functionId);
+      if (fn && (fn.isArrow || fn.isAsync || fn.isGenerator)) return true;
+      return false;
+    }
+    if (v.kind === D.V.OPAQUE && typeof v.typeName === 'string' && v.typeName.startsWith('Global') &&
+        !(v.typeNames && v.typeNames.size > 1) && ctx.typeDB && ctx.typeDB.types) {
+      const td = ctx.typeDB.types[v.typeName];
+      if (td && !td.construct && !td.prototypeName && v.typeName !== 'GlobalAbortSignalCtor') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function applyConstructValue(ctx, state, instr, ctorValue, effectiveArgs, loc, newTargetVal) {
     const origCtorValue = ctorValue;
+    if (newTargetVal && isDefinitelyNonConstructor(ctx, state, newTargetVal, 0)) {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state, value: D.bottom() };
+    }
     // Bound function constructor (`new (C.bind(thisArg, ...boundArgs))(...args)`):
     // per ECMA-262 §10.4.1.2 `[[Construct]]`, bound `thisArg` is ignored, bound
     // arguments are prepended, and `newTarget` becomes the unwrapped target
@@ -72,8 +125,7 @@ function createConstruct(deps) {
         }
         const cv = ctorValue.variants[vi];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
-        if (isNonCallableValue(state, cv) ||
-            (cv.kind === D.V.OBJECT && cv.objId === 'builtin:Function.prototype')) {
+        if (isDefinitelyNonConstructor(ctx, state, cv, 0)) {
           anyThrew = true;
           const thSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
           outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
@@ -100,8 +152,7 @@ function createConstruct(deps) {
       }
       return { state, value: D.opaque([], 'Object', loc) };
     }
-    if (ctorValue && (isNonCallableValue(state, ctorValue) ||
-        (ctorValue.kind === D.V.OBJECT && ctorValue.objId === 'builtin:Function.prototype'))) {
+    if (ctorValue && isDefinitelyNonConstructor(ctx, state, ctorValue, 0)) {
       state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
       return { state, value: D.bottom() };
     }

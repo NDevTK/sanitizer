@@ -1849,6 +1849,18 @@ function createTypedbCalls(deps) {
     if (selMayThrow) {
       out.mayThrow = true;
       out.thrownValue = D.opaque([], 'DOMException', loc);
+    } else if (desc && (desc.mayThrow || (Array.isArray(desc.throws) && desc.throws.length > 0))) {
+      out.mayThrow = true;
+      if (Array.isArray(desc.throws) && desc.throws.length > 0) {
+        let thAcc = null;
+        for (let ti = 0; ti < desc.throws.length; ti++) {
+          const ev = D.opaque([], desc.throws[ti], loc);
+          thAcc = thAcc ? D.join(thAcc, ev, db) : ev;
+        }
+        out.thrownValue = thAcc;
+      } else {
+        out.thrownValue = D.opaque([], 'Error', loc);
+      }
     }
     return out;
   }

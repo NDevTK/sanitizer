@@ -12,8 +12,11 @@ const { REASONS } = require('../../assumptions.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const {
+  BUILTIN_TO_STRING_TAG,
+  GLOBAL_TO_STRING_TAG,
   KNOWN_PRIM_PROTO_PROPS,
   boundMethodCellKey,
+  builtinIteratorSpec,
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknownSymbol,
   computePropTamperSig,
@@ -1130,24 +1133,50 @@ function createGetProp(deps, hooks) {
           const userDef = lookupUserBuiltinProto(ctx, state, builtinType, instr.propName, 'symbols', loc);
           if (userDef !== undefined) return symAcc ? D.join(symAcc, userDef, db) : userDef;
         }
-        if (instr.propName === 'iterator' && !endsAtNullProto &&
-            (obj.objId === 'builtin:Array.prototype' || obj.objId === 'builtin:String.prototype' ||
-             (cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray' ||
+        const isBuiltinProtoObj = typeof obj.objId === 'string' &&
+          obj.objId.startsWith('builtin:') && obj.objId.endsWith('.prototype');
+        const protoOwnerName = isBuiltinProtoObj
+          ? obj.objId.slice('builtin:'.length, -'.prototype'.length)
+          : null;
+        const symAbsKey = '\x01sym:' + instr.propName;
+        const protoTargetId = isBuiltinProtoObj
+          ? obj.objId
+          : (builtinType && builtinType !== 'Object' ? ('builtin:' + builtinType + '.prototype') : null);
+        const protoTargetCell = protoTargetId && state.heap ? D.overlayGetStruct(state.heap, protoTargetId) : null;
+        const symDefDeleted = !!(protoTargetCell && protoTargetCell.absentOwn && protoTargetCell.absentOwn.has(symAbsKey));
+        const symMayDeleted = !symDefDeleted && !!(protoTargetCell && D.cellMeta(protoTargetCell, 'hasDeletedProp'));
+        if (instr.propName === 'iterator' && !endsAtNullProto && !symDefDeleted) {
+          const iterKey = protoOwnerName ||
+            (cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray' ||
               cell.kind === 'Map' || cell.kind === 'Set' || cell.kind === 'Generator' ||
               cell.kind === 'Iterator' || cell.kind === 'URLSearchParams' ||
-              cell.kind === 'Headers' || cell.kind === 'FormData' || builtinType === 'Array')))) {
-          const itBase = obj.objId === 'builtin:String.prototype' ? 'String'
-            : (obj.objId === 'builtin:Array.prototype' || builtinType === 'Object' ? 'Array' : builtinType);
-          const it = D.boundMethod(itBase, DEFAULT_ITERATOR_METHOD,
-            loc, obj.labels, obj.assumptionIds);
-          return symAcc ? D.join(symAcc, it, db) : it;
+              cell.kind === 'Headers' || cell.kind === 'FormData')
+              ? cell.kind
+              : (builtinType === 'Array' ? 'Array' : null));
+          const itSpec = iterKey ? builtinIteratorSpec(iterKey, DEFAULT_ITERATOR_METHOD) : null;
+          if (itSpec) {
+            const it = D.boundMethod(itSpec.ownerType, itSpec.methodName,
+              loc, obj.labels, obj.assumptionIds);
+            const res = symMayDeleted ? D.join(it, D.concrete(undefined, undefined, loc), db) : it;
+            return symAcc ? D.join(symAcc, res, db) : res;
+          }
         }
-        if (instr.propName === 'hasInstance' && !endsAtNullProto &&
+        if (instr.propName === 'toStringTag' && !endsAtNullProto && !symDefDeleted) {
+          const tagKey = protoOwnerName ||
+            (cell && cell.kind && hasOwn(BUILTIN_TO_STRING_TAG, cell.kind) ? cell.kind : builtinType);
+          if (tagKey && hasOwn(BUILTIN_TO_STRING_TAG, tagKey)) {
+            const tagV = D.concrete(BUILTIN_TO_STRING_TAG[tagKey], 'string', loc);
+            const res = symMayDeleted ? D.join(tagV, D.concrete(undefined, undefined, loc), db) : tagV;
+            return symAcc ? D.join(symAcc, res, db) : res;
+          }
+        }
+        if (instr.propName === 'hasInstance' && !endsAtNullProto && !symDefDeleted &&
             obj.objId === 'builtin:Function.prototype') {
           const hi = Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc), { jsonOrProto: true }));
-          return symAcc ? D.join(symAcc, hi, db) : hi;
+          const res = symMayDeleted ? D.join(hi, D.concrete(undefined, undefined, loc), db) : hi;
+          return symAcc ? D.join(symAcc, res, db) : res;
         }
-        if (instr.propName === 'unscopables' && !endsAtNullProto &&
+        if (instr.propName === 'unscopables' && !endsAtNullProto && !symDefDeleted &&
             (obj.objId === 'builtin:Array.prototype' || builtinType === 'Array')) {
           const arrProtoCell = state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
           const arrUnscopOverridden = !!(arrProtoCell && (
@@ -1159,7 +1188,8 @@ function createGetProp(deps, hooks) {
             ? { notArray: true, jsonOrProto: true }
             : { notArray: true };
           const unscop = Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), unscopExtra));
-          return symAcc ? D.join(symAcc, unscop, db) : unscop;
+          const res = symMayDeleted ? D.join(unscop, D.concrete(undefined, undefined, loc), db) : unscop;
+          return symAcc ? D.join(symAcc, res, db) : res;
         }
         return symAcc || D.concrete(undefined, undefined, loc);
       }
@@ -1187,13 +1217,39 @@ function createGetProp(deps, hooks) {
           if (domSym !== undefined) return domSym;
         }
         if (obj.typeName) {
+          if (obj.typeName.startsWith('Global') && ctx.typeDB && state.heap) {
+            const bNameG = TDB.builtinNameOf(ctx.typeDB, obj);
+            const gcG = bNameG ? D.overlayGetStruct(state.heap, 'dom:global:' + bNameG) : null;
+            const ownGlobalSym = D.cellMapGet(gcG, 'symbols', instr.propName);
+            if (ownGlobalSym !== undefined) return ownGlobalSym;
+            if (instr.propName === 'toStringTag' && hasOwn(GLOBAL_TO_STRING_TAG, obj.typeName)) {
+              if (gcG && gcG.absentOwn && gcG.absentOwn.has('\x01sym:toStringTag')) {
+                return D.concrete(undefined, undefined, loc);
+              }
+              const gTag = D.concrete(GLOBAL_TO_STRING_TAG[obj.typeName], 'string', loc);
+              if (gcG && D.cellMeta(gcG, 'hasDeletedProp')) {
+                return D.join(gTag, D.concrete(undefined, undefined, loc), ctx.typeDB);
+              }
+              return gTag;
+            }
+          }
           const userDef = lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName, 'symbols', loc);
           if (userDef !== undefined) return userDef;
-          if (instr.propName === 'iterator' &&
-              (obj.typeName === 'URLSearchParams' || obj.typeName === 'Headers' ||
-               obj.typeName === 'FormData' || obj.typeName === 'Array' ||
-               obj.typeName === 'Set' || obj.typeName === 'Map' || obj.typeName === 'String')) {
-            return D.boundMethod(obj.typeName, DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds);
+          if (instr.propName === 'iterator') {
+            const itSpec = builtinIteratorSpec(obj.typeName, DEFAULT_ITERATOR_METHOD);
+            if (itSpec) {
+              return D.boundMethod(itSpec.ownerType, itSpec.methodName, loc, obj.labels, obj.assumptionIds);
+            }
+          }
+          if (instr.propName === 'toStringTag' && hasOwn(BUILTIN_TO_STRING_TAG, obj.typeName)) {
+            const bpCell = state.heap ? D.overlayGetStruct(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+            if (!(bpCell && bpCell.absentOwn && bpCell.absentOwn.has('\x01sym:toStringTag'))) {
+              const tagV = D.concrete(BUILTIN_TO_STRING_TAG[obj.typeName], 'string', loc);
+              if (bpCell && D.cellMeta(bpCell, 'hasDeletedProp')) {
+                return D.join(tagV, D.concrete(undefined, undefined, loc), ctx.typeDB);
+              }
+              return tagV;
+            }
           }
           const closedGlobalCtorInst = obj.typeName === 'GlobalObjectCtor' ? 'Object'
             : obj.typeName === 'GlobalArrayCtor' ? 'Array'
@@ -1212,6 +1268,9 @@ function createGetProp(deps, hooks) {
               const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, 'symbols', loc);
               if (userFn !== undefined) return userFn;
               if (instr.propName === 'species' && closedGlobalCtorInst === 'Array') {
+                if (gc && gc.absentOwn && gc.absentOwn.has('\x01sym:species')) {
+                  return D.concrete(undefined, undefined, loc);
+                }
                 return D.opaque(obj.assumptionIds || [], 'GlobalArrayCtor', loc);
               }
               if (instr.propName === 'hasInstance') {
@@ -1281,7 +1340,8 @@ function createGetProp(deps, hooks) {
               continue;
             }
             if (instr.propName === 'iterator' && (jt === 'Array' || jt === 'String')) {
-              results.push(D.boundMethod(jt, DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds));
+              const itSpec = builtinIteratorSpec(jt, DEFAULT_ITERATOR_METHOD);
+              results.push(D.boundMethod(itSpec.ownerType, itSpec.methodName, loc, obj.labels, obj.assumptionIds));
             } else if (instr.propName === 'unscopables' && jt === 'Array') {
               const unscopExtra = (!(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
                 ? { notArray: true, jsonOrProto: true }
@@ -1328,6 +1388,16 @@ function createGetProp(deps, hooks) {
         if (instr.propName === 'iterator' && primType === 'String') {
           return D.boundMethod('String', DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds);
         }
+        if (instr.propName === 'toStringTag' && hasOwn(BUILTIN_TO_STRING_TAG, primType)) {
+          const bpCell = state.heap ? D.overlayGetStruct(state.heap, 'builtin:' + primType + '.prototype') : null;
+          if (!(bpCell && bpCell.absentOwn && bpCell.absentOwn.has('\x01sym:toStringTag'))) {
+            const tagV = D.concrete(BUILTIN_TO_STRING_TAG[primType], 'string', loc);
+            if (bpCell && D.cellMeta(bpCell, 'hasDeletedProp')) {
+              return D.join(tagV, D.concrete(undefined, undefined, loc), ctx.typeDB);
+            }
+            return tagV;
+          }
+        }
       }
       return D.concrete(undefined, undefined, loc);
     }
@@ -1343,14 +1413,27 @@ function createGetProp(deps, hooks) {
     }
     if (obj.kind === D.V.BOUND_METHOD) {
       const db = ctx.typeDB;
-      const ownBound = domCellRead(state, boundMethodCellKey(obj), instr.propName);
+      const bmKey = boundMethodCellKey(obj);
+      const ownBound = domCellRead(state, bmKey, instr.propName);
       if (ownBound) return ownBound;
+      const bmCell = bmKey && state.heap ? D.overlayGetStruct(state.heap, bmKey) : null;
+      const bmDefDeleted = !!(bmCell && bmCell.absentOwn && bmCell.absentOwn.has(instr.propName));
       const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, undefined, loc);
       if (userFn !== undefined) return userFn;
       if (db && TDB.lookupMethod(db, 'Function', instr.propName)) {
         return D.boundMethod('Function', instr.propName, loc);
       }
-      return functionMemberFallback(ctx, obj, instr.propName, loc);
+      if (bmDefDeleted) {
+        if (instr.propName === 'length') return D.concrete(0, 'number', loc);
+        if (instr.propName === 'name') return D.concrete('', 'string', loc);
+        return D.concrete(undefined, undefined, loc);
+      }
+      const fb = functionMemberFallback(ctx, obj, instr.propName, loc);
+      if (bmCell && D.cellMeta(bmCell, 'hasDeletedProp') && (instr.propName === 'length' || instr.propName === 'name')) {
+        const inh = instr.propName === 'length' ? D.concrete(0, 'number', loc) : D.concrete('', 'string', loc);
+        return D.join(fb, inh, db);
+      }
+      return fb;
     }
     if (obj.kind === D.V.OBJECT) {
       if (!instr.propKind && typeof instr.propName === 'string' &&

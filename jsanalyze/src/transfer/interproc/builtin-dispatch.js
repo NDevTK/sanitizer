@@ -361,6 +361,7 @@ function createBuiltinDispatch(deps, hooks) {
         _id: instr._id,
         calleeName: null,
         methodName: effCallee.methodName,
+        explicitThis: effThis,
         args: (instr && Array.isArray(instr.args)) ? instr.args : [],
         spreadAt: (instr && instr.spreadAt) || null,
         spreadIndices: (instr && instr.spreadIndices) || null,

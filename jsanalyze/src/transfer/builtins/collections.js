@@ -128,11 +128,14 @@ function createCollectionBuiltins(deps) {
     if (!isDefault && m !== 'values' && m !== 'keys' && m !== 'entries') return null;
     const cell = (tv.kind === D.V.OBJECT && tv.objId) ? D.overlayGet(state.heap, tv.objId) : null;
     if (isDefault && cell && isGeneratorCell(tv, cell)) return { state, value: tv };
-    let isArr = !!(cell && isArrayCell(tv, cell));
+    let isArr = !!(cell && (isArrayCell(tv, cell) || cell.kind === 'Arguments' || cell.kind === 'TypedArray'));
     if (!isArr && cell && cell.kind === 'Proxy') {
       const chain = resolveProxyChain(state, tv, null);
       isArr = chain.targets.some(pt => pt && pt.kind === D.V.OBJECT && pt.objId &&
-        isArrayCell(pt, D.overlayGet(state.heap, pt.objId)));
+        (() => {
+          const pc = D.overlayGet(state.heap, pt.objId);
+          return !!(pc && (isArrayCell(pt, pc) || pc.kind === 'Arguments' || pc.kind === 'TypedArray'));
+        })());
     }
     if (!isDefault && !isArr) return null;
     const col = await collectIterableItems(ctx, state, instr, tv, loc);
@@ -818,8 +821,7 @@ function createCollectionBuiltins(deps) {
               }
             }
             const hasDyn = info.hasDynamic || !!(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0);
-            const res = allocArrayFromValues(ctx, state, instr, 'mv', out, hasDyn ? null : out.length, loc);
-            return { state: res.state, value: res.ref };
+            return allocIteratorCell(ctx, state, instr, 'mv', out, !hasDyn, loc);
           }
           case 'forEach': {
             const cb = effectiveArgs[0];
@@ -1077,8 +1079,7 @@ function createCollectionBuiltins(deps) {
                 out.push(se.items[i]);
               }
             }
-            const res = allocArrayFromValues(ctx, state, instr, 'sv', out, se.exact ? out.length : null, loc);
-            return { state: res.state, value: res.ref };
+            return allocIteratorCell(ctx, state, instr, 'sv', out, se.exact, loc);
           }
           case 'forEach': {
             const cb = effectiveArgs[0];

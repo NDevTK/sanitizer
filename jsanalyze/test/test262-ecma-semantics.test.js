@@ -123,6 +123,131 @@ const tests = [
       assertEqual(trace.taintFlows.length, 0, 'sloppy OrdinaryCallBindThis must box primitive this while keeping strict primitive');
     },
   },
+  {
+    name: 'ECMA-262 §10.2.9/§10.2.10/§21.1.2/§23.2.5.1: non-writable built-in length, name, Math/Number/TypedArray constants and delete/hasOwnProperty',
+    async fn() {
+      const code = `
+        try { Math.imul.length = "unlikelyValue"; } catch (e) {}
+        if (Math.imul.length === "unlikelyValue" || typeof Math.imul.length !== "number") {
+          document.body.innerHTML = location.hash;
+        }
+        try { Int32Array.BYTES_PER_ELEMENT = 99; } catch (e) {}
+        if (Int32Array.BYTES_PER_ELEMENT !== 4 ||
+            Object.getOwnPropertyDescriptor(Int32Array, "BYTES_PER_ELEMENT").writable !== false ||
+            Object.getOwnPropertyDescriptor(Int32Array, "BYTES_PER_ELEMENT").configurable !== false ||
+            Object.prototype.propertyIsEnumerable.call(Int32Array, "BYTES_PER_ELEMENT") !== false) {
+          document.body.innerHTML = location.hash;
+        }
+        var delBpe = delete Int32Array.BYTES_PER_ELEMENT;
+        if (delBpe !== false || !Object.prototype.hasOwnProperty.call(Int32Array, "BYTES_PER_ELEMENT")) {
+          document.body.innerHTML = location.hash;
+        }
+        var delFrom = delete Array.from;
+        if (delFrom !== true || Object.prototype.hasOwnProperty.call(Array, "from") !== false) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'non-writable built-in properties and configurable Global* deletions must follow ECMA-262');
+    },
+  },
+  {
+    name: 'ECMA-262 @@toStringTag, @@iterator method identity, @@species descriptor, and non-enumerable built-ins',
+    async fn() {
+      const code = `
+        var tagDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, Symbol.toStringTag);
+        if (ArrayBuffer.prototype[Symbol.toStringTag] !== "ArrayBuffer" ||
+            Math[Symbol.toStringTag] !== "Math" ||
+            !tagDesc || tagDesc.value !== "ArrayBuffer" ||
+            tagDesc.writable !== false || tagDesc.enumerable !== false || tagDesc.configurable !== true ||
+            Object.prototype.propertyIsEnumerable.call(ArrayBuffer.prototype, Symbol.toStringTag) !== false) {
+          document.body.innerHTML = location.hash;
+        }
+        var spDesc = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+        if (!spDesc || typeof spDesc.get !== "function" || spDesc.set !== undefined ||
+            spDesc.enumerable !== false || spDesc.configurable !== true) {
+          document.body.innerHTML = location.hash;
+        }
+        if (Map.prototype[Symbol.iterator] !== Map.prototype.entries ||
+            Set.prototype[Symbol.iterator] !== Set.prototype.values ||
+            Set.prototype.keys !== Set.prototype.values ||
+            Array.prototype[Symbol.iterator] !== Array.prototype.values ||
+            !Object.is(Map.prototype[Symbol.iterator], Map.prototype.entries) ||
+            Object.prototype.propertyIsEnumerable.call(Map.prototype, Symbol.iterator) !== false) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'built-in @@toStringTag, @@species, @@iterator identity, and propertyIsEnumerable must match ECMA-262');
+    },
+  },
+  {
+    name: 'ECMA-262 §23.1.2.3 & §20.5.8.1: Array.of custom constructor this and Error InstallErrorCause Proxy/getter abrupt throws',
+    async fn() {
+      const code = `
+        var hits = 0;
+        function CustomCtor(n) { hits += n + 1; }
+        var built = Array.of.call(CustomCtor, "a", "b");
+        if (hits !== 3 || built[0] !== "a" || built[1] !== "b" || built.length !== 2) {
+          document.body.innerHTML = location.hash;
+        }
+
+        function CustomErr(msg) { this.message = msg; }
+        var proxyThrew = false;
+        var pOpts = new Proxy({}, {
+          has(t, k) {
+            if (k === "cause") throw new CustomErr("has");
+            return k in t;
+          },
+        });
+        try { new Error("m", pOpts); } catch (e) { proxyThrew = e.constructor === CustomErr; }
+
+        var getterThrew = false;
+        var gOpts = { get cause() { throw new CustomErr("get"); } };
+        try { new Error("m", gOpts); } catch (e) { getterThrew = e.constructor === CustomErr; }
+
+        if (!proxyThrew || !getterThrew) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'Array.of.call(C) and Error InstallErrorCause abrupt completions must preserve exact constructor and heap cells');
+    },
+  },
+  {
+    name: 'ECMA-262 §7.2.4/§28.1.2 & §25.4: IsConstructor in new/Reflect.construct and Atomics mayThrow RangeError',
+    async fn() {
+      const code = `
+        var newThrew = false;
+        try { new Math.fround(); } catch (e) { newThrew = e instanceof TypeError; }
+        var reflThrew = false;
+        try { Reflect.construct(function () {}, [], Math.fround); } catch (e) { reflThrew = e instanceof TypeError; }
+        var arrowThrew = false;
+        var af = () => {};
+        try { new af(); } catch (e) { arrowThrew = e instanceof TypeError; }
+        if (!newThrew || !reflThrew || !arrowThrew) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'new and Reflect.construct must throw TypeError on non-constructor functions');
+
+      // Atomics.add out-of-range index may throw RangeError; catch block must stay reachable!
+      const atomicsCode = `
+        var caughtRange = false;
+        try {
+          Atomics.add(new Int32Array(new SharedArrayBuffer(8)), -1, 1);
+        } catch (e) {
+          if (e instanceof RangeError) caughtRange = true;
+        }
+        if (caughtRange) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const atomicsTrace = await api.analyze(atomicsCode, { z3: false });
+      assertEqual(atomicsTrace.taintFlows.length, 1, 'Atomics.add RangeError catch path must remain reachable');
+    },
+  },
 ];
 
 module.exports = { tests };

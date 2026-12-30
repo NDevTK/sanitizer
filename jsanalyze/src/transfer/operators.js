@@ -664,6 +664,18 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const isEqOp = (op === '===' || op === '==');
     return attach(D.concrete(!isEqOp, 'boolean', loc));
   }
+  // ECMA-262 intrinsic built-in method identity (`Array.prototype[Symbol.iterator] === Array.prototype.values`,
+  // `Map.prototype[Symbol.iterator] === Map.prototype.entries`, `Set.prototype.keys === Set.prototype.values`).
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
+      a && a.kind === D.V.BOUND_METHOD && b && b.kind === D.V.BOUND_METHOD &&
+      a.ownerType && b.ownerType && a.methodName && b.methodName) {
+    const canonMethod = (o, m) => (o === 'Set' && m === 'keys') ? 'values' : m;
+    const same = a.ownerType === b.ownerType &&
+      canonMethod(a.ownerType, a.methodName) === canonMethod(b.ownerType, b.methodName) &&
+      (a.namespaceName || null) === (b.namespaceName || null);
+    const isEqOp = (op === '===' || op === '==');
+    return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
+  }
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') && a && b) {
     const aIsSym = a.kind === D.V.OPAQUE && a.typeName === 'Symbol';
     const bIsSym = b.kind === D.V.OPAQUE && b.typeName === 'Symbol';

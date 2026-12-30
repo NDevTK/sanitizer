@@ -1238,7 +1238,8 @@ function createCoercionIter(deps) {
       // targets, read `length` and each element through the Proxy's `get` trap chain.
       if (!hasCallable) {
         const hasBuiltinIter = isProxySrc && iterVars.some(v =>
-          v && v.kind === D.V.BOUND_METHOD && v.methodName === DEFAULT_ITERATOR_METHOD);
+          v && v.kind === D.V.BOUND_METHOD &&
+          (v.methodName === DEFAULT_ITERATOR_METHOD || v.methodName === 'values' || v.methodName === 'entries'));
         if (!hasBuiltinIter) return null;
         const targetChain = resolveProxyChain(state, srcVal, null);
         if (targetChain.revoked && targetChain.targets.length === 0) {

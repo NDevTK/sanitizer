@@ -6,8 +6,17 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
-const { builtinCtorDefaultParent, classProtoParentId, dbType, getFunctionById, materializeProtoTargetCell } = require('../primitives.js');
-const { cellSpecialCwForProp, cwKeyCouldMatchProp } = require('../props/helpers.js');
+const { DEFAULT_ITERATOR_METHOD, builtinCtorDefaultParent, classProtoParentId, dbType, getFunctionById, materializeProtoTargetCell } = require('../primitives.js');
+const {
+  BUILTIN_SPECIES_CTORS,
+  BUILTIN_TO_STRING_TAG,
+  GLOBAL_NON_WRITABLE_CONSTANTS,
+  GLOBAL_TO_STRING_TAG,
+  GLOBAL_TYPED_ARRAY_BPE,
+  builtinIteratorSpec,
+  cellSpecialCwForProp,
+  cwKeyCouldMatchProp,
+} = require('../props/helpers.js');
 const { refineClosureCellIfRead } = require('../../worklist/refine.js');
 const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
 function createObjectProtoMeta(deps, descHelpers) {
@@ -958,6 +967,13 @@ function createObjectProtoMeta(deps, descHelpers) {
                 x.functionId && y.functionId && x.functionId !== y.functionId) {
               return false;
             }
+            if (x.kind === D.V.BOUND_METHOD && y.kind === D.V.BOUND_METHOD &&
+                x.ownerType && y.ownerType && x.methodName && y.methodName) {
+              const canonM = (o, m) => (o === 'Set' && m === 'keys') ? 'values' : m;
+              return x.ownerType === y.ownerType &&
+                canonM(x.ownerType, x.methodName) === canonM(y.ownerType, y.methodName) &&
+                (x.namespaceName || null) === (y.namespaceName || null);
+            }
             const xSym = x.kind === D.V.OPAQUE && x.typeName === 'Symbol';
             const ySym = y.kind === D.V.OPAQUE && y.typeName === 'Symbol';
             if (xSym && ySym) {
@@ -1097,30 +1113,54 @@ function createObjectProtoMeta(deps, descHelpers) {
           // (`Function.prototype.call`, `Array.prototype.slice`,
           // `Object.prototype.__proto__`, ...) and Global* namespaces.
           if (keyCands.length === 1 && ctx.typeDB && ctx.typeDB.types && arg &&
-              ((arg.kind === D.V.OBJECT && typeof arg.objId === 'string' && arg.objId.startsWith('builtin:') && arg.typeName) ||
+              ((arg.kind === D.V.OBJECT && typeof arg.objId === 'string' && arg.objId.startsWith('builtin:') && arg.objId.endsWith('.prototype')) ||
                (arg.kind === D.V.OPAQUE && typeof arg.typeName === 'string' && arg.typeName.startsWith('Global')))) {
             const ks = keyCands[0];
-            if (arg.kind === D.V.OPAQUE) {
-              const bName = TDB.builtinNameOf(ctx.typeDB, arg);
-              const gc = (bName && state && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
-              if (gc) {
-                const hasOwnEntry = isSymKey
-                  ? !!((gc.symbols && hasOwn(gc.symbols, ks)) ||
-                       (gc.symbolGetters && hasOwn(gc.symbolGetters, ks)) ||
-                       (gc.symbolSetters && hasOwn(gc.symbolSetters, ks)))
-                  : !!((gc.fields && hasOwn(gc.fields, ks)) ||
-                       (gc.getters && hasOwn(gc.getters, ks)) ||
-                       (gc.setters && hasOwn(gc.setters, ks)));
-                if (hasOwnEntry) {
-                  const bd = buildDescriptorObj(ctx, state, instr, gc, ks, 'gopd', loc, isSymKey);
-                  return anyMayThrow ? { state: bd.state, value: bd.value, mayThrow: true } : bd;
-                }
-              }
+            const absKey = isSymKey ? ('\x01sym:' + ks) : ks;
+            const isProtoObj = arg.kind === D.V.OBJECT;
+            const ptName = isProtoObj ? arg.objId.slice('builtin:'.length, -'.prototype'.length) : null;
+            const bName = !isProtoObj ? TDB.builtinNameOf(ctx.typeDB, arg) : null;
+            const targetCell = state && state.heap
+              ? (isProtoObj ? D.overlayGet(state.heap, arg.objId) : (bName ? D.overlayGet(state.heap, 'dom:global:' + bName) : null))
+              : null;
+            const hasOwnEntry = !!(targetCell && (isSymKey
+              ? ((targetCell.symbols && hasOwn(targetCell.symbols, ks)) ||
+                 (targetCell.symbolGetters && hasOwn(targetCell.symbolGetters, ks)) ||
+                 (targetCell.symbolSetters && hasOwn(targetCell.symbolSetters, ks)))
+              : ((targetCell.fields && hasOwn(targetCell.fields, ks)) ||
+                 (targetCell.getters && hasOwn(targetCell.getters, ks)) ||
+                 (targetCell.setters && hasOwn(targetCell.setters, ks)))));
+            if (!isProtoObj && hasOwnEntry) {
+              const bd = buildDescriptorObj(ctx, state, instr, targetCell, ks, 'gopd', loc, isSymKey);
+              return anyMayThrow ? { state: bd.state, value: bd.value, mayThrow: true } : bd;
             }
+            const targetWildcard = !!(targetCell && (isSymKey
+              ? (D.cellMeta(targetCell, 'anySymbol') || D.cellMeta(targetCell, 'opaqueSource'))
+              : (D.cellMeta(targetCell, 'any') || D.cellMeta(targetCell, 'widened') ||
+                 D.cellMeta(targetCell, 'opaqueSource') ||
+                 (D.cellMeta(targetCell, 'computedWrite') && cwKeyCouldMatchProp(D.cellMeta(targetCell, 'computedWriteKey'), ks)))));
+            if (!hasOwnEntry && !targetWildcard && targetCell && targetCell.absentOwn && targetCell.absentOwn.has(absKey)) {
+              return { state, value: D.concrete(undefined, undefined, loc), mayThrow: anyMayThrow };
+            }
+            const mayBeDeleted = !!(targetCell && D.cellMeta(targetCell, 'hasDeletedProp'));
+            const mkDataDesc = (val, wFlag, eFlag, cFlag, tag) => {
+              const dId = siteObjId(ctx, state, instr, tag || 'gopdb');
+              const df = Object.create(null);
+              df.value = val;
+              df.writable = D.withFormula(D.concrete(wFlag, 'boolean', loc), SMT.mkConst(wFlag));
+              df.enumerable = D.withFormula(D.concrete(eFlag, 'boolean', loc), SMT.mkConst(eFlag));
+              df.configurable = D.withFormula(D.concrete(cFlag, 'boolean', loc), SMT.mkConst(cFlag));
+              const dCell = Object.freeze({
+                kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+              });
+              state = replaceHeapCell(state, dId, dCell, false);
+              let outV = D.objectRef(dId, 'Object', loc);
+              if (mayBeDeleted) outV = D.join(outV, D.concrete(undefined, undefined, loc), ctx.typeDB);
+              return { state, value: outV, mayThrow: anyMayThrow };
+            };
             if (!isSymKey) {
               if (arg.kind === D.V.OBJECT && arg.objId === 'builtin:Object.prototype' && ks === '__proto__') {
-                const pc = D.overlayGet(state.heap, arg.objId);
-                if (!(pc && D.cellMeta(pc, 'hasDeletedProp'))) {
+                if (!mayBeDeleted) {
                   const dId = siteObjId(ctx, state, instr, 'gopdp');
                   const df = Object.create(null);
                   df.get = D.boundMethod('Object', '__getProto__', loc);
@@ -1134,12 +1174,11 @@ function createObjectProtoMeta(deps, descHelpers) {
                   return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
                 }
               }
-              const tDesc = ctx.typeDB.types[arg.typeName];
+              const lookupTypeName = isProtoObj ? ptName : arg.typeName;
+              const tDesc = ctx.typeDB.types[lookupTypeName];
               if (arg.kind === D.V.OPAQUE && ks === 'prototype') {
-                const bName = TDB.builtinNameOf(ctx.typeDB, arg);
-                const gc = (bName && state && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
                 if (tDesc && tDesc.noPrototype) {
-                  if (!gc || (!D.cellMeta(gc, 'computedWrite') && !D.cellMeta(gc, 'any') && !D.cellMeta(gc, 'opaqueSource'))) {
+                  if (!targetWildcard) {
                     return { state, value: D.concrete(undefined, undefined, loc), mayThrow: anyMayThrow };
                   }
                 } else {
@@ -1160,17 +1199,73 @@ function createObjectProtoMeta(deps, descHelpers) {
                 }
               }
               if (tDesc && tDesc.methods && hasOwn(tDesc.methods, ks)) {
+                const bmVal = D.boundMethod(lookupTypeName, ks, loc, arg.labels, arg.assumptionIds, isProtoObj ? null : bName);
+                return mkDataDesc(bmVal, true, false, true, 'gopdb');
+              }
+              if (!isProtoObj && ks === 'BYTES_PER_ELEMENT' && hasOwn(GLOBAL_TYPED_ARRAY_BPE, arg.typeName)) {
                 const dId = siteObjId(ctx, state, instr, 'gopdb');
                 const df = Object.create(null);
-                df.value = D.boundMethod(arg.typeName, ks, loc);
-                df.writable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+                df.value = D.concrete(GLOBAL_TYPED_ARRAY_BPE[arg.typeName], 'number', loc);
+                df.writable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
                 df.enumerable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
-                df.configurable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+                df.configurable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
                 const dCell = Object.freeze({
                   kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
                 });
                 state = replaceHeapCell(state, dId, dCell, false);
                 return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
+              }
+              if (!isProtoObj && tDesc && tDesc.props && hasOwn(tDesc.props, ks)) {
+                const nonWConsts = GLOBAL_NON_WRITABLE_CONSTANTS[arg.typeName];
+                if (nonWConsts && nonWConsts.has(ks)) {
+                  const cVal = (arg.typeName === 'GlobalMath' && typeof Math[ks] === 'number')
+                    ? D.concrete(Math[ks], 'number', loc)
+                    : ((arg.typeName === 'GlobalNumber' && typeof Number[ks] === 'number')
+                      ? D.concrete(Number[ks], 'number', loc)
+                      : D.opaque([], 'Number', loc));
+                  const dId = siteObjId(ctx, state, instr, 'gopdb');
+                  const df = Object.create(null);
+                  df.value = cVal;
+                  df.writable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+                  df.enumerable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+                  df.configurable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+                  const dCell = Object.freeze({
+                    kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+                  });
+                  state = replaceHeapCell(state, dId, dCell, false);
+                  return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
+                }
+              }
+            } else if (ks !== 'any') {
+              if (isProtoObj) {
+                if (ks === 'toStringTag' && hasOwn(BUILTIN_TO_STRING_TAG, ptName)) {
+                  return mkDataDesc(D.concrete(BUILTIN_TO_STRING_TAG[ptName], 'string', loc), false, false, true, 'gopdst');
+                }
+                if (ks === 'iterator') {
+                  const itSpec = builtinIteratorSpec(ptName, DEFAULT_ITERATOR_METHOD);
+                  if (itSpec) {
+                    return mkDataDesc(D.boundMethod(itSpec.ownerType, itSpec.methodName, loc), true, false, true, 'gopdsi');
+                  }
+                }
+              } else {
+                if (ks === 'toStringTag' && hasOwn(GLOBAL_TO_STRING_TAG, arg.typeName)) {
+                  return mkDataDesc(D.concrete(GLOBAL_TO_STRING_TAG[arg.typeName], 'string', loc), false, false, true, 'gopdst');
+                }
+                if (ks === 'species' && BUILTIN_SPECIES_CTORS.has(arg.typeName)) {
+                  const dId = siteObjId(ctx, state, instr, 'gopdsp');
+                  const df = Object.create(null);
+                  df.get = D.opaque([], 'Function', loc);
+                  df.set = D.concrete(undefined, undefined, loc);
+                  df.enumerable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+                  df.configurable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+                  const dCell = Object.freeze({
+                    kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+                  });
+                  state = replaceHeapCell(state, dId, dCell, false);
+                  let outV = D.objectRef(dId, 'Object', loc);
+                  if (mayBeDeleted) outV = D.join(outV, D.concrete(undefined, undefined, loc), ctx.typeDB);
+                  return { state, value: outV, mayThrow: anyMayThrow };
+                }
               }
             }
           }
@@ -1536,7 +1631,10 @@ function createObjectProtoMeta(deps, descHelpers) {
                 }
               } else if (isSymKey && dv.typeName === 'GlobalArrayCtor' &&
                   (knownSingleKey === null || knownSingleKey === 'species')) {
-                descValJoin = descValJoin ? D.join(descValJoin, dv, ctx.typeDB) : dv;
+                anyHasGet = true;
+                anyHasSet = true;
+                descGetJoin = descGetJoin ? D.join(descGetJoin, jpFnMethod, ctx.typeDB) : jpFnMethod;
+                descSetJoin = descSetJoin ? D.join(descSetJoin, D.concrete(undefined, undefined, loc), ctx.typeDB) : D.concrete(undefined, undefined, loc);
               }
               const gc = state && state.heap ? D.overlayGet(state.heap, 'dom:global:' + gInfo.name) : null;
               if (gc) collectCellOwnIntoDesc(gc);

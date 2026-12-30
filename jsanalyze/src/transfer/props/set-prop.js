@@ -20,6 +20,9 @@ const {
   noteArrayLengthShrunk,
 } = require('../primitives.js');
 const {
+  BUILTIN_TO_STRING_TAG,
+  GLOBAL_NON_WRITABLE_CONSTANTS,
+  GLOBAL_TO_STRING_TAG,
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
   builtinProtoHasUnknown,
@@ -439,6 +442,18 @@ function createSetProp(deps, hooks) {
           }
         }
       }
+      const clearSymAbsentOwn = (st, cellId, symKey) => {
+        if (!cellId || !symKey || symKey === 'any') return st;
+        const c = D.overlayGet(st.heap, cellId);
+        const absK = '\x01sym:' + symKey;
+        if (!c || !c.absentOwn || !c.absentOwn.has(absK)) return st;
+        const nextAo = new Set(c.absentOwn);
+        nextAo.delete(absK);
+        const nextObj = Object.assign({}, c);
+        if (nextAo.size > 0) nextObj.absentOwn = D.freezeSet(nextAo);
+        else delete nextObj.absentOwn;
+        return replaceHeapCell(st, cellId, Object.freeze(nextObj), false);
+      };
       const writeSymNonSpecialVariant = (newState, variant) => {
         if (variant && variant.kind === D.V.OBJECT && variant.objId) {
           const cell = D.overlayGet(newState.heap, variant.objId);
@@ -448,12 +463,22 @@ function createSetProp(deps, hooks) {
               return markMayThrow(newState);
             }
           }
+          if (!defineOwnOnly && propName === 'toStringTag' && typeof variant.objId === 'string' &&
+              variant.objId.startsWith('builtin:') && variant.objId.endsWith('.prototype')) {
+            const ptName = variant.objId.slice('builtin:'.length, -'.prototype'.length);
+            if (hasOwn(BUILTIN_TO_STRING_TAG, ptName) &&
+                !(cell && ((cell.absentOwn && cell.absentOwn.has('\x01sym:toStringTag')) ||
+                           (cell.symbols && hasOwn(cell.symbols, 'toStringTag'))))) {
+              return markMayThrow(newState);
+            }
+          }
           if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:') && ctx) {
             ctx.tamper.builtinProtoTouched = true;
           }
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          return writeHeapMap(newState, variant.objId, 'symbols', propName, writeVal);
+          newState = writeHeapMap(newState, variant.objId, 'symbols', propName, writeVal);
+          return clearSymAbsentOwn(newState, variant.objId, propName);
         }
         if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
           const cell = D.overlayGet(newState.heap, variant.fnCell);
@@ -471,7 +496,8 @@ function createSetProp(deps, hooks) {
           }
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          return writeHeapMap(newState, bKey, 'symbols', propName, writeVal);
+          newState = writeHeapMap(newState, bKey, 'symbols', propName, writeVal);
+          return clearSymAbsentOwn(newState, bKey, propName);
         }
         if (variant && variant.kind === D.V.OPAQUE && ctx) {
           let globalBuiltinCell = null;
@@ -485,6 +511,12 @@ function createSetProp(deps, hooks) {
           const writeSymCell = variant.domCell || globalBuiltinCell;
           if (writeSymCell) {
             const cell = D.overlayGet(newState.heap, writeSymCell);
+            if (!defineOwnOnly && globalBuiltinCell && propName === 'toStringTag' &&
+                hasOwn(GLOBAL_TO_STRING_TAG, variant.typeName) &&
+                !(cell && ((cell.absentOwn && cell.absentOwn.has('\x01sym:toStringTag')) ||
+                           (cell.symbols && hasOwn(cell.symbols, 'toStringTag'))))) {
+              return markMayThrow(newState);
+            }
             if (propName === 'any') {
               const prevAny = cell ? D.cellMeta(cell, 'anySymbol') : null;
               newState = writeHeapMeta(newState, writeSymCell, 'anySymbol', prevAny ? D.join(prevAny, val) : val);
@@ -492,6 +524,7 @@ function createSetProp(deps, hooks) {
               const oldVal = D.cellMapGet(cell, 'symbols', propName);
               const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
               newState = writeHeapMap(newState, writeSymCell, 'symbols', propName, writeVal);
+              newState = clearSymAbsentOwn(newState, writeSymCell, propName);
             }
           }
           const mayBeJsonTarget = !variant.domCell &&
@@ -1537,6 +1570,14 @@ function createSetProp(deps, hooks) {
         if (ctx) ctx.tamper.builtinProtoTouched = true;
         const bKey = boundMethodCellKey(variant);
         const cell = D.overlayGetField(newState.heap, bKey, propName);
+        if (!defineOwnOnly && propKind !== 'symbol' && (propName === 'length' || propName === 'name') &&
+            !(cell && ((cell.absentOwn && cell.absentOwn.has(propName)) ||
+                       (cell.fields && hasOwn(cell.fields, propName) && !(cell.nonWritable && cell.nonWritable.has(propName)))))) {
+          // ECMA-262 §10.2.9 / §10.2.10 / §10.3.3: built-in function `length` and `name`
+          // have `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }`.
+          newState = markMayThrow(newState);
+          continue;
+        }
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, bKey, propName, writeVal);
@@ -1632,6 +1673,26 @@ function createSetProp(deps, hooks) {
             continue;
           }
           const cell = D.overlayGetField(newState.heap, writeDomCell, propName);
+          // ECMA-262 §21.1.2 / §21.3.1 / §10.2.9 / §10.2.10: built-in numeric constants
+          // (`Math.PI`, `Number.MAX_VALUE`, ...) and built-in constructor/function `length`/`name`
+          // are non-writable data properties.
+          if (globalBuiltinCell && !defineOwnOnly && propKind !== 'symbol') {
+            const nonWConsts = GLOBAL_NON_WRITABLE_CONSTANTS[variant.typeName];
+            if (nonWConsts && nonWConsts.has(propName)) {
+              newState = markMayThrow(newState);
+              continue;
+            }
+            if (propName === 'length' || propName === 'name') {
+              const tdG2 = dbType(ctx.typeDB, variant.typeName);
+              if (tdG2 && (tdG2.construct || tdG2.call || tdG2.prototypeName ||
+                  builtinInstanceTypeOfCtor(ctx.typeDB, variant)) &&
+                  !(cell && ((cell.absentOwn && cell.absentOwn.has(propName)) ||
+                             (cell.fields && hasOwn(cell.fields, propName) && !(cell.nonWritable && cell.nonWritable.has(propName)))))) {
+                newState = markMayThrow(newState);
+                continue;
+              }
+            }
+          }
           const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
           newState = writeHeapField(newState, writeDomCell, propName, writeVal);

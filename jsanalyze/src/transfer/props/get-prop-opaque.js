@@ -16,6 +16,7 @@ const { builtinCtorDefaultParent } = require('../primitives.js');
 const {
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
+  GLOBAL_TYPED_ARRAY_BPE,
   KNOWN_BUILTIN_CTOR_PROPS,
   KNOWN_ERROR_PROTO_SET,
   KNOWN_JSON_PROTO_PROPS,
@@ -739,6 +740,9 @@ function createGetPropOpaque(deps, hooks) {
           }),
         }));
       }
+      if (instr.propName === 'BYTES_PER_ELEMENT' && hasOwn(GLOBAL_TYPED_ARRAY_BPE, obj.typeName)) {
+        return D.concrete(GLOBAL_TYPED_ARRAY_BPE[obj.typeName], 'number', loc);
+      }
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
         // A sub-object of a tracked element (`el.dataset`) is
@@ -1077,6 +1081,17 @@ function createGetPropOpaque(deps, hooks) {
       if (mdesc) {
         const td = dbType(db, obj.typeName);
         const nsName = (td && typeof td.builtinName === 'string') ? td.builtinName : null;
+        if (nsName && obj.typeName.startsWith('Global') && state && state.heap) {
+          const gcM = D.overlayGetStruct(state.heap, 'dom:global:' + nsName);
+          if (gcM && gcM.absentOwn && gcM.absentOwn.has(instr.propName)) {
+            return userDef !== undefined ? userDef : D.concrete(undefined, undefined, loc);
+          }
+          const bmVal = D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds, nsName);
+          if (gcM && D.cellMeta(gcM, 'hasDeletedProp')) {
+            return D.join(bmVal, userDef !== undefined ? userDef : D.concrete(undefined, undefined, loc), db);
+          }
+          return bmVal;
+        }
         return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds, nsName);
       }
       // WHATWG DOM §4.4: `Node` is an abstract interface whose concrete

@@ -703,6 +703,9 @@ function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   const bareErrName = TDB.builtinNameOf(ctx.typeDB, callee);
   if (bareErrName && ERROR_CTORS.has(bareErrName)) {
     const errRes = buildErrorObject(ctx, state, instr, bareErrName, effectiveArgs, loc);
+    if (errRes && typeof errRes.then === 'function') {
+      return errRes.then(r => D.setReg(r.state, instr.dest, r.value));
+    }
     return D.setReg(errRes.state, instr.dest, errRes.value);
   }
 
@@ -1984,7 +1987,8 @@ const {
   'siteObjId', 'markMayThrow', 'markDefiniteThrow', 'resolveProxyChain',
   'promiseBoxFor', 'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
   'writeHeapCell', 'materializeCustomIterable', 'coerceObjectToPrimitive',
-  'coerceTypedArrayWriteVal', 'getSpreadTail',
+  'coerceTypedArrayWriteVal', 'getSpreadTail', 'accessorClosures',
+  'evalObjectHasKey', 'propLookupForVariant',
 ])));
 
 _reg.register('construct-web', createConstructWeb(_reg.scopedView('construct-web', [

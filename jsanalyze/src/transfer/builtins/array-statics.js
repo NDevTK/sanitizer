@@ -16,10 +16,41 @@ function createArrayStatics(deps, helpers) {
     iteratedElementTypeForValue, collectWebPairEntries, raiseGeneratorThrow, invokeCalleeValue, materializeCustomIterable,
     resolveProxyChain, markMayThrow, isArrayCell, inspectArrayCell, allocArrayFromValues,
     isMapCell, isSetCell, isGeneratorCell, collectSetElements, collectMapEntries,
+    applyConstructValue, writePropCore,
   } = deps;
   const {
     TYPED_ARRAY_BPE, nonCallableKind, allocTypedArrayFromValues,
   } = helpers;
+
+  function isPossibleConstructor(ctx, state, v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      return v.variants.some(x => isPossibleConstructor(ctx, state, x));
+    }
+    if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+        v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST || v.kind === D.V.BOUND_METHOD) {
+      return false;
+    }
+    if (v.kind === D.V.CLOSURE && v.functionId) {
+      const fn = getFunctionById(ctx.module, v.functionId);
+      if (fn && (fn.isArrow || fn.isAsync || fn.isGenerator)) return false;
+      return true;
+    }
+    if (v.kind === D.V.OBJECT && v.objId) {
+      const c = D.overlayGet(state.heap, v.objId);
+      return !!(c && (c.kind === 'Class' || c.kind === 'Proxy' || D.cellMeta(c, 'ctor')));
+    }
+    if (v.kind === D.V.OPAQUE) {
+      if (v.boundCall) return true;
+      if (v.typeName && v.typeName.startsWith('Global') && ctx.typeDB) {
+        const td = dbType(ctx.typeDB, v.typeName);
+        if (td && !td.construct && !td.prototypeName && v.typeName !== 'GlobalAbortSignalCtor') return false;
+        return true;
+      }
+      return !v.typeName || v.typeName === 'Function' || v.typeName === 'Object';
+    }
+    return v.kind === D.V.TOP;
+  }
 
   function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
@@ -213,6 +244,29 @@ function createArrayStatics(deps, helpers) {
           return allocTypedArrayFromValues(
             ctx, state, instr, 'tao', tvBuiltin, TYPED_ARRAY_BPE[tvBuiltin], effectiveArgs, true, loc
           );
+        }
+        // ECMA-262 §23.1.2.3 Array.of(...items): if `this` (`C`) is a constructor
+        // (distinct from `%Array%`), construct `new C(items.length)`, define own
+        // properties `0..len-1`, set `length = len`, and return `A`.
+        const explicitC = instr && instr.explicitThis ? unwrapPromiseValue(instr.explicitThis) : null;
+        if (explicitC && !(explicitC.kind === D.V.OPAQUE && explicitC.typeName === 'GlobalArrayCtor') &&
+            isPossibleConstructor(ctx, state, explicitC)) {
+          return (async () => {
+            const lenVal = D.concrete(effectiveArgs.length, 'number', loc);
+            const cr = await applyConstructValue(ctx, state, instr, explicitC, [lenVal], loc);
+            state = cr.state;
+            if (D.isDefiniteThrow(state)) return { state, value: D.bottom() };
+            const targetA = cr.value;
+            for (let i = 0; i < effectiveArgs.length; i++) {
+              const wr = writePropCore(ctx, state, targetA, String(i), effectiveArgs[i], loc, false, undefined, undefined, true);
+              state = (wr && typeof wr.then === 'function') ? await wr : wr;
+              if (D.isDefiniteThrow(state)) return { state, value: D.bottom() };
+            }
+            const lwr = writePropCore(ctx, state, targetA, 'length', lenVal, loc, false, undefined, undefined, false);
+            state = (lwr && typeof lwr.then === 'function') ? await lwr : lwr;
+            if (D.isDefiniteThrow(state)) return { state, value: D.bottom() };
+            return { state, value: targetA };
+          })();
         }
         const res = allocArrayFromValues(ctx, state, instr, 'ao', effectiveArgs, effectiveArgs.length, loc);
         return { state: res.state, value: res.ref };

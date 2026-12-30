@@ -572,15 +572,34 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       if (m === 'construct') {
         const ctorVal = unwrapPromiseValue(effectiveArgs[0]);
         const arrArg = effectiveArgs[1];
-        const newTargetVal = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+        const hasNewTarget = effectiveArgs.length >= 3;
+        const newTargetVal = hasNewTarget ? unwrapPromiseValue(effectiveArgs[2]) : null;
+        const mayBeCtorVariant = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return false;
+          if (v.kind === D.V.BOUND_METHOD) return false;
+          if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+              v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST) return false;
+          if (v.kind === D.V.OPAQUE && typeof v.typeName === 'string' && v.typeName.startsWith('Global') &&
+              !(v.typeNames && v.typeNames.size > 1) && ctx.typeDB && ctx.typeDB.types) {
+            const td = ctx.typeDB.types[v.typeName];
+            if (td && !td.construct && !td.prototypeName && v.typeName !== 'GlobalAbortSignalCtor') return false;
+          }
+          if (v.kind === D.V.OBJECT && v.objId === 'builtin:Function.prototype') return false;
+          return !!(isCallableValue(ctx, v) ||
+            (v.typeName && v.typeName.startsWith('class:')) ||
+            (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown' || v.typeName === 'Function')) ||
+            (v.kind === D.V.OBJECT && v.objId && (() => { const c = D.overlayGet(state.heap, v.objId); return !!(c && (c.kind === 'Proxy' || c.kind === 'Class' || c.ctorFnId)); })()));
+        };
         const ctorVars = ctorVal ? D.disjunctVariants(ctorVal) : [];
-        const canCtor = ctorVars.some(v => v && (isCallableValue(ctx, v) ||
-          (v.typeName && v.typeName.startsWith('class:')) ||
-          (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown' || v.typeName === 'Function')) ||
-          (v.kind === D.V.OBJECT && v.objId && (() => { const c = D.overlayGet(state.heap, v.objId); return !!(c && (c.kind === 'Proxy' || c.kind === 'Class' || c.ctorFnId)); })())));
-        if (!canCtor || !arrArg) {
+        const canCtor = ctorVars.some(mayBeCtorVariant);
+        const ntVars = hasNewTarget ? (newTargetVal ? D.disjunctVariants(newTargetVal) : []) : null;
+        const canNewTarget = !hasNewTarget || ntVars.some(mayBeCtorVariant);
+        if (!canCtor || !canNewTarget || !arrArg) {
           state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
           return { state, value: D.bottom(), threw: true };
+        }
+        if (hasNewTarget && ntVars.some(v => v && v.kind !== D.V.BOTTOM && !mayBeCtorVariant(v))) {
+          state = markMayThrow(state);
         }
         const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
         state = exp.state;
@@ -847,6 +866,72 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         } else if (pc && keyArg && keyArg.kind === D.V.OPAQUE && keyArg.typeName === 'Symbol' && keyArg.symbolName) {
           if (pc.nonEnumSymbols && pc.nonEnumSymbols.has(keyArg.symbolName)) {
             return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+        // ECMA-262 §17: all standard built-in own properties (methods, `constructor`,
+        // `@@toStringTag`, `@@iterator`, `@@unscopables`, `@@hasInstance`, ...) on
+        // built-in prototypes have `[[Enumerable]]: false` unless explicitly
+        // redefined as enumerable on the prototype's heap cell.
+        if (typeof tv.objId === 'string' && tv.objId.startsWith('builtin:') && tv.objId.endsWith('.prototype')) {
+          const isSymK = !!(keyArg && keyArg.kind === D.V.OPAQUE && keyArg.typeName === 'Symbol');
+          const ks = isSymK
+            ? (keyArg.symbolName || null)
+            : ((keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null &&
+                typeof keyArg.value !== 'object' && typeof keyArg.value !== 'function')
+                ? String(keyArg.value) : null);
+          if (ks && ks !== 'any') {
+            const hasUserEnum = !!(pc && (isSymK
+              ? (((pc.symbols && hasOwn(pc.symbols, ks)) || (pc.symbolGetters && hasOwn(pc.symbolGetters, ks)) || (pc.symbolSetters && hasOwn(pc.symbolSetters, ks))) &&
+                 !(pc.nonEnumSymbols && pc.nonEnumSymbols.has(ks)))
+              : (((pc.fields && hasOwn(pc.fields, ks)) || (pc.getters && hasOwn(pc.getters, ks)) || (pc.setters && hasOwn(pc.setters, ks))) &&
+                 !(pc.nonEnum && pc.nonEnum.has(ks)))));
+            const pcWild = !!(pc && (isSymK
+              ? (D.cellMeta(pc, 'anySymbol') || D.cellMeta(pc, 'opaqueSource'))
+              : (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'computedWrite'))));
+            if (!hasUserEnum && !pcWild) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+          }
+        }
+      }
+      // ECMA-262 §17 / §10.2.9 / §10.2.10: standard own properties on `Global*`
+      // namespaces/constructors and `BOUND_METHOD` / `CLOSURE` (`length`, `name`,
+      // `prototype`) have `[[Enumerable]]: false` unless explicitly redefined.
+      if (tv && ((tv.kind === D.V.OPAQUE && typeof tv.typeName === 'string' && tv.typeName.startsWith('Global')) ||
+                 tv.kind === D.V.BOUND_METHOD || tv.kind === D.V.CLOSURE)) {
+        const isSymK = !!(keyArg && keyArg.kind === D.V.OPAQUE && keyArg.typeName === 'Symbol');
+        const ks = isSymK
+          ? (keyArg.symbolName || null)
+          : ((keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null &&
+              typeof keyArg.value !== 'object' && typeof keyArg.value !== 'function')
+              ? String(keyArg.value) : null);
+        if (ks && ks !== 'any') {
+          let cellId = null;
+          let isStdNonEnum = false;
+          if (tv.kind === D.V.OPAQUE) {
+            const bName = ctx.typeDB ? TDB.builtinNameOf(ctx.typeDB, tv) : null;
+            cellId = bName ? ('dom:global:' + bName) : null;
+            isStdNonEnum = true;
+          } else if (tv.kind === D.V.BOUND_METHOD) {
+            cellId = 'dom:bound:' + (tv.ownerType || '') + ':' + (tv.namespaceName || '') + ':' + (tv.methodName || '');
+            isStdNonEnum = !isSymK && (ks === 'length' || ks === 'name');
+          } else if (tv.kind === D.V.CLOSURE) {
+            cellId = tv.fnCell || null;
+            isStdNonEnum = !isSymK && (ks === 'length' || ks === 'name' || ks === 'prototype');
+          }
+          if (isStdNonEnum) {
+            const tc = (cellId && state && state.heap) ? D.overlayGet(state.heap, cellId) : null;
+            const hasUserEnum = !!(tc && (isSymK
+              ? (((tc.symbols && hasOwn(tc.symbols, ks)) || (tc.symbolGetters && hasOwn(tc.symbolGetters, ks)) || (tc.symbolSetters && hasOwn(tc.symbolSetters, ks))) &&
+                 !(tc.nonEnumSymbols && tc.nonEnumSymbols.has(ks)))
+              : (((tc.fields && hasOwn(tc.fields, ks)) || (tc.getters && hasOwn(tc.getters, ks)) || (tc.setters && hasOwn(tc.setters, ks))) &&
+                 !(tc.nonEnum && tc.nonEnum.has(ks)))));
+            const tcWild = !!(tc && (isSymK
+              ? (D.cellMeta(tc, 'anySymbol') || D.cellMeta(tc, 'opaqueSource'))
+              : (D.cellMeta(tc, 'any') || D.cellMeta(tc, 'widened') || tc.opaqueSource || D.cellMeta(tc, 'opaqueSource') || D.cellMeta(tc, 'computedWrite'))));
+            if (!hasUserEnum && !tcWild) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
           }
         }
       }
