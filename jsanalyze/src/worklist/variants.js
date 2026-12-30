@@ -369,12 +369,25 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (pcChanged && list._pathBuckets) list._pathBuckets = null;
         return { added: pcChanged, variantIdx: i };
       }
+      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
+        const mergedPath = D.widenPaths(existing.path, newState.path);
+        const mergedIds = mergeStateIds(existing.assumptionIds, newState.assumptionIds);
+        const mergedEffects = mergeStateEffects(existing.effects, newState.effects);
+        list[i] = D.deriveState(newState, {
+          _fromBlock: existing._fromBlock,
+          path: mergedPath,
+          assumptionIds: mergedIds,
+          effects: mergedEffects,
+        });
+        if (list._pathBuckets) list._pathBuckets = null;
+        return { added: true, variantIdx: i };
+      }
       const joined = D.widenStates(existing, newState, widenOpts);
       const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
         joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
         joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
       if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, true, getSubDeadCtx())) {
-        const mergedPath = D.widenPaths(existing.path, newState.path);
+        const mergedPath = joined.path;
         const pcChanged = existing.path !== mergedPath &&
           !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
         if (sameCore && !pcChanged && joined.assumptionIds === existing.assumptionIds &&
@@ -752,7 +765,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           // Widening is a no-op on every semantic facet of (liveRegs, heap):
           // retain merged assumptionIds and widened path in place, and only
           // re-enqueue if the path condition itself actually weakened.
-          const mergedPath = D.widenPaths(existing.path, newState.path);
+          const mergedPath = joined.path;
           const pcChanged = existing.path !== mergedPath &&
             !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
           if (sameCore && !pcChanged && joined.assumptionIds === existing.assumptionIds &&
@@ -1070,12 +1083,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     if (!exCoversNewPath) continue;
     if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true, true, inLoopBlock, fwdDeadCtx)) {
-      const seen = new Set(existing.assumptionIds);
-      const mergedIds = existing.assumptionIds.slice();
-      let idsChanged = false;
-      for (const id of newState.assumptionIds) {
-        if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
-      }
+      const mergedIds = mergeStateIds(existing.assumptionIds, newState.assumptionIds);
+      const idsChanged = mergedIds !== existing.assumptionIds;
       const deadMerge = keepDeadRegs
         ? D.mergeDeadRegs(existing, newState, liveRegs, keepDeadRegs)
         : { regs: existing.regs, changed: false };
@@ -1084,7 +1093,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       if (idsChanged || deadMerge.changed || fromCleared) {
         list[i] = D.deriveState(existing, {
           regs: deadMerge.regs,
-          assumptionIds: Object.freeze(mergedIds),
+          assumptionIds: mergedIds,
           _fromBlock: nextFrom,
           _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
         });
@@ -1189,12 +1198,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const mergedPath = D.joinPaths(existing.path, newState.path);
       const pcChanged = existing.path !== mergedPath &&
         !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-      const seen = new Set(existing.assumptionIds);
-      const mergedIds = existing.assumptionIds.slice();
-      let idsChanged = false;
-      for (const id of newState.assumptionIds) {
-        if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
-      }
+      const mergedIds = mergeStateIds(existing.assumptionIds, newState.assumptionIds);
+      const idsChanged = mergedIds !== existing.assumptionIds;
       const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
       const fromCleared = existing._fromBlock != null && nextFrom === null;
       if (pcChanged || idsChanged || merged.changed || merged.deadChanged || fromCleared) {
@@ -1206,7 +1211,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           mutationEpoch: merged.mutationEpoch,
           dynIdx: merged.dynIdx,
           denseRel: merged.denseRel,
-          assumptionIds: Object.freeze(mergedIds),
+          assumptionIds: mergedIds,
           _fromBlock: nextFrom,
           _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
         });
@@ -1238,11 +1243,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             if (!cm) continue;
             const cPath = D.joinPaths(peer.path, cur.path);
             if (cPath !== peer.path && list._pathBuckets) list._pathBuckets = null;
-            const cSeen = new Set(peer.assumptionIds);
-            const cIds = peer.assumptionIds.slice();
-            for (const id of cur.assumptionIds) {
-              if (!cSeen.has(id)) { cSeen.add(id); cIds.push(id); }
-            }
+            const cIds = mergeStateIds(peer.assumptionIds, cur.assumptionIds);
             const cFrom = peer._fromBlock === cur._fromBlock ? peer._fromBlock : null;
             list[j] = D.deriveState(peer, {
               regs: cm.regs,
@@ -1252,7 +1253,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
               mutationEpoch: cm.mutationEpoch,
               dynIdx: cm.dynIdx,
               denseRel: cm.denseRel,
-              assumptionIds: Object.freeze(cIds),
+              assumptionIds: cIds,
               _fromBlock: cFrom,
               _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
             });

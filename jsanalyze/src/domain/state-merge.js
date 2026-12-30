@@ -1644,20 +1644,49 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     return true;
   };
-  const isUntaintedPendingBuiltinErrOrBot = (v) => {
+  const isBuiltinErrTypeName = (tn) =>
+    tn === 'TypeError' || tn === 'RangeError' || tn === 'ReferenceError' ||
+    tn === 'SyntaxError' || tn === 'URIError' || tn === 'Error';
+  const isUntaintedPendingBuiltinErrOrBot = (v, heap) => {
     if (!v || v.kind === V.BOTTOM) return true;
     const vs = v.kind === V.DISJUNCT && Array.isArray(v.variants) ? v.variants : [v];
     for (let i = 0; i < vs.length; i++) {
       const u = vs[i];
       if (!u || u.kind === V.BOTTOM) continue;
-      if (u.kind !== V.OPAQUE || u.formula || u.domCell || u.entityId || u.globalName || u.boundCall) return false;
+      if (u.formula || u.domCell || u.entityId || u.globalName || u.boundCall) return false;
       if (u.labels && u.labels.size > 0) return false;
       if (u.sanitizedFor && u.sanitizedFor.size > 0) return false;
-      const tn = u.typeName;
-      if (tn !== 'TypeError' && tn !== 'RangeError' && tn !== 'ReferenceError' &&
-          tn !== 'SyntaxError' && tn !== 'URIError' && tn !== 'Error') {
-        return false;
+      if (u.kind === V.OPAQUE) {
+        if (u.typeName) {
+          if (!isBuiltinErrTypeName(u.typeName)) return false;
+        } else if (u.typeNames && u.typeNames.size > 0) {
+          for (const tn of u.typeNames) {
+            if (!isBuiltinErrTypeName(tn)) return false;
+          }
+        } else {
+          return false;
+        }
+        continue;
       }
+      if (u.kind === V.OBJECT && u.objId && heap) {
+        const c = overlayGetRaw(heap, u.objId);
+        if (!c || c.kind !== 'Error' || c.isDomCell ||
+            (c.getters && Object.keys(c.getters).length > 0) ||
+            (c.setters && Object.keys(c.setters).length > 0) ||
+            cellMeta(c, 'opaqueSource') || cellMeta(c, 'any') || cellMeta(c, 'computedWrite')) {
+          return false;
+        }
+        if (c.fields) {
+          for (const fk in c.fields) {
+            const fv = c.fields[fk];
+            if (fv && ((fv.labels && fv.labels.size > 0) || fv.formula || fv.kind === V.OBJECT || fv.kind === V.CLOSURE)) {
+              return false;
+            }
+          }
+        }
+        continue;
+      }
+      return false;
     }
     return true;
   };
@@ -1666,7 +1695,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
     const pb = inThrows.pending || bottom();
     if (pa !== pb && !valueEquivalentForMerge(pa, pb)) {
       if (!exThrows.definite && !inThrows.definite &&
-          isUntaintedPendingBuiltinErrOrBot(pa) && isUntaintedPendingBuiltinErrOrBot(pb)) {
+          isUntaintedPendingBuiltinErrOrBot(pa, existing.heap) &&
+          isUntaintedPendingBuiltinErrOrBot(pb, incoming.heap)) {
         diffPending = true;
       } else if (!recordMetaDiff(true, pa, pb)) {
         return reject('throwsPending', diffReg ? diffReg.key : null, pa, pb);
@@ -1736,7 +1766,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
       labelsEqual(diffReg.va, diffReg.vb) &&
       sanitizedForEqual(diffReg.va && diffReg.va.sanitizedFor, diffReg.vb && diffReg.vb.sanitizedFor) &&
       (leq(diffReg.va, diffReg.vb) || leq(diffReg.vb, diffReg.va)));
-    if (!allowSingleReadObj && !allowSamePathSubObj && hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb) &&
+    const allowSameRecencyBase = !!(samePath && inLoopBlock &&
+      diffReg.va && diffReg.vb &&
+      diffReg.va.kind === V.OBJECT && diffReg.vb.kind === V.OBJECT &&
+      diffReg.va.objId && diffReg.vb.objId &&
+      diffReg.va.typeName === diffReg.vb.typeName &&
+      labelsEqual(diffReg.va, diffReg.vb) &&
+      sanitizedForEqual(diffReg.va.sanitizedFor, diffReg.vb.sanitizedFor) &&
+      (diffReg.va.objId.endsWith('#r') ? diffReg.va.objId.slice(0, -2) : diffReg.va.objId) ===
+      (diffReg.vb.objId.endsWith('#r') ? diffReg.vb.objId.slice(0, -2) : diffReg.vb.objId));
+    if (!allowSingleReadObj && !allowSamePathSubObj && !allowSameRecencyBase &&
+        hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb) &&
         !homogeneousPlainObjMergeable(diffReg.key, diffReg.va, diffReg.vb, true)) {
       return reject('regObjectRef', diffReg.key, diffReg.va, diffReg.vb);
     }

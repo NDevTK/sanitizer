@@ -1157,20 +1157,21 @@ const tests = [
     },
   },
   {
-    name: 'interproc fresh-before-read allocations via deadGcObjIds: cache hits across proven-dead temporaries, sound live rejection, and zero speculative deadGcDiff on live escaping objects',
+    name: 'interproc fresh-before-read allocations via deadGcObjIds and freshRecencyJoinDelta: cache hits across dead/live cells with sound taint preservation',
     fn: async () => {
-      // Part 1: Once an escaping site has been observed dead-garbage (n=1), its
-      // dead-GC summary omits the cell from readSnap and hits across distinct
-      // dead cells (n=2, even after mutating the dead cell before dropping it!)
+      // Part 1: Non-MRAB constructor allocation (`new Box(...)`): once observed
+      // dead-garbage (n=1), its dead-GC summary omits the cell from readSnap and
+      // hits across distinct dead cells (n=2, even after mutating the dead cell)
       // while soundly rejecting via deadGcDiff when live (n=4).
       const t = await analyze(`
         (function() {
           window.savedBox = null;
           window.otherRef = null;
+          function Box(val) { this.val = val; }
           var svc = {
             prefix: "p:",
             makeAndSave: function makeAndSave(v) {
-              var tmp = { val: this.prefix + v };
+              var tmp = new Box(this.prefix + v);
               if (Math.random() > 0.5) tmp.extra = 1;
               var k = Math.random() > 0.5 ? "val" : "val";
               var rv = tmp[k];
@@ -1185,16 +1186,12 @@ const tests = [
           function run(n) {
             var v = (n === 3) ? location.hash : "safe";
             if (n === 1) {
-              // Drop Call 0's tmp -> dead garbage; Call 1 caches proven-dead summary.
               clearBox(false);
             }
             if (n === 2) {
-              // Mutate Call 1's tmp before dropping it so pre-cell differs ->
-              // must still HIT Call 1's deadGcObjIds summary without readSnap miss!
               clearBox(true);
             }
             if (n === 4) {
-              // Keep Call 3's tainted tmp LIVE in window.otherRef!
               window.otherRef = window.savedBox;
               window.savedBox = null;
             }
@@ -1210,8 +1207,50 @@ const tests = [
         'n=2 #safe must stay clean while n=4 must reject deadGc cache hit and preserve tainted window.otherRef.val at #vuln, got ' + t.taintFlows.length);
       const mSpot = t.stats.hotspots.find(h => h.name === 'makeAndSave');
       assert(mSpot && mSpot.summaryHits >= 1 && mSpot.missReasons && mSpot.missReasons.deadGcDiff >= 1,
-        'makeAndSave must hit proven-dead summary on n=2 across mutated dead cell and reject via deadGcDiff on live n=4, got ' +
+        'makeAndSave (constructor) must hit proven-dead summary on n=2 across mutated dead cell and reject via deadGcDiff on live n=4, got ' +
         JSON.stringify(mSpot && { hits: mSpot.summaryHits, miss: mSpot.summaryMisses, mr: mSpot.missReasons, hk: mSpot.hitKinds, hcd: mSpot.sampleHeapCellDiff }));
+
+      // Part 1b: MRAB-eligible plain literal allocation (`{ val: ... }`) promotes
+      // Call #1 via buildFreshRecencyJoinDelta so n=1, n=2, and n=4 all hit in O(1)
+      // (weak-joining into live n=3's tainted cell on n=4 while keeping n=2 clean).
+      const tFresh = await analyze(`
+        (function() {
+          window.savedBox = null;
+          window.otherRef = null;
+          var svc = {
+            prefix: "p:",
+            makeAndSaveLit: function makeAndSaveLit(v) {
+              var tmp = { val: this.prefix + v };
+              if (Math.random() > 0.5) tmp.extra = 1;
+              var k = Math.random() > 0.5 ? "val" : "val";
+              var rv = tmp[k];
+              window.savedBox = tmp;
+              return rv;
+            },
+          };
+          function clearBox(mutate) {
+            if (mutate) window.savedBox.extra = 999;
+            window.savedBox = null;
+          }
+          function run(n) {
+            var v = (n === 3) ? location.hash : "safe";
+            if (n === 1) clearBox(false);
+            if (n === 2) clearBox(true);
+            if (n === 4) { window.otherRef = window.savedBox; window.savedBox = null; }
+            var r = svc.makeAndSaveLit(v);
+            if (n === 2) document.getElementById("safe").innerHTML = r;
+            if (n === 4) document.getElementById("vuln").innerHTML = window.otherRef.val;
+          }
+          [0, 1, 2, 3, 4].forEach(run);
+        })();
+      `, { typeDB: TDB, profile: true });
+      assertEqual(tFresh.partial, false, 'freshRecencyJoinDelta literal test must converge');
+      assertEqual(tFresh.taintFlows.length, 1,
+        'freshRecencyJoinDelta must keep n=2 #safe clean and preserve tainted window.otherRef.val on n=4 #vuln, got ' + tFresh.taintFlows.length);
+      const litSpot = tFresh.stats.hotspots.find(h => h.name === 'makeAndSaveLit');
+      assert(litSpot && litSpot.summaryHits >= 3 && !(litSpot.missReasons && litSpot.missReasons.deadGcDiff),
+        'makeAndSaveLit must reuse Call #1 freshRecencyJoinDelta across n=1, n=2, and n=4 with 0 deadGcDiff, got ' +
+        JSON.stringify(litSpot && { hits: litSpot.summaryHits, miss: litSpot.summaryMisses, mr: litSpot.missReasons, hk: litSpot.hitKinds }));
 
       // Part 2: Escaping live allocations (like VNodes/Fibers kept live in
       // caller state) must NOT speculatively attach deadGcObjIds on Call #1;

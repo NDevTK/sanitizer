@@ -2032,6 +2032,14 @@ class WorklistSession {
     let exactLatchShrinkSpec = null;
     if (!isBackEdge && widenAllowed && pureBackEdgeLatches.has(blockId)) {
       const hdrBid = pureBackEdgeLatches.get(blockId);
+      const skipRedundantPureLatch = !!(target && Array.isArray(target.preds) && target.preds.length === 1 && (
+        (pureBackEdgeLatches.get(target.preds[0]) === hdrBid &&
+          (!target.terminator || target.terminator.op !== OP.BRANCH)) ||
+        (target.terminator && target.terminator.op === OP.JUMP &&
+          pureBackEdgeLatches.get(target.terminator.target) === hdrBid &&
+          (!Array.isArray(target.instructions) || target.instructions.every(ins => !ins || ins.op === OP.PHI)))
+      ));
+      if (!skipRedundantPureLatch) {
       const hdrBlk = cfg.blocks.get(hdrBid);
       let hdrIsExactNow = false;
       let hdrIdxReg = null;
@@ -2169,6 +2177,7 @@ class WorklistSession {
         } else if (hdrShrinkLock && hdrShrinkLen !== null && !exactShrinkSpec) {
           exactLatchShrinkSpec = { cand: hdrShrinkLock, len: hdrShrinkLen };
         }
+      }
       }
     } else if (!isBackEdge && widenAllowed && straightLineLatchTails && straightLineLatchTails.has(blockId)) {
       const tailSpec = straightLineLatchTails.get(blockId);

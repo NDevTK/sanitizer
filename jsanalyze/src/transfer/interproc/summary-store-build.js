@@ -433,6 +433,7 @@ function buildExitSplitSummaries(args, opts) {
 function buildFpSnapshotsAndPatches(opts) {
   const {
     ctx,
+    calleeFn,
     rawPreCallHeap,
     rawExitHeap,
     rawThrownHeap,
@@ -463,6 +464,7 @@ function buildFpSnapshotsAndPatches(opts) {
   let freshDeadGcKeys = null;
 
   const rlFreshAllocs = calleeReadLog && calleeReadLog._freshAllocs;
+  const rlFreshMrabAllocs = calleeReadLog && calleeReadLog._freshMrabAllocs;
   const calleeDeadGcSet = (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0)
     ? new Set(calleeDeadGcObjIds)
     : null;
@@ -792,6 +794,70 @@ function buildFpSnapshotsAndPatches(opts) {
       if (ok) {
         if (!recencyJoinChecks) recencyJoinChecks = [];
         recencyJoinChecks.push(rk, recInfo.allocFnId || null);
+        if (wDelta) {
+          if (writtenPatch) writtenPatch.delete(rk);
+          if (!writtenFieldPatch) writtenFieldPatch = new Map();
+          writtenFieldPatch.set(rk, wDelta);
+        }
+        if (tDelta) {
+          if (thrownPatch) thrownPatch.delete(rk);
+          if (!thrownFieldPatch) thrownFieldPatch = new Map();
+          thrownFieldPatch.set(rk, tDelta);
+        }
+        if (sbDeltas) {
+          for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+            const { sb, delta } = sbDeltas[si2];
+            sb.writtenPatch.delete(rk);
+            if (!sb.writtenFieldPatch) sb.writtenFieldPatch = new Map();
+            sb.writtenFieldPatch.set(rk, delta);
+          }
+        }
+        continue;
+      }
+    }
+    if (rc === undefined && calleeFn && !calleeFn.isGenerator &&
+        rlFreshMrabAllocs && rlFreshMrabAllocs.get(rk) === calleeFn.id &&
+        isEligibleFreshKey(rk) &&
+        !(calleeReadLog && calleeReadLog._fullScan) &&
+        D.overlayGetRaw(rawPreCallHeap, rk + '#r') === undefined &&
+        !(ctx && ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(rk + '#r')) &&
+        !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+      let ok = true;
+      let wDelta = null;
+      let tDelta = null;
+      let sbDeltas = null;
+      const isPlainMrabCell = (c) => !!(c && !c.isSummary &&
+        (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' || c.kind === 'ClosureCell'));
+      const normalTouched = !!(writtenPatch && writtenPatch.has(rk));
+      if (normalTouched) {
+        const wCell = writtenPatch.get(rk);
+        if (!isPlainMrabCell(wCell)) ok = false;
+        else wDelta = D.buildFreshRecencyJoinDelta(wCell);
+        if (!wDelta) ok = false;
+      }
+      const thrownTouched = !!(thrownPatch && thrownPatch.has(rk));
+      if (ok && thrownTouched) {
+        const tCell = thrownPatch.get(rk);
+        if (!isPlainMrabCell(tCell)) ok = false;
+        else tDelta = D.buildFreshRecencyJoinDelta(tCell);
+        if (!tDelta) ok = false;
+      }
+      if (ok && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1) { ok = false; break; }
+          if (sb.writtenPatch && sb.writtenPatch.has(rk)) {
+            const sCell = sb.writtenPatch.get(rk);
+            const sd = isPlainMrabCell(sCell) ? D.buildFreshRecencyJoinDelta(sCell) : null;
+            if (!sd) { ok = false; break; }
+            if (!sbDeltas) sbDeltas = [];
+            sbDeltas.push({ sb, delta: sd });
+          }
+        }
+      }
+      if (ok && (wDelta || tDelta || sbDeltas)) {
+        if (!recencyJoinChecks) recencyJoinChecks = [];
+        recencyJoinChecks.push('\x02' + rk, calleeFn.id);
         if (wDelta) {
           if (writtenPatch) writtenPatch.delete(rk);
           if (!writtenFieldPatch) writtenFieldPatch = new Map();

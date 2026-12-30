@@ -1364,6 +1364,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
   let dupPrimOpqSameMask = false;
   let untypedOpqTaintMask = 0;
   let plainTypedOpqTaintMask = 0;
+  let otherTypedOpqTaintMask = 0;
+  let multiTypeNamesOpqTaintMask = 0;
   let notArrayUntypedTaintMask = 0;
   let arrayOpqTaintMask = 0;
   for (let i = 0; i < unique.length; i++) {
@@ -1404,7 +1406,10 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         }
       } else if (!tn) {
         if (u.typeNames && u.typeNames.size > 0) {
-          if (!u.strPattern && !u.symbolName) plainTypedOpqTaintMask |= tBit;
+          if (!u.strPattern && !u.symbolName) {
+            plainTypedOpqTaintMask |= tBit;
+            multiTypeNamesOpqTaintMask |= tBit;
+          }
         } else if (u.notArray === true) {
           notArrayUntypedTaintMask |= tBit;
         } else if (!u.strPattern && !u.symbolName) {
@@ -1419,10 +1424,12 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         if (!u.strPattern && !u.symbolName) {
           plainTypedOpqTaintMask |= tBit;
         }
+      } else if (!u.strPattern && !u.symbolName) {
+        otherTypedOpqTaintMask |= tBit;
       }
     }
   }
-  const hasPureOpaque = (primOpqUntaintedMask | primOpqTaintedMask | untypedOpqTaintMask | arrayOpqTaintMask | plainTypedOpqTaintMask) !== 0;
+  const hasPureOpaque = (primOpqUntaintedMask | primOpqTaintedMask | untypedOpqTaintMask | arrayOpqTaintMask | plainTypedOpqTaintMask | otherTypedOpqTaintMask) !== 0;
   const hasPatAndPlainStr = (patStrTaintMask & plainStrTaintMask) !== 0;
   const hasPatAndUntyped = (patStrTaintMask & untypedOpqTaintMask) !== 0;
   const hasPatSubsumer = hasPatAndPlainStr || hasPatAndUntyped;
@@ -1440,6 +1447,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     ((primOpqUntaintedMask & concUntaintedMask) !== 0) ||
     ((primOpqTaintedMask & concTaintedMask) !== 0) ||
     ((untypedOpqTaintMask & plainTypedOpqTaintMask) !== 0) ||
+    ((multiTypeNamesOpqTaintMask & (plainTypedOpqTaintMask | otherTypedOpqTaintMask)) !== 0) ||
     ((untypedOpqTaintMask & 1) !== 0 && primOpqUntaintedMask !== 0) ||
     ((untypedOpqTaintMask & 2) !== 0 && primOpqTaintedMask !== 0);
   if (needSubsumption) {
@@ -1465,7 +1473,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
               plainStrIdx.push(i);
             }
           }
-          if (pureOpaqueIdx && !u.strPattern && !u.symbolName && isPlainJsTypeNames(u.typeNames)) {
+          if (pureOpaqueIdx && !u.strPattern && !u.symbolName &&
+              (isPlainJsTypeNames(u.typeNames) || multiTypeNamesOpqTaintMask !== 0)) {
             pureOpaqueIdx.push(i);
           }
         } else if (notArrayUntypedIdx && isPureNotArrayUntypedOpaque(u)) {
@@ -1593,15 +1602,37 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         const i = pureOpaqueIdx[oi];
         if (dropped[i]) continue;
         const v = unique[i];
+        const hasVTypes = !!(v.typeName || (v.typeNames && v.typeNames.size > 0));
+        if (!hasVTypes) continue;
         const isPlainTyped = v.typeName
           ? PLAIN_JS_OPAQUE_TYPES.has(v.typeName)
-          : !!(v.typeNames && v.typeNames.size > 0);
-        if (!isPlainTyped) continue;
+          : isPlainJsTypeNames(v.typeNames);
         for (let oj = 0; oj < pureOpaqueIdx.length; oj++) {
           const j = pureOpaqueIdx[oj];
           if (j === i || dropped[j]) continue;
           const u = unique[j];
-          if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
+          const uUntyped = !u.typeName && !(u.typeNames && u.typeNames.size > 0);
+          let uCoversTypes = false;
+          let sameTypeSet = false;
+          if (uUntyped) {
+            uCoversTypes = isPlainTyped;
+          } else if (u.typeNames && u.typeNames.size > 0) {
+            if (v.typeName) {
+              uCoversTypes = u.typeNames.has(v.typeName);
+            } else if (v.typeNames && v.typeNames.size > 0 && v.typeNames.size <= u.typeNames.size) {
+              uCoversTypes = true;
+              for (const tn of v.typeNames) {
+                if (!u.typeNames.has(tn)) { uCoversTypes = false; break; }
+              }
+              if (uCoversTypes && v.typeNames.size === u.typeNames.size) sameTypeSet = true;
+            }
+          }
+          if (!uCoversTypes) continue;
+          if (sameTypeSet && j > i && sanitizedForEqual(u.sanitizedFor, v.sanitizedFor) &&
+              !!u.jsonDecoded === !!v.jsonDecoded && !!u.jsonOrProto === !!v.jsonOrProto &&
+              !!u.noStringProto === !!v.noStringProto) {
+            continue;
+          }
           if (sameLabelsAndSubsumedSan(u, v, db) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
               SEMANTIC_FACETS.jsonOrProto.leq(v, u) &&

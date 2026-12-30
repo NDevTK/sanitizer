@@ -468,7 +468,9 @@ function createCells(deps) {
       D.overlayGet(state.heap, objId);
     } else if (canStrong && targetObjId === objId &&
         !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
-      D.noteFreshAllocBeforeRead(state.heap, objId);
+      const mrabFnId = (ctx && ctx.frame && ctx.frame.recencyPreHeap && ctx.step && ctx.step.currentFnId)
+        ? ctx.step.currentFnId : null;
+      D.noteFreshAllocBeforeRead(state.heap, objId, mrabFnId);
     }
     const nextState = canStrong
       ? replaceHeapCell(state, targetObjId, cell, false)

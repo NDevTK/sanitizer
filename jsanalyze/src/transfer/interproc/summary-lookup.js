@@ -227,7 +227,9 @@ function lookupCallSummary(args) {
         const cs = state && state.callStack;
         const leaked = ctx.alloc && ctx.alloc.leakedRecencyIds;
         for (let ri = 0; ri < e.recencyJoinChecks.length; ri += 2) {
-          const bid = e.recencyJoinChecks[ri];
+          const rawBid = e.recencyJoinChecks[ri];
+          const isFreshOk = typeof rawBid === 'string' && rawBid.charCodeAt(0) === 2;
+          const bid = isFreshOk ? rawBid.slice(1) : rawBid;
           const allocFnId = e.recencyJoinChecks[ri + 1];
           if (allocFnId && cs && cs.length > 0) {
             for (let ci = 0; ci < cs.length; ci++) {
@@ -241,7 +243,7 @@ function lookupCallSummary(args) {
             }
           }
           const rid = bid + '#r';
-          if (D.overlayGetRaw(rawPreCallHeap, bid) === undefined ||
+          if ((!isFreshOk && D.overlayGetRaw(rawPreCallHeap, bid) === undefined) ||
               D.overlayGetRaw(rawPreCallHeap, rid) !== undefined ||
               (leaked && leaked.has(rid))) {
             if (trackMiss) {
@@ -1743,7 +1745,9 @@ function lookupCallSummary(args) {
           return acc;
         };
         for (let ri = 0; ri < calleeResult.recencyJoinChecks.length; ri += 2) {
-          const oid = calleeResult.recencyJoinChecks[ri];
+          const rawOid = calleeResult.recencyJoinChecks[ri];
+          const isFreshOk = typeof rawOid === 'string' && rawOid.charCodeAt(0) === 2;
+          const oid = isFreshOk ? rawOid.slice(1) : rawOid;
           const allocFnId = calleeResult.recencyJoinChecks[ri + 1];
           const sc = collectRecSummary(oid);
           const parentAlreadyRead = !!(
@@ -1751,7 +1755,7 @@ function lookupCallSummary(args) {
             (parentReadLog._fields && parentReadLog._fields.has(oid))
           );
           parentReadLog.add(oid);
-          if (parentAlreadyRead || !sc) {
+          if (parentAlreadyRead || !sc || (isFreshOk && D.overlayGetRaw(rawPreCallHeap, oid) === undefined)) {
             if (parentReadLog._full) parentReadLog._full.add(oid);
           } else {
             if (!parentReadLog._recencyJoinWrites) parentReadLog._recencyJoinWrites = new Map();

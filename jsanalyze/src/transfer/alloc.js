@@ -1586,7 +1586,12 @@ function createAlloc(deps) {
       }
     } else if (canStrongOverwrite && targetObjId === objId &&
         !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
-      D.noteFreshAllocBeforeRead(state.heap, objId);
+      const mrabFnId = (!skipTransientRecency &&
+        (instr.kind === 'Object' || instr.kind === 'object' ||
+         instr.kind === 'Array' || instr.kind === 'ClosureCell') &&
+        ctx && ctx.frame && ctx.frame.recencyPreHeap && ctx.step && ctx.step.currentFnId)
+        ? ctx.step.currentFnId : null;
+      D.noteFreshAllocBeforeRead(state.heap, objId, mrabFnId);
     }
     const finalCell = canStrongOverwrite
       ? cell

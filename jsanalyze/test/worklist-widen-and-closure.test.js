@@ -781,6 +781,46 @@ const tests = [
         'reachable seenColon branch must report 1 flow while unreachable s.length > 0 after loop must report 0');
     },
   },
+  {
+    name: 'disjunct absorbs typeNames subsets and loop variants merge untainted pending builtin Error throws cleanly',
+    fn: async () => {
+      const D = require('../src/domain.js');
+      const errMulti = Object.freeze(Object.assign({}, D.opaque([], null, null), {
+        typeName: null,
+        typeNames: D.freezeSet(['Error', 'SyntaxError']),
+      }));
+      const errSub = D.opaque([], 'SyntaxError', null);
+      const d = D.disjunct([errMulti, errSub]);
+      assertEqual(d.kind, D.V.OPAQUE, 'Disj(O:TN[Error,SyntaxError], O:SyntaxError) must simplify to a single OPAQUE');
+      assert(d.typeNames && d.typeNames.has('Error') && d.typeNames.has('SyntaxError') && d.typeNames.size === 2,
+        'simplified OPAQUE must retain {Error, SyntaxError}');
+
+      const code = `
+        function scan(src) {
+          let acc = '';
+          let i = 0;
+          while (i < src.length) {
+            if (src[i] === '!') {
+              if (Math.random() > 0.5) throw new Error('bad');
+              acc += '!';
+            } else if (src[i] === '?') {
+              try { JSON.parse(src); } catch (e) {}
+              acc += '?';
+            } else {
+              acc += src[i];
+            }
+            i++;
+          }
+          return acc;
+        }
+        document.getElementById('out').innerHTML = scan(location.hash);
+        document.getElementById('clean').innerHTML = scan('ok');
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(trace.partial, false, 'pending-Error loop must converge cleanly');
+      assertEqual(trace.taintFlows.length, 1, 'only scan(location.hash) must flow; scan("ok") stays clean');
+    },
+  },
 ];
 
 module.exports = { tests };

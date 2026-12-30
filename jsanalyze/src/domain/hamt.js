@@ -1389,6 +1389,7 @@ function createReadLog() {
   rl._arrPushWrites = null;
   rl._recencyJoinWrites = null;
   rl._freshAllocs = null;
+  rl._freshMrabAllocs = null;
   return rl;
 }
 
@@ -1487,12 +1488,16 @@ function noteFieldWritePoison(overlay, objId, fieldKey, keepRecencyJoin) {
   rl._fieldWritePoison.add(typeof fieldKey === 'string' ? (objId + '\x00' + fieldKey) : objId);
 }
 
-function noteFreshAllocBeforeRead(overlay, key) {
+function noteFreshAllocBeforeRead(overlay, key, mrabAllocFnId) {
   if (!overlay || overlay._readLog === undefined || !key) return;
   const rl = overlay._readLog;
   if (rl.has(key)) return;
   if (!rl._freshAllocs) rl._freshAllocs = new Set();
   rl._freshAllocs.add(key);
+  if (mrabAllocFnId) {
+    if (!rl._freshMrabAllocs) rl._freshMrabAllocs = new Map();
+    if (!rl._freshMrabAllocs.has(key)) rl._freshMrabAllocs.set(key, mrabAllocFnId);
+  }
 }
 
 function overlayMarkFullRead(overlay, key) {

@@ -2754,12 +2754,24 @@ function buildRecencyJoinDelta(preCell, postCell, recInfo, typeDB) {
   });
 }
 
+function buildFreshRecencyJoinDelta(freshCell) {
+  if (!freshCell || freshCell.isSummary) return null;
+  const summaryCell = Object.freeze(Object.assign({}, freshCell, { isSummary: true }));
+  return Object.freeze({
+    isRecencyJoinDelta: true,
+    freshCell,
+    summaryCell,
+    entries: Object.freeze([]),
+    keys: Object.freeze([]),
+  });
+}
+
 function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
   if (!delta) return curCell;
   if (delta.isRecencyJoinDelta && delta.summaryCell) {
     return curCell
       ? joinObject(curCell, delta.summaryCell, null, null, { typeDB }, join)
-      : delta.summaryCell;
+      : (delta.freshCell || delta.summaryCell);
   }
   if (!delta.entries || delta.entries.length === 0) return curCell;
   if (delta.isUwDelta) return applyUwDeltaToCell(curCell, delta, typeDB);
@@ -2845,7 +2857,7 @@ function applyThrownFieldDeltaPatch(curCell, delta, typeDB) {
   if (delta.isRecencyJoinDelta && delta.summaryCell) {
     const nextCell = curCell
       ? joinObject(curCell, delta.summaryCell, null, null, { typeDB }, join)
-      : delta.summaryCell;
+      : (delta.freshCell || delta.summaryCell);
     return { cell: nextCell, weakened: nextCell !== curCell };
   }
   if (!delta.entries || delta.entries.length === 0) {
@@ -2943,6 +2955,7 @@ module.exports = {
   buildUwWriteDelta,
   buildArrPushDelta,
   buildRecencyJoinDelta,
+  buildFreshRecencyJoinDelta,
   applyCellFieldDeltaPatch,
   applyThrownFieldDeltaPatch,
 };

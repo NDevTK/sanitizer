@@ -618,7 +618,9 @@ function preHeapMatchesHeadReads(preHeap, headEntry, ctx, pCallStack) {
   if (headEntry.recencyJoinChecks && headEntry.recencyJoinChecks.length > 0) {
     const leaked = ctx && ctx.alloc && ctx.alloc.leakedRecencyIds;
     for (let i = 0; i < headEntry.recencyJoinChecks.length; i += 2) {
-      const bid = headEntry.recencyJoinChecks[i];
+      const rawBid = headEntry.recencyJoinChecks[i];
+      const isFreshOk = typeof rawBid === 'string' && rawBid.charCodeAt(0) === 2;
+      const bid = isFreshOk ? rawBid.slice(1) : rawBid;
       const allocFnId = headEntry.recencyJoinChecks[i + 1];
       if (allocFnId && pCallStack && pCallStack.length > 0) {
         for (let ci = 0; ci < pCallStack.length; ci++) {
@@ -629,7 +631,7 @@ function preHeapMatchesHeadReads(preHeap, headEntry, ctx, pCallStack) {
         }
       }
       const rid = bid + '#r';
-      if (!preHeap || D.overlayGetRaw(preHeap, bid) === undefined ||
+      if (!preHeap || (!isFreshOk && D.overlayGetRaw(preHeap, bid) === undefined) ||
           D.overlayGetRaw(preHeap, rid) !== undefined ||
           (leaked && leaked.has(rid))) {
         return false;
@@ -1016,6 +1018,7 @@ function storeCallSummary(args) {
       if (canFpCache) {
         const fpRes = buildFpSnapshotsAndPatches({
           ctx,
+          calleeFn,
           rawPreCallHeap,
           rawExitHeap,
           rawThrownHeap,
@@ -1897,7 +1900,8 @@ function storeCallSummary(args) {
             }
             if (cacheEntry.recencyJoinChecks) {
               for (let ri = 0; ri < cacheEntry.recencyJoinChecks.length; ri += 2) {
-                addExtraId(cacheEntry.recencyJoinChecks[ri]);
+                const rawBid = cacheEntry.recencyJoinChecks[ri];
+                addExtraId(typeof rawBid === 'string' && rawBid.charCodeAt(0) === 2 ? rawBid.slice(1) : rawBid);
               }
             }
             if (freshWriteKeys) {

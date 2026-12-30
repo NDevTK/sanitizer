@@ -511,6 +511,7 @@ function foldReadLogWithMap(rl, foldMap, rewriter, liveRids, recJoinAccepted, ke
       if (rl._fields) rl._fields.delete(rid);
       if (rl._auxMeta) rl._auxMeta.delete(rid);
       if (rl._freshAllocs) rl._freshAllocs.delete(rid);
+      if (rl._freshMrabAllocs) rl._freshMrabAllocs.delete(rid);
       if (rl._arrPushWrites) rl._arrPushWrites.delete(rid);
       if (rl._recencyJoinWrites) rl._recencyJoinWrites.delete(rid);
     }

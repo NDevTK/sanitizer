@@ -183,6 +183,7 @@ module.exports = {
   buildUwWriteDelta: heapMod.buildUwWriteDelta,
   buildArrPushDelta: heapMod.buildArrPushDelta,
   buildRecencyJoinDelta: heapMod.buildRecencyJoinDelta,
+  buildFreshRecencyJoinDelta: heapMod.buildFreshRecencyJoinDelta,
   applyCellFieldDeltaPatch: heapMod.applyCellFieldDeltaPatch,
   applyThrownFieldDeltaPatch: heapMod.applyThrownFieldDeltaPatch,
   OBJECT_PROTO_KEYS: heapMod.OBJECT_PROTO_KEYS,
