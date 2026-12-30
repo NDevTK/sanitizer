@@ -1657,8 +1657,12 @@ function createAlloc(deps) {
           if (declFnId) {
             if (declFnId === ctx.step.currentFnId) {
               envCellId = currentEnvCellId(state, declFnId, ctx);
-            } else if (ctx.frame.envCells && ctx.frame.envCells[declFnId]) {
-              envCellId = ctx.frame.envCells[declFnId];
+            } else {
+              if (!ctx.frame.usedEnvCellFns) ctx.frame.usedEnvCellFns = new Set();
+              ctx.frame.usedEnvCellFns.add(declFnId);
+              if (ctx.frame.envCells && ctx.frame.envCells[declFnId]) {
+                envCellId = ctx.frame.envCells[declFnId];
+              }
             }
           }
         }

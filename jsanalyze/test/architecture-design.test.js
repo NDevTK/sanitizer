@@ -607,6 +607,7 @@ const tests = [
           usedRecvAllowDeepFalse: false,
           siteAllocDepthFns: null,
           siteCtxFlags: 0,
+          usedEnvCellFns: null,
           taintReachChecks: null,
           shrunkArrLength: false,
           lenReadShrinkEpoch: null,

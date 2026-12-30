@@ -1215,6 +1215,7 @@ function lookupCallSummary(args) {
             const rfSet = entry.recFpUsedFns;
             for (const [fid, reqSigs] of pm.ancFrameSigs) {
               const incRh = !!(rhSet && rhSet.has(fid));
+              const incRhFull = !!(incRh && rhSet.has('full:' + fid));
               const incRf = !!(rfSet && rfSet.has(fid));
               const firstOnly = !!(pm.firstAncOnlyFns && pm.firstAncOnlyFns.has(fid));
               let idx = 0;
@@ -1225,7 +1226,7 @@ function lookupCallSummary(args) {
                   const isFirstRh = !seenRh && !!sf.rootHeap;
                   if (isFirstRh) seenRh = true;
                   const curSig = idx < reqSigs.length
-                    ? recFrameSig(ctx, sf, incRh && isFirstRh, incRf, incRh && !isFirstRh)
+                    ? recFrameSig(ctx, sf, incRh && isFirstRh, incRf, incRh && !isFirstRh, incRhFull)
                     : null;
                   if (idx >= reqSigs.length || curSig !== reqSigs[idx]) {
                     if (needPassDetail) {
@@ -1829,8 +1830,13 @@ function lookupCallSummary(args) {
       if (!ctx.frame.siteAllocDepthFns) ctx.frame.siteAllocDepthFns = new Set();
       for (const fid of calleeResult.siteAllocDepthFns) ctx.frame.siteAllocDepthFns.add(fid);
     }
+    if (calleeResult.usedEnvCellFns && calleeResult.usedEnvCellFns.size > 0 && ctx && ctx.frame) {
+      if (!ctx.frame.usedEnvCellFns) ctx.frame.usedEnvCellFns = new Set();
+      for (const fid of calleeResult.usedEnvCellFns) ctx.frame.usedEnvCellFns.add(fid);
+    }
     if (calleeResult.siteCtxFlags && ctx && ctx.frame) {
-      const propSiteCtx = (calleeResult.siteCtxFlags & 14) | ((calleeResult.siteCtxFlags & 16) >> 1);
+      const keepMask = (ctx.step && ctx.step.inLoopBlock) ? 6 : 14;
+      const propSiteCtx = (calleeResult.siteCtxFlags & keepMask) | ((calleeResult.siteCtxFlags & 16) >> 1);
       if (propSiteCtx) ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | propSiteCtx;
     }
     if (calleeResult.taintReachChecks && calleeResult.taintReachChecks.length > 0 && parentReadLog !== undefined) {

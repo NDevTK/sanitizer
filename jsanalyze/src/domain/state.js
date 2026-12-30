@@ -973,7 +973,7 @@ function callStackContains(state, frame, outFlags) {
           const baseSite = baseObjSiteOfId(id);
           const sameAncSiteClone = !!(baseSite && ancestorObjSites && ancestorObjSites.has(baseSite));
           if (sameAncSiteClone && rootHeap) {
-            if (outFlags) outFlags.usedRootHeap = true;
+            if (outFlags) { outFlags.usedRootHeap = true; outFlags.usedRootHeapFull = true; }
             const rcCheck = overlayGetRaw(rootHeap, id);
             const rr = getRootReach();
             if (!rcCheck || (rr && !rr.has(id)) || cellRefersToAncestorOrOpaque(id, rcCheck)) {
@@ -983,7 +983,7 @@ function callStackContains(state, frame, outFlags) {
           hasFreshObj = true;
           if (!freshObjId) freshObjId = id;
           if (rootHeap && !(frame.hasOpaqueArg && ancestorHasOpaqueArg) && !(frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0)) {
-            if (outFlags) outFlags.usedRootHeap = true;
+            if (outFlags) { outFlags.usedRootHeap = true; outFlags.usedRootHeapFull = true; }
             const rc = overlayGetRaw(rootHeap, id);
             const rr = getRootReach();
             const rcLen = rc && rc.kind === 'Array' && rc.fields ? rc.fields.length : null;
@@ -2040,6 +2040,7 @@ module.exports = {
   pushCallStack,
   callStackContains,
   extractFrameFieldTags,
+  getRootFrameReachable,
   frameStructFps,
   setReg,
   setRegsBatch,

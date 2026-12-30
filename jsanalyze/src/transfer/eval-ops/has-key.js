@@ -1008,52 +1008,6 @@ function createHasKey(deps) {
       }
     }
     if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
-        kv0 && kv0.kind === D.V.CONCRETE && kv0.value != null &&
-        (typeof kv0.value === 'string' || typeof kv0.value === 'number' || typeof kv0.value === 'boolean')) {
-      const ks0 = String(kv0.value);
-      const cell0 = D.overlayGetField(state.heap, obj0.objId, ks0);
-      if (cell0 && (cell0.kind === 'Array' || cell0.kind === 'Object' || cell0.kind === 'object')) {
-        const definiteOwn = (cell0.kind === 'Array' && ks0 === 'length') ||
-          (cell0.fields && hasOwn(cell0.fields, ks0) &&
-            cell0.fields[ks0] && cell0.fields[ks0].kind !== D.V.BOTTOM &&
-            !(cell0.maybeAbsentFields && cell0.maybeAbsentFields.has(ks0))) ||
-          (cell0.getters && hasOwn(cell0.getters, ks0)) ||
-          (cell0.setters && hasOwn(cell0.setters, ks0));
-        if (definiteOwn) {
-          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
-        }
-        if (!includeProto) {
-          if (cell0.kind === 'Array') {
-            const idx0 = Number(ks0);
-            const isArrIdx0 = Number.isInteger(idx0) && idx0 >= 0 && idx0 < 4294967295 && String(idx0) === ks0;
-            if (!isArrIdx0 && !D.cellMeta(cell0, 'opaqueSource') &&
-                !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
-                !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
-                !(cell0.setters && hasOwn(cell0.setters, ks0))) {
-              const cw0 = D.cellMeta(cell0, 'computedWrite');
-              const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
-              const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
-              if (!cwMatches0) {
-                return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
-              }
-            }
-          } else {
-            if (!D.cellMeta(cell0, 'opaqueSource') && !D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened') &&
-                !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
-                !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
-                !(cell0.setters && hasOwn(cell0.setters, ks0))) {
-              const cw0 = D.cellMeta(cell0, 'computedWrite');
-              const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
-              const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
-              if (!cwMatches0) {
-                return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
-              }
-            }
-          }
-        }
-      }
-    }
-    if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
         kv0 && D.isNonNegativeIntVal(kv0)) {
       const cellD = D.overlayGetRaw(state.heap, obj0.objId);
       if (cellD && cellD.denseUpToLength === true) {
@@ -1061,7 +1015,7 @@ function createHasKey(deps) {
           ? state.denseRel.lenReg[keyReg]
           : null;
         if (lr && lr.objId === obj0.objId && lr.delta === -1) {
-          D.overlayGet(state.heap, obj0.objId);
+          D.overlayGetStruct(state.heap, obj0.objId);
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
         const lf = cellD.fields && hasOwn(cellD.fields, 'length') &&
@@ -1095,10 +1049,177 @@ function createHasKey(deps) {
             maxKey = mk;
           }
           if (maxKey >= 0 && maxKey < minLen) {
-            D.overlayGet(state.heap, obj0.objId);
+            D.overlayGetField(state.heap, obj0.objId, 'length');
             return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
           }
         }
+      }
+    }
+    if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
+        kv0 && kv0.kind === D.V.CONCRETE && kv0.value != null &&
+        (typeof kv0.value === 'string' || typeof kv0.value === 'number' || typeof kv0.value === 'boolean')) {
+      const ks0 = String(kv0.value);
+      const cell0 = D.overlayGetField(state.heap, obj0.objId, ks0);
+      if (cell0 && (cell0.kind === 'Array' || cell0.kind === 'Object' || cell0.kind === 'object' || cell0.kind === 'Arguments')) {
+        const isArray0 = cell0.kind === 'Array';
+        const isArgs0 = cell0.kind === 'Arguments';
+        const isMaybeAbsentOwn = !!(cell0.maybeAbsentFields && cell0.maybeAbsentFields.has(ks0));
+        const definiteOwn =
+          ((isArray0 || isArgs0) && ks0 === 'length') ||
+          (isArgs0 && ks0 === 'callee') ||
+          (cell0.fields && hasOwn(cell0.fields, ks0) &&
+            cell0.fields[ks0] && cell0.fields[ks0].kind !== D.V.BOTTOM &&
+            !isMaybeAbsentOwn) ||
+          (cell0.getters && hasOwn(cell0.getters, ks0)) ||
+          (cell0.setters && hasOwn(cell0.setters, ks0));
+        if (definiteOwn) {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+        const idx0 = Number(ks0);
+        const isArrIdx0 = Number.isInteger(idx0) && idx0 >= 0 && idx0 < 4294967295 && String(idx0) === ks0;
+        const hasOwnSlot = !!(
+          (cell0.fields && hasOwn(cell0.fields, ks0)) ||
+          (cell0.getters && hasOwn(cell0.getters, ks0)) ||
+          (cell0.setters && hasOwn(cell0.setters, ks0))
+        );
+        const cw0 = D.cellMeta(cell0, 'computedWrite');
+        const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
+        const cwMatches0 = !!(cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0)));
+        let ownProvablyAbsent = false;
+        if (!hasOwnSlot && !D.cellMeta(cell0, 'opaqueSource') && !cwMatches0) {
+          if (isArray0) {
+            if (!isArrIdx0 || (!D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened'))) {
+              ownProvablyAbsent = true;
+            }
+          } else {
+            if (!D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened')) {
+              ownProvablyAbsent = true;
+            }
+          }
+        }
+        if (!includeProto) {
+          if (ownProvablyAbsent) {
+            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+          }
+          return null;
+        }
+        // Field-granular prototype chain traversal for `ks0 in obj0` — avoids
+        // `extractExactOwnObjectKeys` -> `D.overlayGet` full-cell poisoning.
+        if (cell0.protoUnknown) return null;
+        let protoStatus = 'no'; // 'yes' | 'no' | 'maybe'
+        let endsAtNull0 = !!cell0.nullProto;
+        if (!endsAtNull0) {
+          const startProtos = D.cellProtos(cell0);
+          if (startProtos && startProtos.length > 0) {
+            const pSeen = new Set([obj0.objId]);
+            const pWork = [];
+            let allNull = true;
+            let pUnknown = false;
+            let hadMultiProto = startProtos.length > 1;
+            for (let pi = 0; pi < startProtos.length; pi++) {
+              const sp = startProtos[pi];
+              if (typeof sp === 'string') pWork.push(sp);
+              else if (sp !== null) allNull = false;
+            }
+            while (pWork.length > 0) {
+              const pid = pWork.pop();
+              if (pSeen.has(pid)) continue;
+              pSeen.add(pid);
+              const pc = D.overlayGetField(state.heap, pid, ks0);
+              if (!pc) { allNull = false; continue; }
+              if (pc.kind === 'Proxy') { pUnknown = true; allNull = false; continue; }
+              const pHasOwn = !!(
+                (pc.fields && hasOwn(pc.fields, ks0) && pc.fields[ks0] && pc.fields[ks0].kind !== D.V.BOTTOM) ||
+                (pc.getters && hasOwn(pc.getters, ks0)) ||
+                (pc.setters && hasOwn(pc.setters, ks0))
+              );
+              const pMaybeAbsent = !!(pc.maybeAbsentFields && pc.maybeAbsentFields.has(ks0));
+              if (pHasOwn && !pMaybeAbsent) {
+                if (!hadMultiProto && !pUnknown) {
+                  protoStatus = 'yes';
+                  break;
+                }
+                protoStatus = 'maybe';
+              } else if (pHasOwn && pMaybeAbsent) {
+                protoStatus = 'maybe';
+              }
+              if (D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened')) {
+                pUnknown = true;
+              } else {
+                const pcw = D.cellMeta(pc, 'computedWrite');
+                if (pcw) {
+                  const pSpecCw = cellSpecialCwForProp(pc, ks0);
+                  const pCwMatch = pSpecCw ? !!pSpecCw.value : cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), ks0);
+                  if (pCwMatch) pUnknown = true;
+                }
+              }
+              if (pc.protoUnknown) { pUnknown = true; allNull = false; }
+              const nextPs = D.cellProtos(pc);
+              if (nextPs.length > 1) hadMultiProto = true;
+              if (nextPs.length === 0 || pc.protoUnknown) {
+                if (!pc.nullProto) allNull = false;
+              }
+              for (let ni = 0; ni < nextPs.length; ni++) {
+                const np = nextPs[ni];
+                if (typeof np === 'string' && !pSeen.has(np)) pWork.push(np);
+              }
+            }
+            if (protoStatus !== 'yes') {
+              if (pUnknown) protoStatus = 'maybe';
+              endsAtNull0 = allNull && !pUnknown;
+            }
+          }
+        }
+        if (protoStatus === 'yes') {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+        if (!endsAtNull0 && protoStatus !== 'maybe') {
+          const builtinType0 = isArray0 ? 'Array' : 'Object';
+          const chain0 = builtinProtoChain(db, builtinType0);
+          let builtinHit = false;
+          let builtinUnknown = false;
+          for (let bi = 0; bi < chain0.length; bi++) {
+            const bpc = D.overlayGetField(state.heap, builtinProtoId(chain0[bi]), ks0);
+            if (!bpc) continue;
+            const bHas = !!(
+              (bpc.fields && hasOwn(bpc.fields, ks0) && bpc.fields[ks0] && bpc.fields[ks0].kind !== D.V.BOTTOM) ||
+              (bpc.getters && hasOwn(bpc.getters, ks0)) ||
+              (bpc.setters && hasOwn(bpc.setters, ks0))
+            );
+            const bMaybeAbs = !!(bpc.maybeAbsentFields && bpc.maybeAbsentFields.has(ks0));
+            if (bHas && !bMaybeAbs) { builtinHit = true; break; }
+            if (bHas && bMaybeAbs) { builtinUnknown = true; continue; }
+            if (D.cellMeta(bpc, 'any') || D.cellMeta(bpc, 'widened') || D.cellMeta(bpc, 'opaqueSource')) {
+              builtinUnknown = true;
+            } else {
+              const bcw = D.cellMeta(bpc, 'computedWrite');
+              if (bcw) {
+                const bSpecCw = cellSpecialCwForProp(bpc, ks0);
+                const bCwMatch = bSpecCw ? !!bSpecCw.value : cwKeyCouldMatchProp(D.cellMeta(bpc, 'computedWriteKey'), ks0);
+                if (bCwMatch) builtinUnknown = true;
+              }
+            }
+          }
+          if (builtinHit) {
+            return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+          }
+          if (!builtinUnknown) {
+            if (OBJECT_PROTO_KEYS.indexOf(ks0) !== -1 || ks0 === 'constructor' ||
+                (db && (TDB.lookupProp(db, builtinType0, ks0) || TDB.lookupMethod(db, builtinType0, ks0)))) {
+              return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+            }
+            if (builtinType0 === 'Array' && ks0 !== 'length' && !isArrIdx0) {
+              // Array.prototype list in TypeDB is not exhaustive: unknown, never false.
+              protoStatus = 'maybe';
+            }
+          } else {
+            protoStatus = 'maybe';
+          }
+        }
+        if (ownProvablyAbsent && protoStatus === 'no') {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        return null;
       }
     }
     const info = extractExactOwnObjectKeys(state, obj0, { includeNonEnum: true });

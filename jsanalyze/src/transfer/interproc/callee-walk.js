@@ -228,6 +228,7 @@ function runCalleeWalkAndFixpoint(args) {
     usedRecvAllowDeepFalse: false,
     siteAllocDepthFns: null,
     siteCtxFlags: 0,
+    usedEnvCellFns: null,
     taintReachChecks: null,
     shrunkArrLength: false,
     lenReadShrinkEpoch: null,
@@ -301,6 +302,7 @@ function runCalleeWalkAndFixpoint(args) {
   let calleeUsedRecvAllowDeepFalse = false;
   let calleeSiteAllocDepthFns = null;
   let calleeSiteCtxFlags = 0;
+  let calleeUsedEnvCellFns = null;
   let calleeTaintReachChecks = null;
   let calleeHoistedRecency = null;
   let calleeHoistedRolledOver = false;
@@ -328,6 +330,7 @@ function runCalleeWalkAndFixpoint(args) {
       ctx.frame.usedRecvAllowDeepFalse = false;
       ctx.frame.siteAllocDepthFns = null;
       ctx.frame.siteCtxFlags = 0;
+      ctx.frame.usedEnvCellFns = null;
       ctx.frame.saveOnlyRegOrigin = null;
       ctx.frame.blockStrongOverwritten = null;
     }
@@ -402,6 +405,8 @@ function runCalleeWalkAndFixpoint(args) {
         calleeSiteAllocDepthFns = (ctx.frame.siteAllocDepthFns && ctx.frame.siteAllocDepthFns.size > 0)
           ? new Set(ctx.frame.siteAllocDepthFns) : null;
         calleeSiteCtxFlags = ctx.frame.siteCtxFlags || 0;
+        calleeUsedEnvCellFns = (ctx.frame.usedEnvCellFns && ctx.frame.usedEnvCellFns.size > 0)
+          ? new Set(ctx.frame.usedEnvCellFns) : null;
         const usedTaintReach = ctx.frame.taintReachChecks;
         calleeTaintReachChecks = (usedTaintReach && usedTaintReach.size > 0)
           ? Array.from(usedTaintReach.values()) : null;
@@ -442,7 +447,12 @@ function runCalleeWalkAndFixpoint(args) {
           if (!ctx.frame.siteAllocDepthFns) ctx.frame.siteAllocDepthFns = new Set();
           for (const fid of calleeSiteAllocDepthFns) ctx.frame.siteAllocDepthFns.add(fid);
         }
-        const propSiteCtxFlags = (calleeSiteCtxFlags & 14) | ((calleeSiteCtxFlags & 16) >> 1);
+        if (calleeUsedEnvCellFns && calleeUsedEnvCellFns.size > 0) {
+          if (!ctx.frame.usedEnvCellFns) ctx.frame.usedEnvCellFns = new Set();
+          for (const fid of calleeUsedEnvCellFns) ctx.frame.usedEnvCellFns.add(fid);
+        }
+        const keepMask = (ctx.step && ctx.step.inLoopBlock) ? 6 : 14;
+        const propSiteCtxFlags = (calleeSiteCtxFlags & keepMask) | ((calleeSiteCtxFlags & 16) >> 1);
         if (propSiteCtxFlags) {
           ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | propSiteCtxFlags;
         }
@@ -575,6 +585,7 @@ function runCalleeWalkAndFixpoint(args) {
           framePatch.usedRecvAllowDeepFalse = !!ctx.frame.usedRecvAllowDeepFalse;
           framePatch.siteAllocDepthFns = ctx.frame.siteAllocDepthFns;
           framePatch.siteCtxFlags = ctx.frame.siteCtxFlags || 0;
+          framePatch.usedEnvCellFns = ctx.frame.usedEnvCellFns;
           framePatch.taintReachChecks = ctx.frame.taintReachChecks;
           framePatch.recencyAllocs = ctx.frame.recencyAllocs;
           framePatch.recencyCleanHeaps = ctx.frame.recencyCleanHeaps;
@@ -1151,6 +1162,7 @@ function runCalleeWalkAndFixpoint(args) {
       framePatch.usedRecvAllowDeepFalse = false;
       framePatch.siteAllocDepthFns = null;
       framePatch.siteCtxFlags = 0;
+      framePatch.usedEnvCellFns = null;
       calleeRootHeapUsedFns.clear();
       calleeRecFpUsedFns.clear();
       calleeNonCutoffStructFps.clear();
@@ -2866,7 +2878,7 @@ function runCalleeWalkAndFixpoint(args) {
     for (let ci = closureEnvAllocBefore; ci < ceLog.length; ci++) walkClosureEnvAllocs.add(ceLog[ci]);
   }
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeExtraAncNeededFns, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeSiteCtxFlags, calleeTaintReachChecks, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle, walkClosureEnvAllocs
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeExtraAncNeededFns, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeSiteCtxFlags, calleeUsedEnvCellFns, calleeTaintReachChecks, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle, walkClosureEnvAllocs
   });
   if (ceLog && closureEnvAllocBefore === 0 && ceLog.length > 0) ceLog.length = 0;
   if (canPromoteOwnRec) {

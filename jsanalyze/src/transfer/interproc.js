@@ -826,10 +826,13 @@ function createInterproc(deps) {
       }
       if (isRecursive) {
         csFlags = (parentRootHeapUsedFns || parentRecFpUsedFns || parentNonCutoffStructFps || parentExtraAncNeededFns || (ctx && ctx.profiler))
-          ? { usedRootHeap: false, usedRecFp: false, usedNonMonotoneFieldTag: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
+          ? { usedRootHeap: false, usedRootHeapFull: false, usedRecFp: false, usedNonMonotoneFieldTag: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
           : null;
         isStackCutoff = D.callStackContains(state, recursionFrame, csFlags);
-        if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+        if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) {
+          parentRootHeapUsedFns.add(calleeFn.id);
+          if (csFlags.usedRootHeapFull) parentRootHeapUsedFns.add('full:' + calleeFn.id);
+        }
         if (csFlags && csFlags.usedRecFp && parentRecFpUsedFns) parentRecFpUsedFns.add(calleeFn.id);
         if (csFlags && csFlags.nonCutoffStructFull != null && parentNonCutoffStructFps) {
           let ncSet = parentNonCutoffStructFps.get(calleeFn.id);
@@ -903,9 +906,12 @@ function createInterproc(deps) {
               !hasSplitArg0Cand
             );
             if (firstOk && sameFnCount > 1) {
-              const fFlags = { usedRootHeap: false, usedRecFp: false, usedNonMonotoneFieldTag: false };
+              const fFlags = { usedRootHeap: false, usedRootHeapFull: false, usedRecFp: false, usedNonMonotoneFieldTag: false };
               const cutByFirst = D.callStackContains({ callStack: [firstAnc], heap: state.heap }, checkFrame, fFlags);
-              if (fFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+              if (fFlags.usedRootHeap && parentRootHeapUsedFns) {
+                parentRootHeapUsedFns.add(calleeFn.id);
+                if (fFlags.usedRootHeapFull) parentRootHeapUsedFns.add('full:' + calleeFn.id);
+              }
               if (fFlags.usedRecFp && parentRecFpUsedFns) parentRecFpUsedFns.add(calleeFn.id);
               if (!cutByFirst || fFlags.usedNonMonotoneFieldTag || fFlags.usedRecFp) firstOk = false;
             }

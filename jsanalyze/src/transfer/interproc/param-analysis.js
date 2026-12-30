@@ -985,7 +985,10 @@ function isFiniteTableDispatchKey(calleeFn, calleeInit, state, ai, ca, parentRoo
     if (rootFrame && !res.usedGlobal && !getReachable().has(tv.objId)) continue;
     if (rc.kind === 'Array' && keyStr === 'length') continue;
     if (rc.fields && Object.prototype.hasOwnProperty.call(rc.fields, keyStr)) {
-      if (rootFrame && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+      if (rootFrame && parentRootHeapUsedFns) {
+        parentRootHeapUsedFns.add(calleeFn.id);
+        parentRootHeapUsedFns.add('full:' + calleeFn.id);
+      }
       return true;
     }
   }

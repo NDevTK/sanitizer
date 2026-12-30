@@ -1064,7 +1064,10 @@ function buildRecursionFrame(args) {
                 if (Object.is(pickAnc(ancSnaps[ai]).get(fk), cv)) { seenInAnc = true; break; }
               }
               if (!seenInAnc) {
-                if (parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+                if (parentRootHeapUsedFns) {
+                  parentRootHeapUsedFns.add(calleeFn.id);
+                  parentRootHeapUsedFns.add('full:' + calleeFn.id);
+                }
                 hasFreshThisProgress = true;
                 thisProgressKey = mapKey + ':' + fk + ':' + ks;
                 return true;

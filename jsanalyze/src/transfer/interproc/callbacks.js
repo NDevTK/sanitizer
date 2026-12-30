@@ -826,6 +826,10 @@ function createCallbackHelpers(deps, hooks) {
         if (ctx.frame.slotReadLog) ctx.frame.slotReadLog.add(c.slotKey);
         const ancestorVal = readLiveSlotFrame(ctx.frame.liveSlots, c.slotKey);
         if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) {
+          if (c.envCellId && declFnId) {
+            if (!ctx.frame.usedEnvCellFns) ctx.frame.usedEnvCellFns = new Set();
+            ctx.frame.usedEnvCellFns.add(declFnId);
+          }
           const ancEnv = (ctx.frame.envCells && declFnId) ? ctx.frame.envCells[declFnId] : null;
           if (!c.envCellId || !ancEnv || c.envCellId === ancEnv) {
             return ancestorVal;

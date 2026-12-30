@@ -279,7 +279,10 @@ function summarizeProfileValue(v, maxVariants) {
       : (v.typeName || '?');
     const flags = (v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '')) +
       (v.objectOrNull ? ':ON' : '') + (v.notArray ? ':NA' : '') +
-      (v.labels && v.labels.size > 0 ? ':T' : '');
+      (v.domCell ? ':DOM(' + v.domCell + ')' : '') +
+      (v.strPattern ? ':SP' : '') +
+      (v.labels && v.labels.size > 0 ? ':T' : '') +
+      (v.sanitizedFor && v.sanitizedFor.size > 0 ? ':SAN(' + v.sanitizedFor.size + ')' : '');
     return 'O:' + tnStr + flags;
   }
   if (k === 'disjunct' && Array.isArray(v.variants)) {
@@ -701,6 +704,7 @@ function describeCellDiffForProfile(cellId, curCell, cachedCell, fieldNames) {
     const keys = new Set();
     if (cf) for (const k in cf) keys.add(k);
     if (pf) for (const k in pf) keys.add(k);
+    let firstMetaDiff = null;
     for (const k of keys) {
       const a = cf && hasOwn.call(cf, k) ? cf[k] : undefined;
       const b = pf && hasOwn.call(pf, k) ? pf[k] : undefined;
@@ -710,8 +714,10 @@ function describeCellDiffForProfile(cellId, curCell, cachedCell, fieldNames) {
         if (sa !== sb) {
           return Object.freeze({ cellId, diff: 'field:' + k + ' cached=' + sb + ' cur=' + sa });
         }
+        if (!firstMetaDiff) firstMetaDiff = 'field:' + k + ' meta/formula diff (' + sa + ')';
       }
     }
+    if (firstMetaDiff) return Object.freeze({ cellId, diff: firstMetaDiff });
   }
   if (!!curCell.nullProto !== !!cachedCell.nullProto) {
     return Object.freeze({ cellId, diff: 'nullProto:' + !!cachedCell.nullProto + '->' + !!curCell.nullProto });
@@ -1427,6 +1433,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     usedRecvAllowDeepFalse: false,
     siteAllocDepthFns: null,
     siteCtxFlags: 0,
+    usedEnvCellFns: null,
     taintReachChecks: null,
     shrunkArrLength: false,
     lenReadShrinkEpoch: null,

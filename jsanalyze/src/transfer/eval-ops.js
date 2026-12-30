@@ -77,8 +77,9 @@ function createEvalOps(deps) {
         return D.setReg(state, instr.dest, D.concrete(false, 'boolean', loc));
       }
       if (!instr.isPrivateIn && right && right.kind === D.V.OBJECT && right.objId) {
-        const rCell = D.overlayGet(state.heap, right.objId);
+        const rCell = D.overlayGetStruct(state.heap, right.objId);
         if (rCell && rCell.kind === 'Proxy') {
+          D.overlayGet(state.heap, right.objId);
           return (async () => {
             let curSt = state;
             let curRight = right;
@@ -416,7 +417,7 @@ function createEvalOps(deps) {
           const arrV = D.getReg(state, arrReg);
           if (arrV && arrV.kind !== D.V.BOTTOM) {
             const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
-            const singleCell = singleObj ? D.overlayGet(state.heap, singleObj.objId) : null;
+            const singleCell = singleObj ? D.overlayGetField(state.heap, singleObj.objId, 'length') : null;
             const curShrinkEp = (ctx.epochs && ctx.epochs.arrShrink) || 0;
             const lenReadEp = (ctx.frame && ctx.frame.lenReadShrinkEpoch && lenDef.dest != null)
               ? ctx.frame.lenReadShrinkEpoch.get(lenDef.dest)
@@ -464,7 +465,7 @@ function createEvalOps(deps) {
                   return true;
                 }
                 if (av.kind !== D.V.OBJECT || !av.objId) return false;
-                const acv = D.overlayGet(state.heap, av.objId);
+                const acv = D.overlayGetField(state.heap, av.objId, 'length');
                 if (!(acv && acv.kind === 'Array' && acv.fields && acv.fields.length &&
                     !D.cellMeta(acv, 'hasDeletedProp') && !D.cellMeta(acv, 'hasHoles'))) return false;
                 D.noteAuxMetaRead(state.heap, av.objId, D.AUX_META_LENGTH_SHRUNK);

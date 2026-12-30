@@ -505,6 +505,70 @@ const tests = [
         'dead #s-split touchDeadBox should avoid spurious siteCtxDiff misses, got ' + JSON.stringify(boxHot && boxHot.missReasons));
     },
   },
+  {
+    name: 'Field-granular in-operator and length-1 checks reuse summaries across unread field mutations while preserving prototype and Proxy semantics',
+    async fn() {
+      const code = `
+        function renderTok(tok) {
+          if ("escaped" in tok && tok.escaped) return tok.text;
+          return "safe:" + tok.text;
+        }
+        var t = { text: "hello", raw: "v0" };
+        var r1 = renderTok(t);
+        t.raw = "v1-unrelated-mutation";
+        var r2 = renderTok(t);
+        var proto = { escaped: true };
+        var tProto = Object.create(proto);
+        tProto.text = location.hash;
+        var r3 = renderTok(tProto);
+        var tProxy = new Proxy({ text: location.search }, {
+          has: function(target, k) { return k === "escaped" ? true : (k in target); },
+          get: function(target, k) { return k === "escaped" ? true : target[k]; }
+        });
+        var r4 = renderTok(tProxy);
+        document.getElementById('clean-in').innerHTML = r1 + r2;
+        if (r3.indexOf('safe:') !== 0) document.getElementById('proto-in').innerHTML = r3;
+        if (r4.indexOf('safe:') !== 0) document.getElementById('proxy-in').innerHTML = r4;
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'field-granular in-operator test must converge cleanly');
+      assertEqual(tr.taintFlows.length, 2, 'prototype-inherited escaped and Proxy has-trap must both flow while clean token stays safe');
+      const hot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'renderTok');
+      assert(hot && hot.summaryHits >= 1,
+        'renderTok should reuse its summary after mutating unread sibling field tok.raw, got ' + JSON.stringify(hot && { hits: hot.summaryHits, missR: hot.missReasons }));
+    },
+  },
+  {
+    name: 'Unused outer closure envCellId does not pin structural summary reuse across factory instances while live nested closures stay distinct',
+    async fn() {
+      const code = `
+        function makeBox(initial) {
+          var v = initial;
+          var box = {
+            set: function(x) { v = x; },
+            get: function() { return v; },
+            tag: function() { return 'ok'; },
+          };
+          return box;
+        }
+        function inspectTag(fn) {
+          return typeof fn === 'function' ? fn() : '';
+        }
+        var b1 = makeBox('safe');
+        var b2 = makeBox(location.hash);
+        var out1 = inspectTag(b1.tag);
+        var out2 = inspectTag(b2.tag);
+        document.getElementById('safe-tag').innerHTML = out1 + out2 + b1.get();
+        document.getElementById('vuln-box').innerHTML = b2.get();
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'usedEnvCellFns test must converge cleanly');
+      assertEqual(tr.taintFlows.length, 1, 'only b2.get() must flow to innerHTML; b1.get() and tags must stay clean');
+      const hot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'inspectTag');
+      assert(!hot || !hot.missReasons || !hot.missReasons.structFixedOid,
+        'inspectTag should not fail structural reuse on unused envCellId fixedOid, got ' + JSON.stringify(hot && hot.missReasons));
+    },
+  },
 ];
 
 module.exports = { tests };

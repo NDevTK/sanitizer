@@ -528,6 +528,11 @@ function mergeHeadIntoPromotedEntry(entry, headEntry, pCallStack, calleeFnId) {
     }
     entry.siteAllocDepthFns = sdf;
   }
+  if (headEntry.usedEnvCellFns && headEntry.usedEnvCellFns.size > 0) {
+    const uef = entry.usedEnvCellFns ? new Set(entry.usedEnvCellFns) : new Set();
+    for (const fid of headEntry.usedEnvCellFns) uef.add(fid);
+    entry.usedEnvCellFns = uef;
+  }
   if (siteCtxChanged && entry.requiredSiteCtx != null) {
     if (!pCallStack || !calleeFnId) return false;
     entry.requiredSiteCtx = calleeSiteContextKey({ callStack: pCallStack }, calleeFnId, entry.siteAllocDepthFns, entry.siteCtxFlags);
@@ -812,7 +817,7 @@ function storeCallSummary(args) {
     calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeFn,
     calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeExtraAncNeededFns, calleeNonCutoffStructFps, calleeReadLog,
     calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
-    calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeSiteCtxFlags, calleeTaintReachChecks, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
+    calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeSiteCtxFlags, calleeUsedEnvCellFns, calleeTaintReachChecks, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
     closureCaptures, ctx, deferredOwnRecFixpoint, eff,
     effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
     forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot,
@@ -1346,6 +1351,8 @@ function storeCallSummary(args) {
         siteAllocDepthFns: (calleeSiteAllocDepthFns && calleeSiteAllocDepthFns.size > 0)
           ? new Set(calleeSiteAllocDepthFns) : null,
         siteCtxFlags: calleeSiteCtxFlags || 0,
+        usedEnvCellFns: (calleeUsedEnvCellFns && calleeUsedEnvCellFns.size > 0)
+          ? new Set(calleeUsedEnvCellFns) : null,
         taintReachChecks: hasTaintReachChecks
           ? (() => {
               const checks = new Array(calleeTaintReachChecks.length);
@@ -1829,15 +1836,20 @@ function storeCallSummary(args) {
                 }
               }
             }
-            // Add non-canonical IDs from callee's own closureCaptures + its own
-            // `envCellId`s (which flow via `nextEnvCells`, outside `capVals`).
+            // Add non-canonical IDs from callee's own closureCaptures + any
+            // `envCellId` whose `declFnId` was actually read from `nextEnvCells`.
             if (closureCaptures && closureCaptures.length > 0) {
               const capNonCanonTmp = new Set();
               for (let ci = 0; ci < closureCaptures.length; ci++) {
                 const cap = closureCaptures[ci];
                 if (!cap) continue;
-                if (cap.envCellId) addExtraId(cap.envCellId);
-                if (cap.envCellIds) for (const eid of cap.envCellIds) addExtraId(eid);
+                const cIdx = typeof cap.slotKey === 'string' ? cap.slotKey.indexOf(':') : -1;
+                const declFnId = cIdx > 0 ? cap.slotKey.slice(0, cIdx) : null;
+                const envUsed = !declFnId || !!(calleeUsedEnvCellFns && calleeUsedEnvCellFns.has(declFnId));
+                if (envUsed) {
+                  if (cap.envCellId) addExtraId(cap.envCellId);
+                  if (cap.envCellIds) for (const eid of cap.envCellIds) addExtraId(eid);
+                }
                 if (cap.innerReg != null) {
                   collectValObjIds(D.getReg(calleeInit, cap.innerReg), capNonCanonTmp);
                 }

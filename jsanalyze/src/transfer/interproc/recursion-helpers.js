@@ -11,6 +11,7 @@ const D = require('../../domain.js');
 const GEN = require('../../generations.js');
 const { stackHasObjId, callStackAllowsDeepPeerSlots, stateRegsMentionObjId } = require('../primitives.js');
 const { createRecPassObs, mergeRecPassObs } = require('./rec-obs-widen.js');
+const { getRootFrameReachable: getParamRootFrameReachable } = require('./param-analysis.js');
 
 function stackAllocMask(cs, bid, heap) {
   if (!cs || cs.length === 0) return 0;
@@ -770,6 +771,17 @@ function directArgCellStructSig(sf) {
   return parts.join(';');
 }
 
+const _firstRhStructSigCache = new WeakMap();
+
+function isDynSummaryPoolCellForSig(cell) {
+  if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object')) return false;
+  if (!(D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'any'))) return false;
+  if (D.cellMeta(cell, 'opaqueSource') && !cell.isSummary) return false;
+  if (cell.fields) { for (const _k in cell.fields) return false; }
+  if (cell.getters) { for (const _k in cell.getters) return false; }
+  return true;
+}
+
 function nonFirstRootHeapSig(sf) {
   if (!sf || !sf.rootHeap) return '';
   const cached = _nonFirstRhSigCache.get(sf);
@@ -780,13 +792,46 @@ function nonFirstRootHeapSig(sf) {
   return sig;
 }
 
-function recFrameSig(ctx, sf, includeRootHeap, includeRecFp, nonFirstRootHeap) {
+function firstRootHeapStructSig(sf) {
+  if (!sf || !sf.rootHeap) return '';
+  const cached = _firstRhStructSigCache.get(sf);
+  if (cached !== undefined) return cached;
+  const heap = D.overlayWithoutReadLog(sf.rootHeap);
+  const reachA = D.getRootFrameReachable(sf);
+  const reachB = getParamRootFrameReachable(sf);
+  const parts = [];
+  const seen = new Set();
+  const addSet = (s) => {
+    if (!s || s.size === 0) return;
+    for (const oid of s) {
+      if (seen.has(oid)) continue;
+      seen.add(oid);
+      const rc = D.overlayGetRaw(heap, oid);
+      const inA = !!(reachA && reachA.has(oid));
+      const inB = !!(reachB && reachB.has(oid));
+      const m = (inA ? 1 : 0) | (inB ? 2 : 0);
+      if (!rc) parts.push(oid + ':0:' + m);
+      else if (isDynSummaryPoolCellForSig(rc)) parts.push(oid + ':P:' + m);
+      else parts.push(oid + ':' + m);
+    }
+  };
+  addSet(reachA);
+  addSet(reachB);
+  if (parts.length > 1) parts.sort();
+  const sig = nonFirstRootHeapSig(sf) + '\x1c' + parts.join('\x1f');
+  _firstRhStructSigCache.set(sf, sig);
+  return sig;
+}
+
+function recFrameSig(ctx, sf, includeRootHeap, includeRecFp, nonFirstRootHeap, includeRootHeapFull) {
   let sig = recFrameBaseSig(sf, ctx);
   if (includeRecFp) {
     sig += '|w=' + (sf.widenedRec ? '1' : '0') + '|rf=' + (sf.recFp || sf.argsFp || '') + '|rp=' + (sf.recParamsFp || '');
   }
   if (includeRootHeap && sf.rootHeap) {
-    sig += '|rh=' + getRootHeapId(ctx, sf.rootHeap);
+    sig += includeRootHeapFull
+      ? ('|rh=' + getRootHeapId(ctx, sf.rootHeap))
+      : ('|srh=' + firstRootHeapStructSig(sf));
   } else if (nonFirstRootHeap && sf.rootHeap) {
     sig += '|nrh=' + nonFirstRootHeapSig(sf);
   }
@@ -826,11 +871,12 @@ function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns, recFpU
     let arr = map.get(f.funcId);
     if (firstAncOnlyFns && firstAncOnlyFns.has(f.funcId) && arr && arr.length > 0) continue;
     const incRh = !!(rootHeapUsedFns && rootHeapUsedFns.has(f.funcId));
+    const incRhFull = !!(incRh && rootHeapUsedFns.has('full:' + f.funcId));
     const incRf = !!(recFpUsedFns && recFpUsedFns.has(f.funcId));
     const isFirstRh = !seenRhFns.has(f.funcId) && !!f.rootHeap;
     if (isFirstRh) seenRhFns.add(f.funcId);
     if (!arr) { arr = []; map.set(f.funcId, arr); }
-    arr.push(recFrameSig(ctx, f, incRh && isFirstRh, incRf, incRh && !isFirstRh));
+    arr.push(recFrameSig(ctx, f, incRh && isFirstRh, incRf, incRh && !isFirstRh, incRhFull));
   }
   return map;
 }

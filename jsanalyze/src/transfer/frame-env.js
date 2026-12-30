@@ -49,6 +49,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   'usedRecvAllowDeepFalse',
   'siteAllocDepthFns',
   'siteCtxFlags',
+  'usedEnvCellFns',
   'taintReachChecks',
   'shrunkArrLength',
   'lenReadShrinkEpoch',
@@ -94,6 +95,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {boolean} usedRecvAllowDeepFalse
  * @property {Set<string> | null | undefined} siteAllocDepthFns
  * @property {number} siteCtxFlags
+ * @property {Set<string> | null | undefined} usedEnvCellFns
  * @property {Map<string, { roots: Array<string>, stopIds: Array<string> | null }> | null | undefined} taintReachChecks
  * @property {boolean} shrunkArrLength
  * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
@@ -153,6 +155,7 @@ function pushFrameEnv(ctx, patch) {
     usedRecvAllowDeepFalse: !!frame.usedRecvAllowDeepFalse,
     siteAllocDepthFns: frame.siteAllocDepthFns,
     siteCtxFlags: frame.siteCtxFlags || 0,
+    usedEnvCellFns: frame.usedEnvCellFns,
     taintReachChecks: frame.taintReachChecks,
     shrunkArrLength: !!frame.shrunkArrLength,
     lenReadShrinkEpoch: frame.lenReadShrinkEpoch,

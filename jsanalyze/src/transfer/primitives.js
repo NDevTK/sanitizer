@@ -1557,7 +1557,11 @@ function siteContextSuffix(state, includeRoot, ctx) {
   }
   if (!(top && top.isRecursive) && state.callStack.length >= 2) {
     const parent = state.callStack[state.callStack.length - 2];
-    if (parent && parent.hasOpaqueArg && !parent.isRecursive && ctx && ctx.frame) {
+    const parentHasEligibleCs = !!(parent && !parent.isRecursive &&
+      parent.callSiteId != null && !String(parent.callSiteId).startsWith('cb:') &&
+      parent.callSiteId !== topCs && (inCallback || parent.callSiteId !== rootCs) &&
+      !(parent.recFixpoint && (parent.recFixpoint.pass > 1 || parent.recFixpoint.cutoffHit)));
+    if (parentHasEligibleCs && parent.hasOpaqueArg && ctx && ctx.frame) {
       ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 16;
     }
     const parentInRecFp = !!(parent && (parent.isRecursive ||
