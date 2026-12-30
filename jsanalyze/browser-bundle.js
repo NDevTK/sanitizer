@@ -79620,6 +79620,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     pathObs: 0,
     pathPruned: 0,
     sinkObs: 0,
+    sideOutput: 0,
     mutSeq: 0,
     mutCount: 0,
     userInvoke: 0,
@@ -80350,16 +80351,22 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     let xhrExtraKey = '';
     const ceff = c.resolved && c.resolved.effect;
     if (ceff && ceff.kind === 'network-request') {
-      if (ceff.transport === 'XMLHttpRequest' &&
-          ceff.xhrOp === 'setRequestHeader' &&
-          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
-          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
-      } else if (ceff.transport === 'NodeClientRequest' &&
-          ceff.reqOp === 'setHeader' &&
-          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
-          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+      const singleRecvId = (c.thisArg && c.thisArg.kind === D.V.OBJECT && c.thisArg.objId)
+        ? c.thisArg.objId : '';
+      if (ceff.transport === 'XMLHttpRequest' && ceff.xhrOp) {
+        if (singleRecvId) xhrExtraKey += '|xhr=' + singleRecvId;
+        if (ceff.xhrOp === 'setRequestHeader' &&
+            Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+            c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + c.args[0].value.toLowerCase();
+        }
+      } else if (ceff.transport === 'NodeClientRequest' && ceff.reqOp) {
+        if (singleRecvId) xhrExtraKey += '|req=' + singleRecvId;
+        if (ceff.reqOp === 'setHeader' &&
+            Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+            c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + c.args[0].value.toLowerCase();
+        }
       }
     }
     const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
@@ -115825,6 +115832,7 @@ function createTypedbCalls(deps) {
     // without allocating a flow or mutating `ctx.taintFlows`.
     const proto = attributeTaintSources(ctx, loc, carrier);
     if (!proto) return;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const key = (loc && loc.file ? loc.file : '') + ':' + (loc && loc.pos != null ? loc.pos : -1) +
       '|' + spec.role + '|' + (spec.argIndex != null ? spec.argIndex : '');
     const prev = ctx.dedup.taintEscapesByKey.get(key);
@@ -147813,17 +147821,55 @@ function createHasKey(deps) {
       }
     }
     // TypeDB host object / builtin prototype property check (e.g. `"withCredentials" in xhr`,
-    // `"addEventListener" in window`, `"call" in Function.prototype`).
+    // `"setRequestHeader" in new XMLHttpRequest()`, `"addEventListener" in window`,
+    // `"call" in Function.prototype`).
     if (includeProto && db && obj0 && obj0.typeName &&
-        (obj0.kind === D.V.OPAQUE || (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:')))) {
-      if (kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
-        const ks0 = kv0.value;
+        kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
+      const ks0 = kv0.value;
+      const isOpaqueOrBuiltin = obj0.kind === D.V.OPAQUE ||
+        (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:'));
+      let isHostTypedObj = false;
+      if (!isOpaqueOrBuiltin && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap) {
+        const hc = D.overlayGetField(state.heap, obj0.objId, ks0);
+        if (hc && hc.kind !== 'Object' && hc.kind !== 'object' && hc.kind !== 'Array' &&
+            hc.kind !== 'Arguments' && hc.kind !== 'Proxy' &&
+            !hc.nullProto && !hc.protoUnknown && D.cellProtos(hc).length === 0) {
+          isHostTypedObj = true;
+        }
+      }
+      if (isOpaqueOrBuiltin || isHostTypedObj) {
         if (obj0.domCell) {
           const tracked = domCellRead(state, obj0.domCell, ks0);
           if (tracked) return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
         if (TDB.lookupProp(db, obj0.typeName, ks0) || TDB.lookupMethod(db, obj0.typeName, ks0)) {
-          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+          let protoOk = true;
+          if (isHostTypedObj && state && state.heap) {
+            let curT = obj0.typeName;
+            const seenT = new Set();
+            while (curT && !seenT.has(curT)) {
+              seenT.add(curT);
+              const pc = D.overlayGetField(state.heap, 'builtin:' + curT + '.prototype', ks0);
+              if (pc && (D.cellMeta(pc, 'hasDeletedProp') || (pc.absentOwn && pc.absentOwn.has(ks0)))) {
+                protoOk = false;
+                break;
+              }
+              const td = dbType(db, curT);
+              const ownOnTd = !!(td && (
+                (td.props && Object.prototype.hasOwnProperty.call(td.props, ks0)) ||
+                (td.methods && Object.prototype.hasOwnProperty.call(td.methods, ks0))
+              ));
+              if (ownOnTd) break;
+              if (pc && (pc.nullProto || pc.protoUnknown || D.cellProtos(pc).length > 0)) {
+                protoOk = false;
+                break;
+              }
+              curT = td && td.extends ? td.extends : null;
+            }
+          }
+          if (protoOk) {
+            return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+          }
         }
       }
     }
@@ -154846,6 +154892,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   let pathObsBefore = ctx.epochs.pathObs || 0;
   let pathPrunedBefore = ctx.epochs.pathPruned || 0;
   let sinkObsBefore = ctx.epochs.sinkObs || 0;
+  let sideOutputBefore = ctx.epochs.sideOutput || 0;
   let siteAllocBefore = ctx.epochs.siteAlloc || 0;
   let forInKeyUsedBefore = ctx.epochs.forInKeyUsed || 0;
   let closureEnvAllocBefore = ctx.walk && ctx.walk.closureEnvAllocLog ? ctx.walk.closureEnvAllocLog.length : 0;
@@ -154882,6 +154929,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     const slicePathObsStart = ctx.epochs.pathObs || 0;
     const slicePathPrunedStart = ctx.epochs.pathPruned || 0;
     const sliceSinkObsStart = ctx.epochs.sinkObs || 0;
+    const sliceSideOutputStart = ctx.epochs.sideOutput || 0;
     const sliceSiteAllocStart = ctx.epochs.siteAlloc || 0;
     const sliceForInKeyUsedStart = ctx.epochs.forInKeyUsed || 0;
     const savedCallFrame = pushFrameEnv(ctx, framePatch);
@@ -155264,6 +155312,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             accumPathObs: (activeResume ? activeResume.accumPathObs : 0) + ((ctx.epochs.pathObs || 0) - slicePathObsStart),
             accumPathPruned: (activeResume ? activeResume.accumPathPruned : 0) + ((ctx.epochs.pathPruned || 0) - slicePathPrunedStart),
             accumSinkObs: (activeResume ? activeResume.accumSinkObs : 0) + ((ctx.epochs.sinkObs || 0) - sliceSinkObsStart),
+            accumSideOutput: (activeResume ? activeResume.accumSideOutput : 0) + ((ctx.epochs.sideOutput || 0) - sliceSideOutputStart),
             accumSiteAlloc: (activeResume ? activeResume.accumSiteAlloc : 0) + ((ctx.epochs.siteAlloc || 0) - sliceSiteAllocStart),
             accumForInKeyUsed: (activeResume ? activeResume.accumForInKeyUsed : 0) + ((ctx.epochs.forInKeyUsed || 0) - sliceForInKeyUsedStart),
             pausedEpochTag: epochCacheTag(snapshotEpochs(ctx), false, true),
@@ -155294,6 +155343,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
           accumPathObs: activeResume.accumPathObs + ((ctx.epochs.pathObs || 0) - slicePathObsStart),
           accumPathPruned: activeResume.accumPathPruned + ((ctx.epochs.pathPruned || 0) - slicePathPrunedStart),
           accumSinkObs: activeResume.accumSinkObs + ((ctx.epochs.sinkObs || 0) - sliceSinkObsStart),
+          accumSideOutput: activeResume.accumSideOutput + ((ctx.epochs.sideOutput || 0) - sliceSideOutputStart),
           accumSiteAlloc: activeResume.accumSiteAlloc + ((ctx.epochs.siteAlloc || 0) - sliceSiteAllocStart),
           accumForInKeyUsed: activeResume.accumForInKeyUsed + ((ctx.epochs.forInKeyUsed || 0) - sliceForInKeyUsedStart),
         };
@@ -155775,6 +155825,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       pathObsBefore = ctx.epochs.pathObs || 0;
       pathPrunedBefore = ctx.epochs.pathPruned || 0;
       sinkObsBefore = ctx.epochs.sinkObs || 0;
+      sideOutputBefore = ctx.epochs.sideOutput || 0;
       siteAllocBefore = ctx.epochs.siteAlloc || 0;
       forInKeyUsedBefore = ctx.epochs.forInKeyUsed || 0;
       closureEnvAllocBefore = ctx.walk && ctx.walk.closureEnvAllocLog ? ctx.walk.closureEnvAllocLog.length : 0;
@@ -156014,6 +156065,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     pathObsBefore = (ctx.epochs.pathObs || 0) - completedResume.accumPathObs;
     pathPrunedBefore = (ctx.epochs.pathPruned || 0) - completedResume.accumPathPruned;
     sinkObsBefore = (ctx.epochs.sinkObs || 0) - completedResume.accumSinkObs;
+    sideOutputBefore = (ctx.epochs.sideOutput || 0) - completedResume.accumSideOutput;
     siteAllocBefore = (ctx.epochs.siteAlloc || 0) - completedResume.accumSiteAlloc;
     forInKeyUsedBefore = (ctx.epochs.forInKeyUsed || 0) - completedResume.accumForInKeyUsed;
   }
@@ -157608,7 +157660,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     for (let ci = closureEnvAllocBefore; ci < ceLog.length; ci++) walkClosureEnvAllocs.add(ceLog[ci]);
   }
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !resumedEpochShifted && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeEmittedFlows, calleeExtraAncNeededFns, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeObservedPromiseBox, calleeObservedSingletonId, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeSiteCtxFlags, calleeUsedEnvCellFns, calleeTaintReachChecks, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getBaseCacheKey, getDeltaKeys, getFlowInputKey, getFpAnyPBaseKey, getFpAnyPSiteKey, getFpAnyPSiteKeyNoFk, getFpBaseKey, getFpSiteKey, getFpSiteKeyNoFk, getHeapTag, getPureAnyPathKey, getPureCacheKey, getSiteCacheKey, getSiteCacheKeyNoFk, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, hasPureKeys, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle, walkClosureEnvAllocs
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !resumedEpochShifted && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeEmittedFlows, calleeExtraAncNeededFns, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeObservedPromiseBox, calleeObservedSingletonId, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeSiteCtxFlags, calleeUsedEnvCellFns, calleeTaintReachChecks, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getBaseCacheKey, getDeltaKeys, getFlowInputKey, getFpAnyPBaseKey, getFpAnyPSiteKey, getFpAnyPSiteKeyNoFk, getFpBaseKey, getFpSiteKey, getFpSiteKeyNoFk, getHeapTag, getPureAnyPathKey, getPureCacheKey, getSiteCacheKey, getSiteCacheKeyNoFk, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, hasPureKeys, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sideOutputBefore, sinkObsBefore, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle, walkClosureEnvAllocs
   });
   if (ceLog && closureEnvAllocBefore === 0 && ceLog.length > 0) ceLog.length = 0;
   if (canPromoteOwnRec) {
@@ -170311,7 +170363,15 @@ function lookupCallSummary(summaryMeta, callArgs) {
     // Cheap O(1) guards checked BEFORE heap cell / slot comparisons so
     // non-matching entries reject immediately without touching the heap.
     const curPromiseEpoch = preEp.hasPromiseBoxes ? preEp.promiseEpoch : -1;
+    const curRollbackEpoch = ctx.epochs.recRollback || 0;
     const cheapGuardsOk = (e) => {
+      if (e.requiredRollbackEpoch !== undefined && e.requiredRollbackEpoch !== curRollbackEpoch) {
+        if (trackMiss) {
+          lastGuardReason = 'rollbackDiff';
+          if (needGuardDetail) lastGuardDetail = 'rollback:' + e.requiredRollbackEpoch + '->' + curRollbackEpoch;
+        }
+        return false;
+      }
       if (e.requiredPromiseEpoch !== undefined && e.requiredPromiseEpoch !== curPromiseEpoch) {
         if (trackMiss) {
           lastGuardReason = 'epochDiff';
@@ -171594,6 +171654,9 @@ function lookupCallSummary(summaryMeta, callArgs) {
     if (calleeResult && !calleeResult.forInKeyFree && ctx && ctx.epochs) {
       ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
     }
+    if (calleeResult && calleeResult.hasSideOutputs && ctx && ctx.epochs) {
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
+    }
     if (calleeResult && calleeResult.obsReplayList && calleeResult.obsReplayList.length > 0 &&
         state.callStack && state.callStack.length > 0) {
       const obsList = calleeResult.obsReplayList;
@@ -172527,7 +172590,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     storeFpBucket,
   } = opts;
   const readSnap = cacheEntry.readSnap;
-  if (exactNoOpFlowReplay || cacheEntry.requiredEntryDynIdx || !(isPureStore || (canFpCache && readSnap))) return;
+  if (exactNoOpFlowReplay || cacheEntry.hasSideOutputs || cacheEntry.requiredEntryDynIdx || !(isPureStore || (canFpCache && readSnap))) return;
 
   const alphaOpts = {
     anyPathAllowed,
@@ -175486,7 +175549,7 @@ function storeCallSummary(args) {
     passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore,
     pathPrunedBefore, preEp, projectPathKeyForSyms,
     rawExitHeap, rawPreCallHeap, rawThrownHeap, recordedIntoHeadRf,
-    sideEffBefore, sinkObsBefore, state, thisValue,
+    sideEffBefore, sideOutputBefore, sinkObsBefore, state, thisValue,
     valHasRefinedProps, walkClosureEnvAllocs,
   } = args;
   let requiredEntryDynIdx = null;
@@ -175853,18 +175916,20 @@ function storeCallSummary(args) {
           };
         }
       }
+      const hasSideOutputs = ((ctx.epochs.sideOutput || 0) !== (sideOutputBefore || 0)) ||
+        cbsAfter !== cbsBefore;
       const strictPathInvariant = splitSummaries
         ? (splitAllCleanDelta && thrownPathClean && (ctx.epochs.pathPruned || 0) === effPathPrunedBefore &&
-            (ctx.epochs.sinkObs || 0) === effSinkObsBefore &&
+            (ctx.epochs.sinkObs || 0) === effSinkObsBefore && !hasSideOutputs &&
             cbsAfter === cbsBefore && !freshStrengthenedPath)
         : (thrownPathClean && (ctx.epochs.pathObs || 0) === effPathObsBefore &&
-            (ctx.epochs.sinkObs || 0) === effSinkObsBefore &&
+            (ctx.epochs.sinkObs || 0) === effSinkObsBefore && !hasSideOutputs &&
             cbsAfter === cbsBefore && !freshStrengthenedPath);
       let projPathInvariant = false;
       let testedSymsForEntry = null;
       let projPathKeyForEntry = '';
       if (!strictPathInvariant && !exactNoOpFlowReplay && thrownPathClean &&
-          (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
+          (ctx.epochs.sinkObs || 0) === sinkObsBefore && !hasSideOutputs &&
           cbsAfter === cbsBefore && !freshStrengthenedPath &&
           (!splitSummaries || splitAllCleanDelta)) {
         const projRes = checkProjectedPathInvariance({
@@ -176182,6 +176247,10 @@ function storeCallSummary(args) {
       if (ctx && ctx.gens && ctx.gens.jobSensitiveFns && ctx.gens.jobSensitiveFns.has(calleeFn)) {
         cacheEntry.requiredJobKey = ctx.gens.jobKey || '';
       }
+      if (hasSideOutputs) {
+        cacheEntry.hasSideOutputs = true;
+        cacheEntry.requiredRollbackEpoch = ctx.epochs.recRollback || 0;
+      }
       if (exactNoOpFlowReplay) {
         cacheEntry.exactFlowOnly = true;
         cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
@@ -176339,7 +176408,7 @@ function storeCallSummary(args) {
       const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
       const hasUnhitEntryDynIdx = !!(cacheEntry.unhitEntryDynIdx && cacheEntry.unhitEntryDynIdx.length > 0);
       const hasSiteCtxGuard = cacheEntry.requiredSiteCtx != null || cacheEntry.requiredTopInLoop != null;
-      const needListSlot = !!(isPassCacheStore || effObservedPromiseBox || exactNoOpFlowReplay || hasSiteCtxGuard || hasStackAllocChecks || hasRecvAllocChecks || cacheEntry.requiredAllowDeepFalse || hasTaintReachChecks || hasRecencyJoinChecks || hasSaveOnlyFieldChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
+      const needListSlot = !!(isPassCacheStore || effObservedPromiseBox || exactNoOpFlowReplay || hasSideOutputs || hasSiteCtxGuard || hasStackAllocChecks || hasRecvAllocChecks || cacheEntry.requiredAllowDeepFalse || hasTaintReachChecks || hasRecencyJoinChecks || hasSaveOnlyFieldChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
       if (isPureStore && anyPathAllowed && hasPureKeys) {
         storeMapSlot(storeTargetMap, getPureAnyPathKey(), cacheEntry, !!(testedSymsForEntry || needListSlot), 2);
       } else if (isPureStore) {
@@ -176378,6 +176447,7 @@ function storeCallSummary(args) {
           effThrownClean && !splitSummaries && !freshEnvSnapshot &&
           !thrownHasCallScopedRef && !hasRequiredEntryDynIdx && !hasSaveOnlyFieldChecks &&
           !cachedExitDynIdx && !cacheEntry.exactFlowOnly && !exactNoOpFlowReplay &&
+          !hasSideOutputs &&
           !cacheEntry.hoistedRecency && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
           (cacheEntry.heapClean || cacheEntry.writtenPatch || cacheEntry.writtenFieldPatch || cacheEntry.deletedKeys)
         );
@@ -193437,6 +193507,7 @@ function createSetProp(deps, hooks) {
           }
           if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
             ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+            ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
           }
           let registeredOnHandler = false;
           for (const variant of variants) {
@@ -193543,6 +193614,7 @@ function createSetProp(deps, hooks) {
 
     if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
       ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     }
     let registeredOnHandler = false;
     for (const variant of variants) {
@@ -195552,16 +195624,22 @@ function createCallSites(deps) {
     let xhrExtraKey = '';
     const ceff = resolvedMeta && resolvedMeta.effect;
     if (ceff && ceff.kind === 'network-request') {
-      if (ceff.transport === 'XMLHttpRequest' &&
-          ceff.xhrOp === 'setRequestHeader' &&
-          argValues.length > 0 && argValues[0] &&
-          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
-      } else if (ceff.transport === 'NodeClientRequest' &&
-          ceff.reqOp === 'setHeader' &&
-          argValues.length > 0 && argValues[0] &&
-          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+      const singleRecvId = (thisValue && thisValue.kind === D.V.OBJECT && thisValue.objId)
+        ? thisValue.objId : '';
+      if (ceff.transport === 'XMLHttpRequest' && ceff.xhrOp) {
+        if (singleRecvId) xhrExtraKey += '|xhr=' + singleRecvId;
+        if (ceff.xhrOp === 'setRequestHeader' &&
+            argValues.length > 0 && argValues[0] &&
+            argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + argValues[0].value.toLowerCase();
+        }
+      } else if (ceff.transport === 'NodeClientRequest' && ceff.reqOp) {
+        if (singleRecvId) xhrExtraKey += '|req=' + singleRecvId;
+        if (ceff.reqOp === 'setHeader' &&
+            argValues.length > 0 && argValues[0] &&
+            argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + argValues[0].value.toLowerCase();
+        }
       }
     }
     const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
@@ -195573,6 +195651,11 @@ function createCallSites(deps) {
       ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
       ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
+    } else if (resolvedMeta.targetType &&
+        (resolvedMeta.returnType === 'HTMLStyleElement' ||
+         resolvedMeta.prop === 'appendChild' || resolvedMeta.prop === 'append')) {
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
@@ -195767,6 +195850,7 @@ function createDomObservations(deps) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const isSetAttrNS = instr.methodName === 'setAttributeNS';
     const attrIdx = isSetAttrNS ? 1 : 0;
     const argKey = (argValues.length > attrIdx && argValues[attrIdx] && argValues[attrIdx].kind === D.V.CONCRETE)
@@ -195830,6 +195914,7 @@ function createDomObservations(deps) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
     const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
@@ -195970,6 +196055,7 @@ function createDomObservations(deps) {
       if (sinkInfo && sinkInfo.type === 'html') { htmlType = tn; break; }
     }
     if (!htmlType) return;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const ihFile = loc ? loc.file : null;
     const ihPos = loc ? loc.pos : null;
     const list = ctx.innerHtmlAssignments;
@@ -219739,6 +219825,7 @@ function fromTrace(t, options) {
         lowerKeyToCanon: Object.create(null),
         headerPaths: Object.create(null),
         headerPathSets: Object.create(null),
+        headerObjIds: Object.create(null),
         bodies: [],
         extraValues: [],
       };
@@ -219778,7 +219865,10 @@ function fromTrace(t, options) {
               const k = keyStrs.values[ki];
               const lk = k.toLowerCase();
               const prevPaths = epoch.headerPaths[lk];
-              const exclusive = !!(curPath && Array.isArray(prevPaths) &&
+              const prevOids = epoch.headerObjIds[lk];
+              const disjointOids = !!(prevOids && prevOids.size > 0 &&
+                objIds.every(id => !prevOids.has(id)));
+              const exclusive = disjointOids || !!(curPath && Array.isArray(prevPaths) &&
                 prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
               if (exclusive && epoch.lowerKeyToCanon[lk]) {
                 const canon = epoch.lowerKeyToCanon[lk];
@@ -219790,6 +219880,8 @@ function fromTrace(t, options) {
                 epoch.headerPaths[lk] = [];
                 epoch.headerPathSets[lk] = new Set();
               }
+              if (!epoch.headerObjIds[lk]) epoch.headerObjIds[lk] = new Set();
+              for (let oi = 0; oi < objIds.length; oi++) epoch.headerObjIds[lk].add(objIds[oi]);
               const pKey = curPath || '';
               if (!epoch.headerPathSets[lk].has(pKey)) {
                 epoch.headerPathSets[lk].add(pKey);

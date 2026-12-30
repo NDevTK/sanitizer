@@ -488,16 +488,22 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     let xhrExtraKey = '';
     const ceff = c.resolved && c.resolved.effect;
     if (ceff && ceff.kind === 'network-request') {
-      if (ceff.transport === 'XMLHttpRequest' &&
-          ceff.xhrOp === 'setRequestHeader' &&
-          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
-          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
-      } else if (ceff.transport === 'NodeClientRequest' &&
-          ceff.reqOp === 'setHeader' &&
-          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
-          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+      const singleRecvId = (c.thisArg && c.thisArg.kind === D.V.OBJECT && c.thisArg.objId)
+        ? c.thisArg.objId : '';
+      if (ceff.transport === 'XMLHttpRequest' && ceff.xhrOp) {
+        if (singleRecvId) xhrExtraKey += '|xhr=' + singleRecvId;
+        if (ceff.xhrOp === 'setRequestHeader' &&
+            Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+            c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + c.args[0].value.toLowerCase();
+        }
+      } else if (ceff.transport === 'NodeClientRequest' && ceff.reqOp) {
+        if (singleRecvId) xhrExtraKey += '|req=' + singleRecvId;
+        if (ceff.reqOp === 'setHeader' &&
+            Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+            c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + c.args[0].value.toLowerCase();
+        }
       }
     }
     const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +

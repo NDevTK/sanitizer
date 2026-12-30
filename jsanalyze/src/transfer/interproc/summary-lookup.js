@@ -285,7 +285,15 @@ function lookupCallSummary(summaryMeta, callArgs) {
     // Cheap O(1) guards checked BEFORE heap cell / slot comparisons so
     // non-matching entries reject immediately without touching the heap.
     const curPromiseEpoch = preEp.hasPromiseBoxes ? preEp.promiseEpoch : -1;
+    const curRollbackEpoch = ctx.epochs.recRollback || 0;
     const cheapGuardsOk = (e) => {
+      if (e.requiredRollbackEpoch !== undefined && e.requiredRollbackEpoch !== curRollbackEpoch) {
+        if (trackMiss) {
+          lastGuardReason = 'rollbackDiff';
+          if (needGuardDetail) lastGuardDetail = 'rollback:' + e.requiredRollbackEpoch + '->' + curRollbackEpoch;
+        }
+        return false;
+      }
       if (e.requiredPromiseEpoch !== undefined && e.requiredPromiseEpoch !== curPromiseEpoch) {
         if (trackMiss) {
           lastGuardReason = 'epochDiff';
@@ -1567,6 +1575,9 @@ function lookupCallSummary(summaryMeta, callArgs) {
     }
     if (calleeResult && !calleeResult.forInKeyFree && ctx && ctx.epochs) {
       ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
+    }
+    if (calleeResult && calleeResult.hasSideOutputs && ctx && ctx.epochs) {
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     }
     if (calleeResult && calleeResult.obsReplayList && calleeResult.obsReplayList.length > 0 &&
         state.callStack && state.callStack.length > 0) {

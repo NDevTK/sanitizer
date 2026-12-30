@@ -588,17 +588,55 @@ function createHasKey(deps) {
       }
     }
     // TypeDB host object / builtin prototype property check (e.g. `"withCredentials" in xhr`,
-    // `"addEventListener" in window`, `"call" in Function.prototype`).
+    // `"setRequestHeader" in new XMLHttpRequest()`, `"addEventListener" in window`,
+    // `"call" in Function.prototype`).
     if (includeProto && db && obj0 && obj0.typeName &&
-        (obj0.kind === D.V.OPAQUE || (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:')))) {
-      if (kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
-        const ks0 = kv0.value;
+        kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
+      const ks0 = kv0.value;
+      const isOpaqueOrBuiltin = obj0.kind === D.V.OPAQUE ||
+        (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:'));
+      let isHostTypedObj = false;
+      if (!isOpaqueOrBuiltin && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap) {
+        const hc = D.overlayGetField(state.heap, obj0.objId, ks0);
+        if (hc && hc.kind !== 'Object' && hc.kind !== 'object' && hc.kind !== 'Array' &&
+            hc.kind !== 'Arguments' && hc.kind !== 'Proxy' &&
+            !hc.nullProto && !hc.protoUnknown && D.cellProtos(hc).length === 0) {
+          isHostTypedObj = true;
+        }
+      }
+      if (isOpaqueOrBuiltin || isHostTypedObj) {
         if (obj0.domCell) {
           const tracked = domCellRead(state, obj0.domCell, ks0);
           if (tracked) return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
         if (TDB.lookupProp(db, obj0.typeName, ks0) || TDB.lookupMethod(db, obj0.typeName, ks0)) {
-          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+          let protoOk = true;
+          if (isHostTypedObj && state && state.heap) {
+            let curT = obj0.typeName;
+            const seenT = new Set();
+            while (curT && !seenT.has(curT)) {
+              seenT.add(curT);
+              const pc = D.overlayGetField(state.heap, 'builtin:' + curT + '.prototype', ks0);
+              if (pc && (D.cellMeta(pc, 'hasDeletedProp') || (pc.absentOwn && pc.absentOwn.has(ks0)))) {
+                protoOk = false;
+                break;
+              }
+              const td = dbType(db, curT);
+              const ownOnTd = !!(td && (
+                (td.props && Object.prototype.hasOwnProperty.call(td.props, ks0)) ||
+                (td.methods && Object.prototype.hasOwnProperty.call(td.methods, ks0))
+              ));
+              if (ownOnTd) break;
+              if (pc && (pc.nullProto || pc.protoUnknown || D.cellProtos(pc).length > 0)) {
+                protoOk = false;
+                break;
+              }
+              curT = td && td.extends ? td.extends : null;
+            }
+          }
+          if (protoOk) {
+            return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+          }
         }
       }
     }

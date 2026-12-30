@@ -118,6 +118,7 @@ function createTypedbCalls(deps) {
     // without allocating a flow or mutating `ctx.taintFlows`.
     const proto = attributeTaintSources(ctx, loc, carrier);
     if (!proto) return;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const key = (loc && loc.file ? loc.file : '') + ':' + (loc && loc.pos != null ? loc.pos : -1) +
       '|' + spec.role + '|' + (spec.argIndex != null ? spec.argIndex : '');
     const prev = ctx.dedup.taintEscapesByKey.get(key);

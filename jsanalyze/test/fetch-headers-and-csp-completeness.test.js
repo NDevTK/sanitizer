@@ -230,6 +230,104 @@ const tests = [
       assert(!cspGen['script-src'].includes('https://cdn.media.example'), 'generic el.src must not relax script-src');
     },
   },
+  {
+    name: 'summary cache preserves side outputs across recursion rollback and transitive callers',
+    fn: async () => {
+      const code = [
+        'function forEachObj(obj, fn) {',
+        '  var keys = Object.keys(obj);',
+        '  for (var i = 0; i < keys.length; i++) fn(obj[keys[i]], keys[i]);',
+        '}',
+        'function applyHeaders(xhr, hdrs) {',
+        '  forEachObj(hdrs, function(v, k) { xhr.setRequestHeader(k, v); });',
+        '}',
+        'function sendRec(n, xhr) {',
+        '  applyHeaders(xhr, { "X-Client": "app-1", "Accept": "application/json" });',
+        '  if (n > 0) return sendRec(n - 1, xhr);',
+        '  xhr.send("ok");',
+        '  return 1;',
+        '}',
+        'var x = new XMLHttpRequest();',
+        'x.open("POST", "https://api.rollback.test/v1");',
+        'sendRec(location.hash.length, x);',
+      ].join('\n');
+      const t = await api.analyze(code, { inputType: 'js', z3: false });
+      const reqs = fetchTrace.fromTrace(t);
+      assertEqual(reqs.length, 1, 'expected 1 XHR request');
+      assert(reqs[0].headers, 'headers must survive recursion rollback');
+      assertEqual(reqs[0].headers['X-Client'], 'app-1');
+      assertEqual(reqs[0].headers['Accept'], 'application/json');
+    },
+  },
+  {
+    name: 'summary cache does not drop side outputs across distinct host or config instances',
+    fn: async () => {
+      const code = [
+        'function addHdr(xhr, k, v) { xhr.setRequestHeader(k, v); }',
+        'var x1 = new XMLHttpRequest();',
+        'x1.open("GET", "https://one.example/a");',
+        'addHdr(x1, "X-Tag", "same");',
+        'x1.send();',
+        'var x2 = new XMLHttpRequest();',
+        'x2.open("GET", "https://two.example/b");',
+        'addHdr(x2, "X-Tag", "same");',
+        'x2.send();',
+        'function doFetch(cfg) { fetch(cfg.url); }',
+        'doFetch({ url: "https://alpha.example/1" });',
+        'doFetch({ url: "https://beta.example/2" });',
+      ].join('\n');
+      const t = await api.analyze(code, { inputType: 'js', z3: false });
+      const reqs = fetchTrace.fromTrace(t);
+      const byUrl = new Map(reqs.filter(r => r.url).map(r => [r.url, r]));
+      assert(byUrl.has('https://one.example/a') && byUrl.get('https://one.example/a').headers['X-Tag'] === 'same', 'first XHR must keep header');
+      assert(byUrl.has('https://two.example/b') && byUrl.get('https://two.example/b').headers['X-Tag'] === 'same', 'second XHR must keep header');
+      const fetchReq = reqs.find(r => r.api === 'fetch');
+      assert(fetchReq, 'fetch request must be recorded');
+      const urls = api.query.value.concreteStrings(fetchReq.urlValue).values;
+      assert(urls.includes('https://alpha.example/1'), 'first fetch URL must be recorded');
+      assert(urls.includes('https://beta.example/2'), 'second fetch URL must be recorded');
+      const csp = cspDerive.fromTrace(t);
+      assert(csp['connect-src'].includes('https://alpha.example'), 'CSP must include first fetch origin');
+      assert(csp['connect-src'].includes('https://beta.example'), 'CSP must include second fetch origin');
+    },
+  },
+  {
+    name: 'in-operator resolves TypeDB prototype members on constructed host objects and respects prototype mutations',
+    fn: async () => {
+      const tTrue = await api.analyze([
+        'var x = new XMLHttpRequest();',
+        'if ("setRequestHeader" in x && "getAllResponseHeaders" in x) {',
+        '  x.open("POST", "https://ok.example/api");',
+        '  x.setRequestHeader("X-Ok", "1");',
+        '  x.send();',
+        '} else {',
+        '  eval(location.hash);',
+        '}',
+      ].join('\n'), { inputType: 'js', z3: false });
+      assertEqual(tTrue.taintFlows.length, 0, 'unreachable else branch must be pruned');
+      const reqs = fetchTrace.fromTrace(tTrue);
+      assertEqual(reqs.length, 1);
+      assertEqual(reqs[0].headers['X-Ok'], '1');
+
+      const tNullProto = await api.analyze([
+        'var x = new XMLHttpRequest();',
+        'Object.setPrototypeOf(x, null);',
+        'if (!("setRequestHeader" in x)) {',
+        '  eval(location.hash);',
+        '}',
+      ].join('\n'), { inputType: 'js', z3: false });
+      assert(tNullProto.taintFlows.length >= 1, 'null-prototype XHR must not prune else branch');
+
+      const tDelProto = await api.analyze([
+        'delete XMLHttpRequest.prototype.setRequestHeader;',
+        'var x = new XMLHttpRequest();',
+        'if (!("setRequestHeader" in x)) {',
+        '  eval(location.hash);',
+        '}',
+      ].join('\n'), { inputType: 'js', z3: false });
+      assert(tDelProto.taintFlows.length >= 1, 'deleted prototype method must not assume true');
+    },
+  },
 ];
 
 module.exports = { tests };

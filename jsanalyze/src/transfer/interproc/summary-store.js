@@ -809,7 +809,7 @@ function storeCallSummary(args) {
     passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore,
     pathPrunedBefore, preEp, projectPathKeyForSyms,
     rawExitHeap, rawPreCallHeap, rawThrownHeap, recordedIntoHeadRf,
-    sideEffBefore, sinkObsBefore, state, thisValue,
+    sideEffBefore, sideOutputBefore, sinkObsBefore, state, thisValue,
     valHasRefinedProps, walkClosureEnvAllocs,
   } = args;
   let requiredEntryDynIdx = null;
@@ -1176,18 +1176,20 @@ function storeCallSummary(args) {
           };
         }
       }
+      const hasSideOutputs = ((ctx.epochs.sideOutput || 0) !== (sideOutputBefore || 0)) ||
+        cbsAfter !== cbsBefore;
       const strictPathInvariant = splitSummaries
         ? (splitAllCleanDelta && thrownPathClean && (ctx.epochs.pathPruned || 0) === effPathPrunedBefore &&
-            (ctx.epochs.sinkObs || 0) === effSinkObsBefore &&
+            (ctx.epochs.sinkObs || 0) === effSinkObsBefore && !hasSideOutputs &&
             cbsAfter === cbsBefore && !freshStrengthenedPath)
         : (thrownPathClean && (ctx.epochs.pathObs || 0) === effPathObsBefore &&
-            (ctx.epochs.sinkObs || 0) === effSinkObsBefore &&
+            (ctx.epochs.sinkObs || 0) === effSinkObsBefore && !hasSideOutputs &&
             cbsAfter === cbsBefore && !freshStrengthenedPath);
       let projPathInvariant = false;
       let testedSymsForEntry = null;
       let projPathKeyForEntry = '';
       if (!strictPathInvariant && !exactNoOpFlowReplay && thrownPathClean &&
-          (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
+          (ctx.epochs.sinkObs || 0) === sinkObsBefore && !hasSideOutputs &&
           cbsAfter === cbsBefore && !freshStrengthenedPath &&
           (!splitSummaries || splitAllCleanDelta)) {
         const projRes = checkProjectedPathInvariance({
@@ -1505,6 +1507,10 @@ function storeCallSummary(args) {
       if (ctx && ctx.gens && ctx.gens.jobSensitiveFns && ctx.gens.jobSensitiveFns.has(calleeFn)) {
         cacheEntry.requiredJobKey = ctx.gens.jobKey || '';
       }
+      if (hasSideOutputs) {
+        cacheEntry.hasSideOutputs = true;
+        cacheEntry.requiredRollbackEpoch = ctx.epochs.recRollback || 0;
+      }
       if (exactNoOpFlowReplay) {
         cacheEntry.exactFlowOnly = true;
         cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
@@ -1662,7 +1668,7 @@ function storeCallSummary(args) {
       const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
       const hasUnhitEntryDynIdx = !!(cacheEntry.unhitEntryDynIdx && cacheEntry.unhitEntryDynIdx.length > 0);
       const hasSiteCtxGuard = cacheEntry.requiredSiteCtx != null || cacheEntry.requiredTopInLoop != null;
-      const needListSlot = !!(isPassCacheStore || effObservedPromiseBox || exactNoOpFlowReplay || hasSiteCtxGuard || hasStackAllocChecks || hasRecvAllocChecks || cacheEntry.requiredAllowDeepFalse || hasTaintReachChecks || hasRecencyJoinChecks || hasSaveOnlyFieldChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
+      const needListSlot = !!(isPassCacheStore || effObservedPromiseBox || exactNoOpFlowReplay || hasSideOutputs || hasSiteCtxGuard || hasStackAllocChecks || hasRecvAllocChecks || cacheEntry.requiredAllowDeepFalse || hasTaintReachChecks || hasRecencyJoinChecks || hasSaveOnlyFieldChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
       if (isPureStore && anyPathAllowed && hasPureKeys) {
         storeMapSlot(storeTargetMap, getPureAnyPathKey(), cacheEntry, !!(testedSymsForEntry || needListSlot), 2);
       } else if (isPureStore) {
@@ -1701,6 +1707,7 @@ function storeCallSummary(args) {
           effThrownClean && !splitSummaries && !freshEnvSnapshot &&
           !thrownHasCallScopedRef && !hasRequiredEntryDynIdx && !hasSaveOnlyFieldChecks &&
           !cachedExitDynIdx && !cacheEntry.exactFlowOnly && !exactNoOpFlowReplay &&
+          !hasSideOutputs &&
           !cacheEntry.hoistedRecency && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
           (cacheEntry.heapClean || cacheEntry.writtenPatch || cacheEntry.writtenFieldPatch || cacheEntry.deletedKeys)
         );

@@ -1309,6 +1309,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     pathObs: 0,
     pathPruned: 0,
     sinkObs: 0,
+    sideOutput: 0,
     mutSeq: 0,
     mutCount: 0,
     userInvoke: 0,

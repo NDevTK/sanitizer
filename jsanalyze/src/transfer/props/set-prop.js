@@ -780,6 +780,7 @@ function createSetProp(deps, hooks) {
           }
           if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
             ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+            ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
           }
           let registeredOnHandler = false;
           for (const variant of variants) {
@@ -886,6 +887,7 @@ function createSetProp(deps, hooks) {
 
     if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
       ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     }
     let registeredOnHandler = false;
     for (const variant of variants) {

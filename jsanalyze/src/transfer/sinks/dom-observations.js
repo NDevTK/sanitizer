@@ -60,6 +60,7 @@ function createDomObservations(deps) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const isSetAttrNS = instr.methodName === 'setAttributeNS';
     const attrIdx = isSetAttrNS ? 1 : 0;
     const argKey = (argValues.length > attrIdx && argValues[attrIdx] && argValues[attrIdx].kind === D.V.CONCRETE)
@@ -123,6 +124,7 @@ function createDomObservations(deps) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
     const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
@@ -263,6 +265,7 @@ function createDomObservations(deps) {
       if (sinkInfo && sinkInfo.type === 'html') { htmlType = tn; break; }
     }
     if (!htmlType) return;
+    ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     const ihFile = loc ? loc.file : null;
     const ihPos = loc ? loc.pos : null;
     const list = ctx.innerHtmlAssignments;

@@ -781,16 +781,22 @@ function createCallSites(deps) {
     let xhrExtraKey = '';
     const ceff = resolvedMeta && resolvedMeta.effect;
     if (ceff && ceff.kind === 'network-request') {
-      if (ceff.transport === 'XMLHttpRequest' &&
-          ceff.xhrOp === 'setRequestHeader' &&
-          argValues.length > 0 && argValues[0] &&
-          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
-      } else if (ceff.transport === 'NodeClientRequest' &&
-          ceff.reqOp === 'setHeader' &&
-          argValues.length > 0 && argValues[0] &&
-          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
-        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+      const singleRecvId = (thisValue && thisValue.kind === D.V.OBJECT && thisValue.objId)
+        ? thisValue.objId : '';
+      if (ceff.transport === 'XMLHttpRequest' && ceff.xhrOp) {
+        if (singleRecvId) xhrExtraKey += '|xhr=' + singleRecvId;
+        if (ceff.xhrOp === 'setRequestHeader' &&
+            argValues.length > 0 && argValues[0] &&
+            argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + argValues[0].value.toLowerCase();
+        }
+      } else if (ceff.transport === 'NodeClientRequest' && ceff.reqOp) {
+        if (singleRecvId) xhrExtraKey += '|req=' + singleRecvId;
+        if (ceff.reqOp === 'setHeader' &&
+            argValues.length > 0 && argValues[0] &&
+            argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+          xhrExtraKey += '|hdr=' + argValues[0].value.toLowerCase();
+        }
       }
     }
     const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
@@ -802,6 +808,11 @@ function createCallSites(deps) {
       ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
       ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
+    } else if (resolvedMeta.targetType &&
+        (resolvedMeta.returnType === 'HTMLStyleElement' ||
+         resolvedMeta.prop === 'appendChild' || resolvedMeta.prop === 'append')) {
+      ctx.epochs.sideOutput = (ctx.epochs.sideOutput || 0) + 1;
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {

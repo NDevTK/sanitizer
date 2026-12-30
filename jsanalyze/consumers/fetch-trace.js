@@ -278,6 +278,7 @@ function fromTrace(t, options) {
         lowerKeyToCanon: Object.create(null),
         headerPaths: Object.create(null),
         headerPathSets: Object.create(null),
+        headerObjIds: Object.create(null),
         bodies: [],
         extraValues: [],
       };
@@ -317,7 +318,10 @@ function fromTrace(t, options) {
               const k = keyStrs.values[ki];
               const lk = k.toLowerCase();
               const prevPaths = epoch.headerPaths[lk];
-              const exclusive = !!(curPath && Array.isArray(prevPaths) &&
+              const prevOids = epoch.headerObjIds[lk];
+              const disjointOids = !!(prevOids && prevOids.size > 0 &&
+                objIds.every(id => !prevOids.has(id)));
+              const exclusive = disjointOids || !!(curPath && Array.isArray(prevPaths) &&
                 prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
               if (exclusive && epoch.lowerKeyToCanon[lk]) {
                 const canon = epoch.lowerKeyToCanon[lk];
@@ -329,6 +333,8 @@ function fromTrace(t, options) {
                 epoch.headerPaths[lk] = [];
                 epoch.headerPathSets[lk] = new Set();
               }
+              if (!epoch.headerObjIds[lk]) epoch.headerObjIds[lk] = new Set();
+              for (let oi = 0; oi < objIds.length; oi++) epoch.headerObjIds[lk].add(objIds[oi]);
               const pKey = curPath || '';
               if (!epoch.headerPathSets[lk].has(pKey)) {
                 epoch.headerPathSets[lk].add(pKey);
