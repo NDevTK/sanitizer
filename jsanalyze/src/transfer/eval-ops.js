@@ -514,9 +514,14 @@ function createEvalOps(deps) {
         }
       }
     }
-    if (op === '+' && result && result.kind === D.V.OPAQUE && result.typeName === 'String' &&
-        result.freshExpando &&
-        !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null) {
+    const canMintSk = !!(op === '+' && result && result.kind === D.V.OPAQUE && result.typeName === 'String' &&
+        !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null && (
+          result.freshExpando ||
+          (result.strPattern && (result.strPattern.prefix || result.strPattern.suffix) &&
+           !(ctx.step && ctx.step.inLoopBlock) &&
+           !(state.callStack && state.callStack.some(f => f && f.inLoop)))
+        ));
+    if (canMintSk) {
       const skId = siteObjId(ctx, state, instr, 'sk');
       if (ctx.alloc.seenSingletonKeyIds.has(skId)) {
         ctx.alloc.multiSingletonKeyIds.add(skId);
@@ -524,6 +529,15 @@ function createEvalOps(deps) {
         ctx.alloc.seenSingletonKeyIds.add(skId);
         if (result.strPattern) {
           ctx.alloc.singletonKeyPatterns.set(skId, result.strPattern);
+        }
+        if (ctx.alloc.fnMintedSkIds && ctx.walk && Array.isArray(ctx.walk.fnStack)) {
+          for (let fi = 0; fi < ctx.walk.fnStack.length; fi++) {
+            const fObj = ctx.walk.fnStack[fi];
+            if (!fObj || !fObj.id) continue;
+            let s = ctx.alloc.fnMintedSkIds.get(fObj.id);
+            if (!s) { s = new Set(); ctx.alloc.fnMintedSkIds.set(fObj.id, s); }
+            s.add(skId);
+          }
         }
         result = Object.freeze(Object.assign({}, result, { singletonKeyId: skId }));
       }

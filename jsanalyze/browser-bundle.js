@@ -4856,9 +4856,24 @@ const BROWSER_PATCH = {
         surroundContents:      { args: [{}] },
         cloneRange:            { returnType: 'Range' },
         detach:                {},
-        getBoundingClientRect: { returnType: 'Object' },
+        getBoundingClientRect: { returnType: 'DOMRect' },
         getClientRects:        { returnType: 'Array' },
         toString:              { returnType: 'String' },
+      },
+    },
+    DOMRect: {
+      props: {
+        x:      { readType: 'Number' },
+        y:      { readType: 'Number' },
+        width:  { readType: 'Number' },
+        height: { readType: 'Number' },
+        top:    { readType: 'Number' },
+        right:  { readType: 'Number' },
+        bottom: { readType: 'Number' },
+        left:   { readType: 'Number' },
+      },
+      methods: {
+        toJSON: { returnType: 'Object' },
       },
     },
     Performance: {
@@ -5247,6 +5262,27 @@ const BROWSER_PATCH = {
         transitionDelay:    { readType: 'String' },
         animationDuration:  { readType: 'String' },
         animationDelay:     { readType: 'String' },
+        overflow:           { readType: 'String' },
+        overflowX:          { readType: 'String' },
+        overflowY:          { readType: 'String' },
+        borderTopWidth:     { readType: 'String' },
+        borderRightWidth:   { readType: 'String' },
+        borderBottomWidth:  { readType: 'String' },
+        borderLeftWidth:    { readType: 'String' },
+        marginTop:          { readType: 'String' },
+        marginRight:        { readType: 'String' },
+        marginBottom:       { readType: 'String' },
+        marginLeft:         { readType: 'String' },
+        paddingTop:         { readType: 'String' },
+        paddingRight:       { readType: 'String' },
+        paddingBottom:      { readType: 'String' },
+        paddingLeft:        { readType: 'String' },
+        boxSizing:          { readType: 'String' },
+        zIndex:             { readType: 'String' },
+        willChange:         { readType: 'String' },
+        pointerEvents:      { readType: 'String' },
+        fontSize:           { readType: 'String' },
+        lineHeight:         { readType: 'String' },
       },
       methods: {
         setProperty:         { args: [{}, { sink: 'css', severity: 'low', exploit: 'css-injection' }] },
@@ -5368,7 +5404,7 @@ const BROWSER_PATCH = {
         replaceWith:       {},
         replaceChildren:   {},
         remove:            {},
-        getBoundingClientRect: { returnType: 'Object' },
+        getBoundingClientRect: { returnType: 'DOMRect' },
         getClientRects:        { returnType: 'Array' },
         scrollIntoView:        {},
         scroll:                {},
@@ -5400,7 +5436,7 @@ const BROWSER_PATCH = {
         autofocus:         { readType: 'Boolean' },
         inert:             { readType: 'Boolean' },
         tabIndex:          { readType: 'Number' },
-        offsetParent:      { readType: 'Element', nullable: true },
+        offsetParent:      { readType: 'HTMLElement', nullable: true },
         offsetTop:         { readType: 'Number' },
         offsetLeft:        { readType: 'Number' },
         offsetWidth:       { readType: 'Number' },
@@ -55559,7 +55595,52 @@ function callStackContains(state, frame, outFlags) {
   const hasFreshCapScalar = !!frame.hasFreshCapScalar;
   const hasFreshWidenedScalar = !!frame.hasFreshWidenedScalar;
   const hasFreshThisProgress = !!frame.hasFreshThisProgress;
-  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
+  let hasDecreasingArrMeasure = false;
+  let decreasingArrReason = null;
+  if (seenSameFn && frame.argArrMeasures && frame.argArrMeasures.size > 0 &&
+      sameFnAncestors && sameFnAncestors.length > 0 &&
+      !(frame.hasOpaqueArg && ancestorHasOpaqueArg)) {
+    for (const [slotIdx, curM] of frame.argArrMeasures) {
+      let minAncLen = Infinity;
+      let minAncElem0Len = Infinity;
+      let ancElem0Strs = null;
+      for (let ai = 0; ai < sameFnAncestors.length; ai++) {
+        const af = sameFnAncestors[ai];
+        const am = af && af.argArrMeasures ? af.argArrMeasures.get(slotIdx) : null;
+        if (!am) continue;
+        if (typeof am.len === 'number' && am.len < minAncLen) minAncLen = am.len;
+        if (am.elem0Strs && am.elem0MaxLen < minAncElem0Len) minAncElem0Len = am.elem0MaxLen;
+        if (am.elem0Strs) {
+          if (!ancElem0Strs) ancElem0Strs = [];
+          for (let si = 0; si < am.elem0Strs.length; si++) ancElem0Strs.push(am.elem0Strs[si]);
+        }
+      }
+      if (typeof curM.len === 'number' && minAncLen !== Infinity && curM.len < minAncLen) {
+        hasDecreasingArrMeasure = true;
+        decreasingArrReason = 'decreasingArrLen:' + slotIdx + ':' + curM.len + '<' + minAncLen;
+        break;
+      }
+      if (curM.elem0Strs && curM.elem0Strs.length > 0 && minAncElem0Len !== Infinity &&
+          curM.elem0MaxLen < minAncElem0Len && ancElem0Strs && ancElem0Strs.length > 0) {
+        let allSubstr = true;
+        for (let ci = 0; ci < curM.elem0Strs.length; ci++) {
+          const cs = curM.elem0Strs[ci];
+          let matched = false;
+          for (let ai = 0; ai < ancElem0Strs.length; ai++) {
+            const as = ancElem0Strs[ai];
+            if (cs.length < as.length && as.indexOf(cs) !== -1) { matched = true; break; }
+          }
+          if (!matched) { allSubstr = false; break; }
+        }
+        if (allSubstr) {
+          hasDecreasingArrMeasure = true;
+          decreasingArrReason = 'decreasingArrElem0:' + slotIdx;
+          break;
+        }
+      }
+    }
+  }
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasDecreasingArrMeasure) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -55578,7 +55659,7 @@ function callStackContains(state, frame, outFlags) {
     (!frame.argObjIds || frame.argObjIds.size === 0));
   const hasCallableToNonCallableDrop = !!(seenSameFn && !ancestorHadNonCallableArg &&
     ancestorHadCallableArg && !frame.argHasCallable);
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag && !hasDecreasingArrMeasure) {
     if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -55593,7 +55674,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasDecreasingArrMeasure) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -55763,7 +55844,7 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag && !hasDecreasingArrMeasure) {
         if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
         return true;
       }
@@ -55773,6 +55854,7 @@ function callStackContains(state, frame, outFlags) {
           : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
           : hasFreshArgFn ? ('freshArgFn:' + freshArgFnId)
           : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
+          : hasDecreasingArrMeasure ? decreasingArrReason
           : hasScalarToArrayNorm ? 'scalarToArrayNorm'
           : hasObjToNonObjDrop ? 'objToNonObjDrop'
           : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
@@ -55787,6 +55869,7 @@ function callStackContains(state, frame, outFlags) {
       : hasFreshWidenedScalar ? 'freshWidenedScalar'
       : hasFreshThisProgress ? 'freshThisProgress'
       : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
+      : hasDecreasingArrMeasure ? decreasingArrReason
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
       : hasObjToNonObjDrop ? 'objToNonObjDrop'
       : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
@@ -79921,6 +80004,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     seenSingletonKeyIds: new Set(),
     multiSingletonKeyIds: new Set(),
     singletonKeyPatterns: new Map(),
+    fnMintedSkIds: new Map(),
     nextExactHoleId: 0,
     rootHeapIds: new WeakMap(),
     rootHeapIdSeq: 0,
@@ -80032,6 +80116,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const walk = Object.seal({
     walkDepth: 0,
     inRecPass1: 0,
+    activeRecScopes: [],
     activeArgsCount: new Map(),
     invokedFns: new Set(),
     syncInvokedZeroArgFns: new Set(),
@@ -104839,9 +104924,14 @@ function createEvalOps(deps) {
         }
       }
     }
-    if (op === '+' && result && result.kind === D.V.OPAQUE && result.typeName === 'String' &&
-        result.freshExpando &&
-        !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null) {
+    const canMintSk = !!(op === '+' && result && result.kind === D.V.OPAQUE && result.typeName === 'String' &&
+        !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null && (
+          result.freshExpando ||
+          (result.strPattern && (result.strPattern.prefix || result.strPattern.suffix) &&
+           !(ctx.step && ctx.step.inLoopBlock) &&
+           !(state.callStack && state.callStack.some(f => f && f.inLoop)))
+        ));
+    if (canMintSk) {
       const skId = siteObjId(ctx, state, instr, 'sk');
       if (ctx.alloc.seenSingletonKeyIds.has(skId)) {
         ctx.alloc.multiSingletonKeyIds.add(skId);
@@ -104849,6 +104939,15 @@ function createEvalOps(deps) {
         ctx.alloc.seenSingletonKeyIds.add(skId);
         if (result.strPattern) {
           ctx.alloc.singletonKeyPatterns.set(skId, result.strPattern);
+        }
+        if (ctx.alloc.fnMintedSkIds && ctx.walk && Array.isArray(ctx.walk.fnStack)) {
+          for (let fi = 0; fi < ctx.walk.fnStack.length; fi++) {
+            const fObj = ctx.walk.fnStack[fi];
+            if (!fObj || !fObj.id) continue;
+            let s = ctx.alloc.fnMintedSkIds.get(fObj.id);
+            if (!s) { s = new Set(); ctx.alloc.fnMintedSkIds.set(fObj.id, s); }
+            s.add(skId);
+          }
         }
         result = Object.freeze(Object.assign({}, result, { singletonKeyId: skId }));
       }
@@ -156443,6 +156542,37 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
         ? activeResume.recPassSnap
         : snapshotCtxForRecPass(ctx))
     : null;
+  const recScope = ownRecFixpoint
+    ? ((activeResume && activeResume.recScope) ? activeResume.recScope : { entries: [] })
+    : null;
+  let recScopePushed = false;
+  const pushRecScope = () => {
+    if (recScope && !recScopePushed && ctx && ctx.walk && ctx.walk.activeRecScopes) {
+      ctx.walk.activeRecScopes.push(recScope);
+      recScopePushed = true;
+    }
+  };
+  const popRecScope = (commitToParent) => {
+    if (recScope && recScopePushed && ctx && ctx.walk && ctx.walk.activeRecScopes) {
+      const scopes = ctx.walk.activeRecScopes;
+      if (scopes.length > 0 && scopes[scopes.length - 1] === recScope) {
+        scopes.pop();
+      } else {
+        const idx = scopes.lastIndexOf(recScope);
+        if (idx >= 0) scopes.splice(idx, 1);
+      }
+      recScopePushed = false;
+      if (commitToParent && recScope.entries.length > 0) {
+        if (scopes.length > 0) {
+          const parentEntries = scopes[scopes.length - 1].entries;
+          for (let ri = 0; ri < recScope.entries.length; ri++) {
+            parentEntries.push(recScope.entries[ri]);
+          }
+        }
+        recScope.entries.length = 0;
+      }
+    }
+  };
   const snapshotCtxSideEffects = () => {
     let pwLens = null;
     if (ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
@@ -156866,6 +156996,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             cacheArgsFp,
             ownRecFixpoint,
             recPassSnap,
+            recScope,
             sessionBox,
             preActId,
             walkInit,
@@ -157266,6 +157397,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     }
   };
   const slicedReturn = () => {
+    popRecScope(false);
     propagateAllocGuardsToParent();
     if (ctx && ctx.profiler) profilerRecordSummaryStoreSkip(ctx.profiler, calleeFn, 'sliced');
     ctx.step.instrSliced = true;
@@ -157362,7 +157494,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       if (loopAnc) { deferToPass1Anc(loopAnc); return false; }
       activeResume = null;
       completedResume = null;
-      rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs);
+      rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs, recScope);
       ownRecFixpoint.obs = createRecPassObs();
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;
@@ -157516,6 +157648,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   }
   return finishPostFixpoint();
   };
+  pushRecScope();
   const firstWalkRaw = runCalleeWalk(!!ownRecFixpoint);
   if (firstWalkRaw && typeof firstWalkRaw.then === 'function') {
     return firstWalkRaw.then(afterFirstWalk);
@@ -157523,6 +157656,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   return afterFirstWalk(firstWalkRaw);
 
   function finishPostFixpoint() {
+  popRecScope(true);
   let ancestorCutoffsClean = true;
   let passCacheStoreRf = null;
   let cutoffStoreRf = null;
@@ -168369,6 +168503,7 @@ module.exports = Object.freeze({
 'use strict';
 
 const D = require('../../domain.js');
+const BOUNDS = require('../../bounds.js');
 const {
   findEnclosingSccHead,
   findOutermostRecFixpointFrame,
@@ -169538,6 +169673,46 @@ function buildRecursionFrame(args) {
     calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
   );
   const effUsesThis = !!(calleeEff.usesThis && !fluentReturnThis);
+  let argArrMeasures = null;
+  if (effArgsForCall && effArgsForCall.length > 0 && state && state.heap) {
+    for (let ai = 0; ai < effArgsForCall.length; ai++) {
+      if (isArgDeadForRec(ai)) continue;
+      const av = effArgsForCall[ai];
+      if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
+      const ac = D.overlayGetRaw(state.heap, av.objId);
+      if (!ac || ac.kind !== 'Array' || !ac.fields) continue;
+      if (D.cellMeta(ac, 'widened') || D.cellMeta(ac, 'any') ||
+          D.cellMeta(ac, 'computedWrite') || D.cellMeta(ac, 'opaqueSource')) {
+        continue;
+      }
+      const lv = ac.fields.length;
+      const len = (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+          Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS)
+        ? lv.value : null;
+      let elem0Strs = null;
+      let elem0MaxLen = 0;
+      const e0 = ac.fields['0'];
+      if (e0 && e0.kind === D.V.CONCRETE && typeof e0.value === 'string' &&
+          e0.value.length <= BOUNDS.CONCRETE_STRING_FOLD_LIMIT) {
+        elem0Strs = [e0.value];
+        elem0MaxLen = e0.value.length;
+      } else if (e0 && e0.kind === D.V.ONE_OF && e0.typeName === 'string' &&
+          Array.isArray(e0.values) && e0.values.length > 0) {
+        let ok = true;
+        let ml = 0;
+        for (let ei = 0; ei < e0.values.length; ei++) {
+          const sv = e0.values[ei];
+          if (typeof sv !== 'string' || sv.length > BOUNDS.CONCRETE_STRING_FOLD_LIMIT) { ok = false; break; }
+          if (sv.length > ml) ml = sv.length;
+        }
+        if (ok) { elem0Strs = e0.values; elem0MaxLen = ml; }
+      }
+      if (len !== null || elem0Strs !== null) {
+        if (!argArrMeasures) argArrMeasures = new Map();
+        argArrMeasures.set(ai, { len, elem0Strs, elem0MaxLen });
+      }
+    }
+  }
   const recursionFrame = {
     _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
@@ -169559,6 +169734,7 @@ function buildRecursionFrame(args) {
     argObjIds,
     argObjSites,
     nonEmptyArgObjSites,
+    argArrMeasures,
     argIntrinsicIds: isRecursive ? argIntrinsicIds : (hasLazyIntrinsicInputs ? null : EMPTY_INTRINSIC_SET),
     argScalars,
     argFnIds,
@@ -169570,7 +169746,7 @@ function buildRecursionFrame(args) {
     hasFreshCapScalar,
     hasFreshWidenedScalar: !!hasFreshWidenedScalar,
     hasFreshThisProgress,
-    multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0)),
+    multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0) || argArrMeasures),
     thisProgressKey,
     thisEntryHeap,
     argVals: effArgsForCall ? effArgsForCall.slice() : [],
@@ -170579,38 +170755,72 @@ function snapshotCtxForRecPass(ctx) {
   };
 }
 
-function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
+function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs, recScope) {
   if (!snap) return;
   ctx.epochs.recRollback = (ctx.epochs.recRollback || 0) + 1;
   if (!preserveSideOutputs) {
-    if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
-    truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
-    if (ctx.dedup.activatedAnchorCells) truncateCollectionToSize(ctx.dedup.activatedAnchorCells, snap.activatedAnchorSize);
+    let sideOutputsTruncated = false;
+    if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) { ctx.taintFlows.length = snap.taintFlowsLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.emittedFlowsByKey && ctx.dedup.emittedFlowsByKey.size > snap.emittedFlowSize) {
+      truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.dedup.activatedAnchorCells && ctx.dedup.activatedAnchorCells.size > snap.activatedAnchorSize) {
+      truncateCollectionToSize(ctx.dedup.activatedAnchorCells, snap.activatedAnchorSize);
+      sideOutputsTruncated = true;
+    }
     if (ctx.dedup.pendingDetachedAnchorFlows) {
       if (!snap.anchorLens) {
-        ctx.dedup.pendingDetachedAnchorFlows.clear();
+        if (ctx.dedup.pendingDetachedAnchorFlows.size > 0) {
+          ctx.dedup.pendingDetachedAnchorFlows.clear();
+          sideOutputsTruncated = true;
+        }
       } else {
         for (const [k, arr] of Array.from(ctx.dedup.pendingDetachedAnchorFlows.entries())) {
           const prevLen = snap.anchorLens.get(k);
-          if (prevLen === undefined) ctx.dedup.pendingDetachedAnchorFlows.delete(k);
-          else if (arr && arr.length > prevLen) arr.length = prevLen;
+          if (prevLen === undefined) { ctx.dedup.pendingDetachedAnchorFlows.delete(k); sideOutputsTruncated = true; }
+          else if (arr && arr.length > prevLen) { arr.length = prevLen; sideOutputsTruncated = true; }
         }
       }
     }
     ctx.epochs.flowEmit = snap.flowEmitCount;
     ctx.epochs.flowChanged = snap.flowChangedCount;
-    if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
-    truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
-    if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
-    if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
-    if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
-    truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
-    if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
-    truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
-    if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
-    truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
-    truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
-    truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+    if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) { ctx.taintEscapes.length = snap.taintEscapesLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.taintEscapesByKey && ctx.dedup.taintEscapesByKey.size > snap.taintEscapeSize) {
+      truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) { ctx.innerHtmlAssignments.length = snap.innerHtmlLen; sideOutputsTruncated = true; }
+    if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) { ctx.walkedHtmlSites.length = snap.walkedHtmlLen; sideOutputsTruncated = true; }
+    if (ctx.calls && ctx.calls.length > snap.callsLen) { ctx.calls.length = snap.callsLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.callsByKey && ctx.dedup.callsByKey.size > snap.callKeysSize) {
+      truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) { ctx.domMutations.length = snap.domMutLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.domMutationsByKey && ctx.dedup.domMutationsByKey.size > snap.domMutKeysSize) {
+      truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.events.registeredCallbacks.length > snap.regCbsLen) { ctx.events.registeredCallbacks.length = snap.regCbsLen; sideOutputsTruncated = true; }
+    if (ctx.events.registeredCallbackKeys.size > snap.regCbKeysSize) {
+      truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.events.registeredCallbackBySite.size > snap.regCbBySiteSize) {
+      truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.events.registeredCallbackByBaseSite.size > snap.regCbByBaseSiteSize) {
+      truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+      sideOutputsTruncated = true;
+    }
+    if (sideOutputsTruncated && recScope && Array.isArray(recScope.entries) && recScope.entries.length > 0) {
+      for (let ri = 0; ri < recScope.entries.length; ri++) {
+        recScope.entries[ri]._sideOutputsRolledBack = true;
+      }
+      recScope.entries.length = 0;
+    }
   }
   if (ctx.tamper.protoWrites) {
     if (!snap.protoLens) {
@@ -171971,7 +172181,7 @@ function createSummaryKeyBuilder(deps, hooks) {
     };
     const exactFlowOk = (e) => {
       if (!e || !e.exactFlowOnly) return true;
-      if (e.exactFlowRollbackEpoch !== (ctx.epochs.recRollback || 0)) return false;
+      if (e._sideOutputsRolledBack) return false;
       if (e.exactFlowTaintArr !== ctx.taintFlows) return false;
       if (e.exactFlowTaintEnabled !== (ctx.taintEnabled !== false)) return false;
       return e.exactFlowInputKey === getFlowInputKey();
@@ -172339,12 +172549,11 @@ function lookupCallSummary(summaryMeta, callArgs) {
     // Cheap O(1) guards checked BEFORE heap cell / slot comparisons so
     // non-matching entries reject immediately without touching the heap.
     const curPromiseEpoch = preEp.hasPromiseBoxes ? preEp.promiseEpoch : -1;
-    const curRollbackEpoch = ctx.epochs.recRollback || 0;
     const cheapGuardsOk = (e) => {
-      if (e.requiredRollbackEpoch !== undefined && e.requiredRollbackEpoch !== curRollbackEpoch) {
+      if (e._sideOutputsRolledBack) {
         if (trackMiss) {
           lastGuardReason = 'rollbackDiff';
-          if (needGuardDetail) lastGuardDetail = 'rollback:' + e.requiredRollbackEpoch + '->' + curRollbackEpoch;
+          if (needGuardDetail) lastGuardDetail = 'rollback:scoped';
         }
         return false;
       }
@@ -173615,6 +173824,12 @@ function lookupCallSummary(summaryMeta, callArgs) {
     else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id, forInKey: activeForInKey || null, heapTag: getHeapTag() }, missDetail);
   }
   if (cacheHit) {
+    if (ctx && ctx.alloc && ctx.alloc.fnMintedSkIds && calleeFn && calleeFn.id) {
+      const mintedSks = ctx.alloc.fnMintedSkIds.get(calleeFn.id);
+      if (mintedSks && mintedSks.size > 0) {
+        for (const msk of mintedSks) ctx.alloc.multiSingletonKeyIds.add(msk);
+      }
+    }
     if (calleeResult && calleeResult.requiredPromiseEpoch !== undefined && ctx && ctx.frame) {
       ctx.frame.observedPromiseBox = true;
     }
@@ -176876,11 +177091,17 @@ function maybeAttachSubIdx(list, firstId) {
 
 function putMapSlot(map, k, entry, appendList, keyMaskBit) {
   if (keyMaskBit) map._keyMask = (map._keyMask || 0) | keyMaskBit;
-  const prev = map.get(k);
+  let prev = map.get(k);
+  if (prev && !Array.isArray(prev) && prev._sideOutputsRolledBack) prev = undefined;
   const needList = appendList || (entry && entry.requiredJobKey !== undefined);
   if (!needList && !Array.isArray(prev)) { map.set(k, entry); return; }
   const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
   if (Array.isArray(prev)) {
+    let writeIdx = 0;
+    for (let i = 0; i < prev.length; i++) {
+      if (prev[i] && !prev[i]._sideOutputsRolledBack) prev[writeIdx++] = prev[i];
+    }
+    if (writeIdx < prev.length) prev.length = writeIdx;
     if (preferFront) prev.unshift(entry);
     else prev.push(entry);
   } else if (prev) {
@@ -177468,6 +177689,10 @@ function promoteConvergedPassCache(rf, headCtx, headObsReplayList, ctx) {
             mergeFailed = true;
             return null;
           }
+        }
+        if ((c.hasSideOutputs || c.exactFlowOnly) && ctx && ctx.walk &&
+            ctx.walk.activeRecScopes && ctx.walk.activeRecScopes.length > 0) {
+          ctx.walk.activeRecScopes[ctx.walk.activeRecScopes.length - 1].entries.push(c);
         }
         clones.set(orig, c);
       }
@@ -178266,11 +178491,9 @@ function storeCallSummary(args) {
       }
       if (hasSideOutputs) {
         cacheEntry.hasSideOutputs = true;
-        cacheEntry.requiredRollbackEpoch = ctx.epochs.recRollback || 0;
       }
       if (exactNoOpFlowReplay) {
         cacheEntry.exactFlowOnly = true;
-        cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
         cacheEntry.exactFlowTaintArr = ctx.taintFlows;
         cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
         cacheEntry.exactFlowInputKey = getFlowInputKey();
@@ -178284,6 +178507,10 @@ function storeCallSummary(args) {
         !deferredOwnRecFixpoint && !exactNoOpFlowReplay &&
         Array.isArray(passCacheHitList) && passCacheHitList.length > 0;
       const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
+      if ((hasSideOutputs || exactNoOpFlowReplay) && !isPassCacheStore &&
+          ctx && ctx.walk && ctx.walk.activeRecScopes && ctx.walk.activeRecScopes.length > 0) {
+        ctx.walk.activeRecScopes[ctx.walk.activeRecScopes.length - 1].entries.push(cacheEntry);
+      }
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
         if (!siteFreeCtx) cacheEntry.requiredSiteCtx = calleeSiteContextKey(state, calleeFn.id, cacheEntry.siteAllocDepthFns, cacheEntry.siteCtxFlags);
@@ -185093,6 +185320,16 @@ function createGetIndex(deps, hooks) {
     // default %Function.prototype% -> %Object.prototype%).
     if (obj && (obj.kind === D.V.CLOSURE || obj.boundCall) && obj.fnCell) {
       const fnCell = D.overlayGet(state.heap, obj.fnCell);
+      if (fnCell && key && key.singletonKeyId && ctx && ctx.alloc &&
+          !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId) &&
+          !D.cellMeta(fnCell, 'any') && !D.cellMeta(fnCell, 'widened') &&
+          !D.cellMeta(fnCell, 'opaqueSource') && !D.cellMeta(fnCell, 'hasAccessor') &&
+          !(fnCell.getters && Object.keys(fnCell.getters).length > 0)) {
+        const skVal = D.cellMeta(fnCell, 'sk:' + key.singletonKeyId);
+        if (skVal && skVal.kind !== D.V.BOTTOM) {
+          return D.setReg(state, instr.dest, skVal);
+        }
+      }
       const readPatFn = strPatternOfKey(key);
       const keyCouldBeSymFn = !!(key && key.kind !== D.V.BOTTOM &&
         D.disjunctVariants(key).some(kv => kv && (kv.kind === D.V.TOP ||
@@ -186901,6 +187138,48 @@ function createGetPropOpaque(deps, hooks) {
             ));
           if (!hasCustomElDef && !hasUntrackedDomWrite()) {
             return D.concrete(undefined, undefined, loc);
+          }
+        }
+        // WHATWG DOM §4.9 / CSSOM View §7: subtype-only WebIDL geometry and
+        // traversal properties read on a general `Node` (or `Element`) resolve
+        // to the subtype's WebIDL return type or `undefined` when the node is
+        // not that subtype (never arbitrary untyped `O:?` or falsy primitives),
+        // provided no own expando, untracked DOM write, or prototype override
+        // shadows the property.
+        if (!ownCellUnknown && (obj.typeName === 'Node' || obj.typeName === 'Element') &&
+            !(obj.labels && obj.labels.size > 0) &&
+            (instr.propName === 'offsetParent' ||
+             instr.propName === 'offsetWidth' || instr.propName === 'offsetHeight' ||
+             instr.propName === 'offsetTop' || instr.propName === 'offsetLeft' ||
+             (obj.typeName === 'Node' && (
+               instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+               instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
+               instr.propName === 'clientWidth' || instr.propName === 'clientHeight' ||
+               instr.propName === 'clientTop' || instr.propName === 'clientLeft' ||
+               instr.propName === 'scrollWidth' || instr.propName === 'scrollHeight' ||
+               instr.propName === 'scrollTop' || instr.propName === 'scrollLeft' ||
+               instr.propName === 'host'
+             )))) {
+          const subType = instr.propName === 'host' ? 'ShadowRoot' : 'HTMLElement';
+          const subDesc = TDB.lookupProp(db, subType, instr.propName);
+          if (subDesc && subDesc.readType && !subDesc.sink && !subDesc.source &&
+              !hasUntrackedDomWrite()) {
+            const subProtoHit = lookupUserBuiltinProto(ctx, state, subType, instr.propName, undefined, loc);
+            let sv = D.opaque(obj.assumptionIds || [], subDesc.readType, loc, obj.labels);
+            const extAdCell = state && state.heap
+              ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted')
+              : null;
+            const extAd = !!(extAdCell && extAdCell.fields && extAdCell.fields.extDocAdopted);
+            if (!extAd && obj.domMainDoc === true &&
+                (instr.propName === 'offsetParent' || instr.propName === 'host' ||
+                 instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+                 instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild')) {
+              sv = Object.freeze(Object.assign({}, sv, { domMainDoc: true }));
+            }
+            const parts = [sv, D.concrete(undefined, undefined, loc)];
+            if (subDesc.nullable === true) parts.push(D.concrete(null, 'null', loc));
+            if (subProtoHit && subProtoHit.kind !== D.V.BOTTOM) parts.push(subProtoHit);
+            return D.joinMany(parts, db);
           }
         }
         // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):
@@ -194924,8 +195203,18 @@ function createSetIndex(deps, hooks) {
               if (plainSkId && isSingleDomTarget) {
                 D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
               }
+              const isFnCellTarget = isFnDynTarget || cell.kind === 'Function' || cell.typeName === 'Function';
+              const fnKeySafeForSk = !isFnCellTarget || (
+                !cwKeyCouldMatchProp(keyMetaVal, 'length') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'name') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'prototype') &&
+                !cwKeyCouldMatchProp(keyMetaVal, '__proto__') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'arguments') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'caller')
+              );
               if (plainSkId && isSingleDomTarget && !cell.isSummary &&
-                  (cell.kind === 'Object' || cell.kind === 'object') &&
+                  (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Function') &&
+                  fnKeySafeForSk &&
                   !cell.frozen && !cell.nonExtensible &&
                   !(cell.getters && Object.keys(cell.getters).length > 0) &&
                   !D.cellMeta(cell, 'hasAccessor')) {

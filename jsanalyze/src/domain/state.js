@@ -874,7 +874,52 @@ function callStackContains(state, frame, outFlags) {
   const hasFreshCapScalar = !!frame.hasFreshCapScalar;
   const hasFreshWidenedScalar = !!frame.hasFreshWidenedScalar;
   const hasFreshThisProgress = !!frame.hasFreshThisProgress;
-  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
+  let hasDecreasingArrMeasure = false;
+  let decreasingArrReason = null;
+  if (seenSameFn && frame.argArrMeasures && frame.argArrMeasures.size > 0 &&
+      sameFnAncestors && sameFnAncestors.length > 0 &&
+      !(frame.hasOpaqueArg && ancestorHasOpaqueArg)) {
+    for (const [slotIdx, curM] of frame.argArrMeasures) {
+      let minAncLen = Infinity;
+      let minAncElem0Len = Infinity;
+      let ancElem0Strs = null;
+      for (let ai = 0; ai < sameFnAncestors.length; ai++) {
+        const af = sameFnAncestors[ai];
+        const am = af && af.argArrMeasures ? af.argArrMeasures.get(slotIdx) : null;
+        if (!am) continue;
+        if (typeof am.len === 'number' && am.len < minAncLen) minAncLen = am.len;
+        if (am.elem0Strs && am.elem0MaxLen < minAncElem0Len) minAncElem0Len = am.elem0MaxLen;
+        if (am.elem0Strs) {
+          if (!ancElem0Strs) ancElem0Strs = [];
+          for (let si = 0; si < am.elem0Strs.length; si++) ancElem0Strs.push(am.elem0Strs[si]);
+        }
+      }
+      if (typeof curM.len === 'number' && minAncLen !== Infinity && curM.len < minAncLen) {
+        hasDecreasingArrMeasure = true;
+        decreasingArrReason = 'decreasingArrLen:' + slotIdx + ':' + curM.len + '<' + minAncLen;
+        break;
+      }
+      if (curM.elem0Strs && curM.elem0Strs.length > 0 && minAncElem0Len !== Infinity &&
+          curM.elem0MaxLen < minAncElem0Len && ancElem0Strs && ancElem0Strs.length > 0) {
+        let allSubstr = true;
+        for (let ci = 0; ci < curM.elem0Strs.length; ci++) {
+          const cs = curM.elem0Strs[ci];
+          let matched = false;
+          for (let ai = 0; ai < ancElem0Strs.length; ai++) {
+            const as = ancElem0Strs[ai];
+            if (cs.length < as.length && as.indexOf(cs) !== -1) { matched = true; break; }
+          }
+          if (!matched) { allSubstr = false; break; }
+        }
+        if (allSubstr) {
+          hasDecreasingArrMeasure = true;
+          decreasingArrReason = 'decreasingArrElem0:' + slotIdx;
+          break;
+        }
+      }
+    }
+  }
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasDecreasingArrMeasure) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -893,7 +938,7 @@ function callStackContains(state, frame, outFlags) {
     (!frame.argObjIds || frame.argObjIds.size === 0));
   const hasCallableToNonCallableDrop = !!(seenSameFn && !ancestorHadNonCallableArg &&
     ancestorHadCallableArg && !frame.argHasCallable);
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag && !hasDecreasingArrMeasure) {
     if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -908,7 +953,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasDecreasingArrMeasure) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -1078,7 +1123,7 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag && !hasDecreasingArrMeasure) {
         if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
         return true;
       }
@@ -1088,6 +1133,7 @@ function callStackContains(state, frame, outFlags) {
           : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
           : hasFreshArgFn ? ('freshArgFn:' + freshArgFnId)
           : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
+          : hasDecreasingArrMeasure ? decreasingArrReason
           : hasScalarToArrayNorm ? 'scalarToArrayNorm'
           : hasObjToNonObjDrop ? 'objToNonObjDrop'
           : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
@@ -1102,6 +1148,7 @@ function callStackContains(state, frame, outFlags) {
       : hasFreshWidenedScalar ? 'freshWidenedScalar'
       : hasFreshThisProgress ? 'freshThisProgress'
       : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
+      : hasDecreasingArrMeasure ? decreasingArrReason
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
       : hasObjToNonObjDrop ? 'objToNonObjDrop'
       : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'

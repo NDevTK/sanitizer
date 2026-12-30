@@ -1534,8 +1534,18 @@ function createSetIndex(deps, hooks) {
               if (plainSkId && isSingleDomTarget) {
                 D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
               }
+              const isFnCellTarget = isFnDynTarget || cell.kind === 'Function' || cell.typeName === 'Function';
+              const fnKeySafeForSk = !isFnCellTarget || (
+                !cwKeyCouldMatchProp(keyMetaVal, 'length') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'name') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'prototype') &&
+                !cwKeyCouldMatchProp(keyMetaVal, '__proto__') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'arguments') &&
+                !cwKeyCouldMatchProp(keyMetaVal, 'caller')
+              );
               if (plainSkId && isSingleDomTarget && !cell.isSummary &&
-                  (cell.kind === 'Object' || cell.kind === 'object') &&
+                  (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Function') &&
+                  fnKeySafeForSk &&
                   !cell.frozen && !cell.nonExtensible &&
                   !(cell.getters && Object.keys(cell.getters).length > 0) &&
                   !D.cellMeta(cell, 'hasAccessor')) {

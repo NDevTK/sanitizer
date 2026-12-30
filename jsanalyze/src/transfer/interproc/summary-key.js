@@ -839,7 +839,7 @@ function createSummaryKeyBuilder(deps, hooks) {
     };
     const exactFlowOk = (e) => {
       if (!e || !e.exactFlowOnly) return true;
-      if (e.exactFlowRollbackEpoch !== (ctx.epochs.recRollback || 0)) return false;
+      if (e._sideOutputsRolledBack) return false;
       if (e.exactFlowTaintArr !== ctx.taintFlows) return false;
       if (e.exactFlowTaintEnabled !== (ctx.taintEnabled !== false)) return false;
       return e.exactFlowInputKey === getFlowInputKey();

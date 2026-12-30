@@ -3420,6 +3420,16 @@ function createGetIndex(deps, hooks) {
     // default %Function.prototype% -> %Object.prototype%).
     if (obj && (obj.kind === D.V.CLOSURE || obj.boundCall) && obj.fnCell) {
       const fnCell = D.overlayGet(state.heap, obj.fnCell);
+      if (fnCell && key && key.singletonKeyId && ctx && ctx.alloc &&
+          !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId) &&
+          !D.cellMeta(fnCell, 'any') && !D.cellMeta(fnCell, 'widened') &&
+          !D.cellMeta(fnCell, 'opaqueSource') && !D.cellMeta(fnCell, 'hasAccessor') &&
+          !(fnCell.getters && Object.keys(fnCell.getters).length > 0)) {
+        const skVal = D.cellMeta(fnCell, 'sk:' + key.singletonKeyId);
+        if (skVal && skVal.kind !== D.V.BOTTOM) {
+          return D.setReg(state, instr.dest, skVal);
+        }
+      }
       const readPatFn = strPatternOfKey(key);
       const keyCouldBeSymFn = !!(key && key.kind !== D.V.BOTTOM &&
         D.disjunctVariants(key).some(kv => kv && (kv.kind === D.V.TOP ||

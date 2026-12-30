@@ -1475,6 +1475,48 @@ function createGetPropOpaque(deps, hooks) {
             return D.concrete(undefined, undefined, loc);
           }
         }
+        // WHATWG DOM §4.9 / CSSOM View §7: subtype-only WebIDL geometry and
+        // traversal properties read on a general `Node` (or `Element`) resolve
+        // to the subtype's WebIDL return type or `undefined` when the node is
+        // not that subtype (never arbitrary untyped `O:?` or falsy primitives),
+        // provided no own expando, untracked DOM write, or prototype override
+        // shadows the property.
+        if (!ownCellUnknown && (obj.typeName === 'Node' || obj.typeName === 'Element') &&
+            !(obj.labels && obj.labels.size > 0) &&
+            (instr.propName === 'offsetParent' ||
+             instr.propName === 'offsetWidth' || instr.propName === 'offsetHeight' ||
+             instr.propName === 'offsetTop' || instr.propName === 'offsetLeft' ||
+             (obj.typeName === 'Node' && (
+               instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+               instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
+               instr.propName === 'clientWidth' || instr.propName === 'clientHeight' ||
+               instr.propName === 'clientTop' || instr.propName === 'clientLeft' ||
+               instr.propName === 'scrollWidth' || instr.propName === 'scrollHeight' ||
+               instr.propName === 'scrollTop' || instr.propName === 'scrollLeft' ||
+               instr.propName === 'host'
+             )))) {
+          const subType = instr.propName === 'host' ? 'ShadowRoot' : 'HTMLElement';
+          const subDesc = TDB.lookupProp(db, subType, instr.propName);
+          if (subDesc && subDesc.readType && !subDesc.sink && !subDesc.source &&
+              !hasUntrackedDomWrite()) {
+            const subProtoHit = lookupUserBuiltinProto(ctx, state, subType, instr.propName, undefined, loc);
+            let sv = D.opaque(obj.assumptionIds || [], subDesc.readType, loc, obj.labels);
+            const extAdCell = state && state.heap
+              ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted')
+              : null;
+            const extAd = !!(extAdCell && extAdCell.fields && extAdCell.fields.extDocAdopted);
+            if (!extAd && obj.domMainDoc === true &&
+                (instr.propName === 'offsetParent' || instr.propName === 'host' ||
+                 instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+                 instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild')) {
+              sv = Object.freeze(Object.assign({}, sv, { domMainDoc: true }));
+            }
+            const parts = [sv, D.concrete(undefined, undefined, loc)];
+            if (subDesc.nullable === true) parts.push(D.concrete(null, 'null', loc));
+            if (subProtoHit && subProtoHit.kind !== D.V.BOTTOM) parts.push(subProtoHit);
+            return D.joinMany(parts, db);
+          }
+        }
         // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):
         // Properties absent from the Document/Node/EventTarget/Object WebIDL
         // surface (and not `on*` / vendor / `aria*`, and not written as own

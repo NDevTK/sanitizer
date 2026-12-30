@@ -285,12 +285,11 @@ function lookupCallSummary(summaryMeta, callArgs) {
     // Cheap O(1) guards checked BEFORE heap cell / slot comparisons so
     // non-matching entries reject immediately without touching the heap.
     const curPromiseEpoch = preEp.hasPromiseBoxes ? preEp.promiseEpoch : -1;
-    const curRollbackEpoch = ctx.epochs.recRollback || 0;
     const cheapGuardsOk = (e) => {
-      if (e.requiredRollbackEpoch !== undefined && e.requiredRollbackEpoch !== curRollbackEpoch) {
+      if (e._sideOutputsRolledBack) {
         if (trackMiss) {
           lastGuardReason = 'rollbackDiff';
-          if (needGuardDetail) lastGuardDetail = 'rollback:' + e.requiredRollbackEpoch + '->' + curRollbackEpoch;
+          if (needGuardDetail) lastGuardDetail = 'rollback:scoped';
         }
         return false;
       }
@@ -1561,6 +1560,12 @@ function lookupCallSummary(summaryMeta, callArgs) {
     else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id, forInKey: activeForInKey || null, heapTag: getHeapTag() }, missDetail);
   }
   if (cacheHit) {
+    if (ctx && ctx.alloc && ctx.alloc.fnMintedSkIds && calleeFn && calleeFn.id) {
+      const mintedSks = ctx.alloc.fnMintedSkIds.get(calleeFn.id);
+      if (mintedSks && mintedSks.size > 0) {
+        for (const msk of mintedSks) ctx.alloc.multiSingletonKeyIds.add(msk);
+      }
+    }
     if (calleeResult && calleeResult.requiredPromiseEpoch !== undefined && ctx && ctx.frame) {
       ctx.frame.observedPromiseBox = true;
     }

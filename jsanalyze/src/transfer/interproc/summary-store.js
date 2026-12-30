@@ -121,11 +121,17 @@ function maybeAttachSubIdx(list, firstId) {
 
 function putMapSlot(map, k, entry, appendList, keyMaskBit) {
   if (keyMaskBit) map._keyMask = (map._keyMask || 0) | keyMaskBit;
-  const prev = map.get(k);
+  let prev = map.get(k);
+  if (prev && !Array.isArray(prev) && prev._sideOutputsRolledBack) prev = undefined;
   const needList = appendList || (entry && entry.requiredJobKey !== undefined);
   if (!needList && !Array.isArray(prev)) { map.set(k, entry); return; }
   const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
   if (Array.isArray(prev)) {
+    let writeIdx = 0;
+    for (let i = 0; i < prev.length; i++) {
+      if (prev[i] && !prev[i]._sideOutputsRolledBack) prev[writeIdx++] = prev[i];
+    }
+    if (writeIdx < prev.length) prev.length = writeIdx;
     if (preferFront) prev.unshift(entry);
     else prev.push(entry);
   } else if (prev) {
@@ -713,6 +719,10 @@ function promoteConvergedPassCache(rf, headCtx, headObsReplayList, ctx) {
             mergeFailed = true;
             return null;
           }
+        }
+        if ((c.hasSideOutputs || c.exactFlowOnly) && ctx && ctx.walk &&
+            ctx.walk.activeRecScopes && ctx.walk.activeRecScopes.length > 0) {
+          ctx.walk.activeRecScopes[ctx.walk.activeRecScopes.length - 1].entries.push(c);
         }
         clones.set(orig, c);
       }
@@ -1511,11 +1521,9 @@ function storeCallSummary(args) {
       }
       if (hasSideOutputs) {
         cacheEntry.hasSideOutputs = true;
-        cacheEntry.requiredRollbackEpoch = ctx.epochs.recRollback || 0;
       }
       if (exactNoOpFlowReplay) {
         cacheEntry.exactFlowOnly = true;
-        cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
         cacheEntry.exactFlowTaintArr = ctx.taintFlows;
         cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
         cacheEntry.exactFlowInputKey = getFlowInputKey();
@@ -1529,6 +1537,10 @@ function storeCallSummary(args) {
         !deferredOwnRecFixpoint && !exactNoOpFlowReplay &&
         Array.isArray(passCacheHitList) && passCacheHitList.length > 0;
       const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
+      if ((hasSideOutputs || exactNoOpFlowReplay) && !isPassCacheStore &&
+          ctx && ctx.walk && ctx.walk.activeRecScopes && ctx.walk.activeRecScopes.length > 0) {
+        ctx.walk.activeRecScopes[ctx.walk.activeRecScopes.length - 1].entries.push(cacheEntry);
+      }
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
         if (!siteFreeCtx) cacheEntry.requiredSiteCtx = calleeSiteContextKey(state, calleeFn.id, cacheEntry.siteAllocDepthFns, cacheEntry.siteCtxFlags);

@@ -255,6 +255,37 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
         ? activeResume.recPassSnap
         : snapshotCtxForRecPass(ctx))
     : null;
+  const recScope = ownRecFixpoint
+    ? ((activeResume && activeResume.recScope) ? activeResume.recScope : { entries: [] })
+    : null;
+  let recScopePushed = false;
+  const pushRecScope = () => {
+    if (recScope && !recScopePushed && ctx && ctx.walk && ctx.walk.activeRecScopes) {
+      ctx.walk.activeRecScopes.push(recScope);
+      recScopePushed = true;
+    }
+  };
+  const popRecScope = (commitToParent) => {
+    if (recScope && recScopePushed && ctx && ctx.walk && ctx.walk.activeRecScopes) {
+      const scopes = ctx.walk.activeRecScopes;
+      if (scopes.length > 0 && scopes[scopes.length - 1] === recScope) {
+        scopes.pop();
+      } else {
+        const idx = scopes.lastIndexOf(recScope);
+        if (idx >= 0) scopes.splice(idx, 1);
+      }
+      recScopePushed = false;
+      if (commitToParent && recScope.entries.length > 0) {
+        if (scopes.length > 0) {
+          const parentEntries = scopes[scopes.length - 1].entries;
+          for (let ri = 0; ri < recScope.entries.length; ri++) {
+            parentEntries.push(recScope.entries[ri]);
+          }
+        }
+        recScope.entries.length = 0;
+      }
+    }
+  };
   const snapshotCtxSideEffects = () => {
     let pwLens = null;
     if (ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
@@ -678,6 +709,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
             cacheArgsFp,
             ownRecFixpoint,
             recPassSnap,
+            recScope,
             sessionBox,
             preActId,
             walkInit,
@@ -1078,6 +1110,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
     }
   };
   const slicedReturn = () => {
+    popRecScope(false);
     propagateAllocGuardsToParent();
     if (ctx && ctx.profiler) profilerRecordSummaryStoreSkip(ctx.profiler, calleeFn, 'sliced');
     ctx.step.instrSliced = true;
@@ -1174,7 +1207,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
       if (loopAnc) { deferToPass1Anc(loopAnc); return false; }
       activeResume = null;
       completedResume = null;
-      rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs);
+      rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs, recScope);
       ownRecFixpoint.obs = createRecPassObs();
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;
@@ -1328,6 +1361,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   }
   return finishPostFixpoint();
   };
+  pushRecScope();
   const firstWalkRaw = runCalleeWalk(!!ownRecFixpoint);
   if (firstWalkRaw && typeof firstWalkRaw.then === 'function') {
     return firstWalkRaw.then(afterFirstWalk);
@@ -1335,6 +1369,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   return afterFirstWalk(firstWalkRaw);
 
   function finishPostFixpoint() {
+  popRecScope(true);
   let ancestorCutoffsClean = true;
   let passCacheStoreRf = null;
   let cutoffStoreRf = null;

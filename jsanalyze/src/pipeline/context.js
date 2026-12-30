@@ -1243,6 +1243,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     seenSingletonKeyIds: new Set(),
     multiSingletonKeyIds: new Set(),
     singletonKeyPatterns: new Map(),
+    fnMintedSkIds: new Map(),
     nextExactHoleId: 0,
     rootHeapIds: new WeakMap(),
     rootHeapIdSeq: 0,
@@ -1354,6 +1355,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const walk = Object.seal({
     walkDepth: 0,
     inRecPass1: 0,
+    activeRecScopes: [],
     activeArgsCount: new Map(),
     invokedFns: new Set(),
     syncInvokedZeroArgFns: new Set(),

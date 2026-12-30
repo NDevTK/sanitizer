@@ -943,38 +943,72 @@ function snapshotCtxForRecPass(ctx) {
   };
 }
 
-function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
+function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs, recScope) {
   if (!snap) return;
   ctx.epochs.recRollback = (ctx.epochs.recRollback || 0) + 1;
   if (!preserveSideOutputs) {
-    if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
-    truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
-    if (ctx.dedup.activatedAnchorCells) truncateCollectionToSize(ctx.dedup.activatedAnchorCells, snap.activatedAnchorSize);
+    let sideOutputsTruncated = false;
+    if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) { ctx.taintFlows.length = snap.taintFlowsLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.emittedFlowsByKey && ctx.dedup.emittedFlowsByKey.size > snap.emittedFlowSize) {
+      truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.dedup.activatedAnchorCells && ctx.dedup.activatedAnchorCells.size > snap.activatedAnchorSize) {
+      truncateCollectionToSize(ctx.dedup.activatedAnchorCells, snap.activatedAnchorSize);
+      sideOutputsTruncated = true;
+    }
     if (ctx.dedup.pendingDetachedAnchorFlows) {
       if (!snap.anchorLens) {
-        ctx.dedup.pendingDetachedAnchorFlows.clear();
+        if (ctx.dedup.pendingDetachedAnchorFlows.size > 0) {
+          ctx.dedup.pendingDetachedAnchorFlows.clear();
+          sideOutputsTruncated = true;
+        }
       } else {
         for (const [k, arr] of Array.from(ctx.dedup.pendingDetachedAnchorFlows.entries())) {
           const prevLen = snap.anchorLens.get(k);
-          if (prevLen === undefined) ctx.dedup.pendingDetachedAnchorFlows.delete(k);
-          else if (arr && arr.length > prevLen) arr.length = prevLen;
+          if (prevLen === undefined) { ctx.dedup.pendingDetachedAnchorFlows.delete(k); sideOutputsTruncated = true; }
+          else if (arr && arr.length > prevLen) { arr.length = prevLen; sideOutputsTruncated = true; }
         }
       }
     }
     ctx.epochs.flowEmit = snap.flowEmitCount;
     ctx.epochs.flowChanged = snap.flowChangedCount;
-    if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
-    truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
-    if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
-    if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
-    if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
-    truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
-    if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
-    truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
-    if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
-    truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
-    truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
-    truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+    if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) { ctx.taintEscapes.length = snap.taintEscapesLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.taintEscapesByKey && ctx.dedup.taintEscapesByKey.size > snap.taintEscapeSize) {
+      truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) { ctx.innerHtmlAssignments.length = snap.innerHtmlLen; sideOutputsTruncated = true; }
+    if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) { ctx.walkedHtmlSites.length = snap.walkedHtmlLen; sideOutputsTruncated = true; }
+    if (ctx.calls && ctx.calls.length > snap.callsLen) { ctx.calls.length = snap.callsLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.callsByKey && ctx.dedup.callsByKey.size > snap.callKeysSize) {
+      truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) { ctx.domMutations.length = snap.domMutLen; sideOutputsTruncated = true; }
+    if (ctx.dedup.domMutationsByKey && ctx.dedup.domMutationsByKey.size > snap.domMutKeysSize) {
+      truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.events.registeredCallbacks.length > snap.regCbsLen) { ctx.events.registeredCallbacks.length = snap.regCbsLen; sideOutputsTruncated = true; }
+    if (ctx.events.registeredCallbackKeys.size > snap.regCbKeysSize) {
+      truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.events.registeredCallbackBySite.size > snap.regCbBySiteSize) {
+      truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
+      sideOutputsTruncated = true;
+    }
+    if (ctx.events.registeredCallbackByBaseSite.size > snap.regCbByBaseSiteSize) {
+      truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+      sideOutputsTruncated = true;
+    }
+    if (sideOutputsTruncated && recScope && Array.isArray(recScope.entries) && recScope.entries.length > 0) {
+      for (let ri = 0; ri < recScope.entries.length; ri++) {
+        recScope.entries[ri]._sideOutputsRolledBack = true;
+      }
+      recScope.entries.length = 0;
+    }
   }
   if (ctx.tamper.protoWrites) {
     if (!snap.protoLens) {

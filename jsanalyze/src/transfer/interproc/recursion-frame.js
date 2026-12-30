@@ -6,6 +6,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const BOUNDS = require('../../bounds.js');
 const {
   findEnclosingSccHead,
   findOutermostRecFixpointFrame,
@@ -1175,6 +1176,46 @@ function buildRecursionFrame(args) {
     calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
   );
   const effUsesThis = !!(calleeEff.usesThis && !fluentReturnThis);
+  let argArrMeasures = null;
+  if (effArgsForCall && effArgsForCall.length > 0 && state && state.heap) {
+    for (let ai = 0; ai < effArgsForCall.length; ai++) {
+      if (isArgDeadForRec(ai)) continue;
+      const av = effArgsForCall[ai];
+      if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
+      const ac = D.overlayGetRaw(state.heap, av.objId);
+      if (!ac || ac.kind !== 'Array' || !ac.fields) continue;
+      if (D.cellMeta(ac, 'widened') || D.cellMeta(ac, 'any') ||
+          D.cellMeta(ac, 'computedWrite') || D.cellMeta(ac, 'opaqueSource')) {
+        continue;
+      }
+      const lv = ac.fields.length;
+      const len = (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+          Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS)
+        ? lv.value : null;
+      let elem0Strs = null;
+      let elem0MaxLen = 0;
+      const e0 = ac.fields['0'];
+      if (e0 && e0.kind === D.V.CONCRETE && typeof e0.value === 'string' &&
+          e0.value.length <= BOUNDS.CONCRETE_STRING_FOLD_LIMIT) {
+        elem0Strs = [e0.value];
+        elem0MaxLen = e0.value.length;
+      } else if (e0 && e0.kind === D.V.ONE_OF && e0.typeName === 'string' &&
+          Array.isArray(e0.values) && e0.values.length > 0) {
+        let ok = true;
+        let ml = 0;
+        for (let ei = 0; ei < e0.values.length; ei++) {
+          const sv = e0.values[ei];
+          if (typeof sv !== 'string' || sv.length > BOUNDS.CONCRETE_STRING_FOLD_LIMIT) { ok = false; break; }
+          if (sv.length > ml) ml = sv.length;
+        }
+        if (ok) { elem0Strs = e0.values; elem0MaxLen = ml; }
+      }
+      if (len !== null || elem0Strs !== null) {
+        if (!argArrMeasures) argArrMeasures = new Map();
+        argArrMeasures.set(ai, { len, elem0Strs, elem0MaxLen });
+      }
+    }
+  }
   const recursionFrame = {
     _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
@@ -1196,6 +1237,7 @@ function buildRecursionFrame(args) {
     argObjIds,
     argObjSites,
     nonEmptyArgObjSites,
+    argArrMeasures,
     argIntrinsicIds: isRecursive ? argIntrinsicIds : (hasLazyIntrinsicInputs ? null : EMPTY_INTRINSIC_SET),
     argScalars,
     argFnIds,
@@ -1207,7 +1249,7 @@ function buildRecursionFrame(args) {
     hasFreshCapScalar,
     hasFreshWidenedScalar: !!hasFreshWidenedScalar,
     hasFreshThisProgress,
-    multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0)),
+    multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0) || argArrMeasures),
     thisProgressKey,
     thisEntryHeap,
     argVals: effArgsForCall ? effArgsForCall.slice() : [],
