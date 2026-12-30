@@ -725,11 +725,19 @@ function createHasKey(deps) {
         }
         const isStdOwnSym =
           (symKey === 'toStringTag' && Object.prototype.hasOwnProperty.call(BUILTIN_TO_STRING_TAG, ptName)) ||
-          (symKey === 'iterator' && !!builtinIteratorSpec(ptName, '@@iterator')) ||
+          (symKey === 'iterator' && !!builtinIteratorSpec(ptName, '@@iterator', true)) ||
+          (symKey === 'asyncIterator' && (ptName === 'AsyncIterator' || ptName === 'AsyncGenerator')) ||
           (symKey === 'unscopables' && ptName === 'Array') ||
-          (symKey === 'hasInstance' && ptName === 'Function');
+          (symKey === 'hasInstance' && ptName === 'Function') ||
+          (symKey === 'toPrimitive' && (ptName === 'Symbol' || ptName === 'Date')) ||
+          ((symKey === 'match' || symKey === 'matchAll' || symKey === 'replace' || symKey === 'search' || symKey === 'split') && ptName === 'RegExp') ||
+          (symKey === 'dispose' && (ptName === 'Iterator' || ptName === 'DisposableStack')) ||
+          (symKey === 'asyncDispose' && (ptName === 'AsyncIterator' || ptName === 'AsyncDisposableStack'));
         if (isStdOwnSym && !(pc && (D.cellMeta(pc, 'hasDeletedProp') || (pc.absentOwn && pc.absentOwn.has(symAbsKey))))) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+        if (!includeProto && !pcHasSym && !isStdOwnSym) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
         }
       }
       // Built-in `Global*` objects own `@@toStringTag` (namespaces) and `@@species` (constructors).

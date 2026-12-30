@@ -237,12 +237,21 @@ function createArrayStatics(deps, helpers) {
       }
     }
     // --- 6. Array & TypedArray static methods ---
-    const isTypedArrayCtor = !!(tvBuiltin && hasOwn(TYPED_ARRAY_BPE, tvBuiltin));
+    const isTypedArrayCtor = !!(tvBuiltin && (tvBuiltin === 'TypedArray' || hasOwn(TYPED_ARRAY_BPE, tvBuiltin)));
     if (tvBuiltin === 'Array' || isTypedArrayCtor) {
       if (m === 'of') {
         if (isTypedArrayCtor) {
+          const hasExplicit = !!(instr && hasOwn(instr, 'explicitThis'));
+          const explicitC = hasExplicit && instr.explicitThis ? unwrapPromiseValue(instr.explicitThis) : null;
+          const ctorThis = hasExplicit ? explicitC : tv;
+          if (!ctorThis || !isPossibleConstructor(ctx, state, ctorThis)) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (tvBuiltin === 'TypedArray' && (!explicitC || (explicitC.kind === D.V.OPAQUE && explicitC.typeName === 'GlobalTypedArrayCtor'))) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
           return allocTypedArrayFromValues(
-            ctx, state, instr, 'tao', tvBuiltin, TYPED_ARRAY_BPE[tvBuiltin], effectiveArgs, true, loc
+            ctx, state, instr, 'tao', tvBuiltin, TYPED_ARRAY_BPE[tvBuiltin] || 1, effectiveArgs, true, loc
           );
         }
         // ECMA-262 §23.1.2.3 Array.of(...items): if `this` (`C`) is a constructor
@@ -528,20 +537,31 @@ function createArrayStatics(deps, helpers) {
               state = customIt.state;
               exact = customIt.exact;
               elems = customIt.items.slice();
-            } else if (c && c.fields && c.fields.length &&
-                       c.fields.length.kind === D.V.CONCRETE &&
-                       typeof c.fields.length.value === 'number' &&
-                       Number.isInteger(c.fields.length.value) &&
-                       c.fields.length.value >= 0 && c.fields.length.value <= 64 &&
-                       !(c.maybeAbsentFields && c.maybeAbsentFields.size > 0) &&
-                       !D.cellMeta(c, 'opaqueSource')) {
-              for (let i = 0; i < c.fields.length.value; i++) {
-                elems.push(hasOwn(c.fields, String(i)) ? c.fields[String(i)] : D.concrete(undefined, undefined, loc));
-              }
             } else {
-              exact = false;
-              const reached = collectReachableHeapTaint(state, [iter]);
-              elems.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+              let lenFieldVal = (c && c.fields && hasOwn(c.fields, 'length')) ? c.fields.length : null;
+              if (c && c.getters && hasOwn(c.getters, 'length')) {
+                const lgr = await invokeCalleeValue(ctx, state, instr, c.getters.length, iter, [], loc);
+                state = lgr.state;
+                if (D.isDefiniteThrow(state)) {
+                  return failFrom(state, D.pendingThrown(state) || D.opaque([], 'TypeError', loc));
+                }
+                lenFieldVal = unwrapPromiseValue(lgr.value);
+              }
+              if (lenFieldVal &&
+                  lenFieldVal.kind === D.V.CONCRETE &&
+                  typeof lenFieldVal.value === 'number' &&
+                  Number.isInteger(lenFieldVal.value) &&
+                  lenFieldVal.value >= 0 && lenFieldVal.value <= 64 &&
+                  !(c && c.maybeAbsentFields && c.maybeAbsentFields.size > 0) &&
+                  !(c && D.cellMeta(c, 'opaqueSource'))) {
+                for (let i = 0; i < lenFieldVal.value; i++) {
+                  elems.push(c && c.fields && hasOwn(c.fields, String(i)) ? c.fields[String(i)] : D.concrete(undefined, undefined, loc));
+                }
+              } else {
+                exact = false;
+                const reached = collectReachableHeapTaint(state, [iter]);
+                elems.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+              }
             }
           }
         } else if (iter && iter.kind === D.V.CONCRETE && typeof iter.value === 'string') {

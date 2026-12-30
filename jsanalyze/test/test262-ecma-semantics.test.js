@@ -248,6 +248,101 @@ const tests = [
       assertEqual(atomicsTrace.taintFlows.length, 1, 'Atomics.add RangeError catch path must remain reachable');
     },
   },
+  {
+    name: 'ECMA-262 §6.1.7/§10.4.2.4 & §23.1.3.18: Array index 2^32-1 does not update length and lastIndexOf normalizes -0',
+    async fn() {
+      const code = `
+        var x = [];
+        x[4294967295] = 1;
+        var y = [];
+        y[1] = 1;
+        y[4294967295] = 1;
+        if (x.length !== 0 || y.length !== 2) {
+          document.body.innerHTML = location.hash;
+        }
+        if (1 / [true].lastIndexOf(true, -0) !== Infinity) {
+          document.body.innerHTML = location.search;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'Array 4294967295 write must not grow length and lastIndexOf(-0) must return +0');
+    },
+  },
+  {
+    name: 'ECMA-262 §20.4.2 / §23.1.2.5 / §25.1.3.3: Symbol static constants are non-writable and built-in [Symbol.species] rejects writes',
+    async fn() {
+      const code = `
+        var sd = Object.getOwnPropertyDescriptor(Symbol, "species");
+        if (!sd || sd.writable !== false || sd.enumerable !== false || sd.configurable !== false) {
+          document.body.innerHTML = location.hash;
+        }
+        try { Array[Symbol.species] = 123; } catch (e) {}
+        try { ArrayBuffer[Symbol.species] = 123; } catch (e) {}
+        var ad = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+        var abd = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+        if (!ad || typeof ad.get !== "function" || ad.set !== undefined ||
+            !abd || typeof abd.get !== "function" || abd.set !== undefined ||
+            Array[Symbol.species] !== Array || ArrayBuffer[Symbol.species] !== ArrayBuffer) {
+          document.body.innerHTML = location.search;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'Symbol.species constant descriptor and getter-only built-in [Symbol.species] must reject writes');
+    },
+  },
+  {
+    name: 'ECMA-262 §22.1.2.2 / §21.2.3.3 / §21.4.3.4 / §21.4.4.28: Symbol & valueOf ToNumber coercion in String.fromCodePoint, BigInt.prototype.toString, Date.UTC, Date.prototype.setHours',
+    async fn() {
+      const code = `
+        var ok1 = false, ok2 = false, ok3 = false, ok4 = false;
+        try { String.fromCodePoint(Symbol()); } catch (e) { ok1 = e instanceof TypeError; }
+        try { (0n).toString(Symbol()); } catch (e) { ok2 = e instanceof TypeError; }
+        try { Date.UTC(Symbol()); } catch (e) { ok3 = e instanceof TypeError; }
+        var called = 0;
+        var d = new Date(2020, 0);
+        d.setHours(0, 0, { valueOf: function () { called += 1; return 2; } });
+        ok4 = called === 1;
+        if (!ok1 || !ok2 || !ok3 || !ok4) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'String.fromCodePoint, BigInt.toString, Date.UTC, and Date.setHours must run ToNumber/Symbol coercion');
+    },
+  },
+  {
+    name: 'ECMA-262 TypedArray, ArrayBuffer, WeakSet, FinalizationRegistry, and Reflect.construct validation & abrupt throws',
+    async fn() {
+      const code = `
+        function CustomErr() {}
+        var t1 = false, t2 = false, t3 = false, t4 = false, t5 = false, t6 = false, t7 = false, t8 = false, t9 = false;
+        var ofFn = Int8Array.of;
+        try { ofFn(); } catch (e) { t1 = e instanceof TypeError; }
+        try { BigInt64Array.of(Symbol("1")); } catch (e) { t2 = e instanceof TypeError; }
+        var badArrLike = {};
+        Object.defineProperty(badArrLike, "length", { get: function () { throw new CustomErr(); } });
+        try { Uint8Array.from(badArrLike); } catch (e) { t3 = e instanceof CustomErr; }
+        try { Reflect.construct(function () {}, badArrLike); } catch (e) { t4 = e instanceof CustomErr; }
+        try { Reflect.construct(function () {}, 1); } catch (e) { t5 = e instanceof TypeError; }
+        try { new ArrayBuffer(0, { maxByteLength: -1 }); } catch (e) { t6 = e instanceof RangeError; }
+        var ab = new ArrayBuffer(8);
+        ab.constructor = {};
+        ab.constructor[Symbol.species] = {};
+        try { ab.slice(); } catch (e) { t7 = e instanceof TypeError; }
+        var fr = new FinalizationRegistry(function () {});
+        try { fr.register(null); } catch (e) { t8 = e instanceof TypeError; }
+        WeakSet.prototype.add = null;
+        try { new WeakSet([]); } catch (e) { t9 = e instanceof TypeError; }
+        if (!t1 || !t2 || !t3 || !t4 || !t5 || !t6 || !t7 || !t8 || !t9 ||
+            Uint8Array.prototype.hasOwnProperty(Symbol.iterator) !== false) {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0, 'TypedArray, ArrayBuffer, WeakSet, FinalizationRegistry, and Reflect.construct checks must throw per ECMA-262');
+    },
+  },
 ];
 
 module.exports = { tests };
+

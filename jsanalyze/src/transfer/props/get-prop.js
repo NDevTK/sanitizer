@@ -12,6 +12,7 @@ const { REASONS } = require('../../assumptions.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const {
+  BUILTIN_SPECIES_CTORS,
   BUILTIN_TO_STRING_TAG,
   GLOBAL_TO_STRING_TAG,
   KNOWN_PRIM_PROTO_PROPS,
@@ -1249,6 +1250,23 @@ function createGetProp(deps, hooks) {
                 return D.join(tagV, D.concrete(undefined, undefined, loc), ctx.typeDB);
               }
               return tagV;
+            }
+          }
+          if (instr.propName === 'species' && BUILTIN_SPECIES_CTORS.has(obj.typeName) &&
+              !builtinProtoHasUnknownSymbol(state, 'Function')) {
+            const bName = ctx && ctx.typeDB ? TDB.builtinNameOf(ctx.typeDB, obj) : null;
+            const gc = (bName && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
+            const gcBad = !!(gc && (D.cellMeta(gc, 'anySymbol') || D.cellMeta(gc, 'opaqueSource') ||
+              D.cellMeta(gc, 'hasAccessor') || (gc.symbolGetters && Object.keys(gc.symbolGetters).length > 0)));
+            if (!gcBad) {
+              const ownG = D.cellMapGet(gc, 'symbols', 'species');
+              if (ownG !== undefined) return ownG;
+              const userFn = lookupUserBuiltinProto(ctx, state, 'Function', 'species', 'symbols', loc);
+              if (userFn !== undefined) return userFn;
+              if (gc && gc.absentOwn && gc.absentOwn.has('\x01sym:species')) {
+                return D.concrete(undefined, undefined, loc);
+              }
+              return D.opaque(obj.assumptionIds || [], obj.typeName, loc);
             }
           }
           const closedGlobalCtorInst = obj.typeName === 'GlobalObjectCtor' ? 'Object'

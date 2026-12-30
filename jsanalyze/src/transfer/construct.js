@@ -249,7 +249,7 @@ function createConstruct(deps) {
     }
 
 
-    const esBuilt = await constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc);
+    const esBuilt = await constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc, effectiveNewTarget);
     if (esBuilt !== null) return esBuilt;
     const webBuilt = await constructWebBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc);
     if (webBuilt !== null) return webBuilt;

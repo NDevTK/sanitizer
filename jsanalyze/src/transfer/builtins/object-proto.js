@@ -1218,11 +1218,13 @@ function createObjectProtoMeta(deps, descHelpers) {
               if (!isProtoObj && tDesc && tDesc.props && hasOwn(tDesc.props, ks)) {
                 const nonWConsts = GLOBAL_NON_WRITABLE_CONSTANTS[arg.typeName];
                 if (nonWConsts && nonWConsts.has(ks)) {
-                  const cVal = (arg.typeName === 'GlobalMath' && typeof Math[ks] === 'number')
-                    ? D.concrete(Math[ks], 'number', loc)
-                    : ((arg.typeName === 'GlobalNumber' && typeof Number[ks] === 'number')
-                      ? D.concrete(Number[ks], 'number', loc)
-                      : D.opaque([], 'Number', loc));
+                  const cVal = (arg.typeName === 'GlobalSymbolCtor')
+                    ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: ks }))
+                    : (arg.typeName === 'GlobalMath' && typeof Math[ks] === 'number')
+                      ? D.concrete(Math[ks], 'number', loc)
+                      : ((arg.typeName === 'GlobalNumber' && typeof Number[ks] === 'number')
+                        ? D.concrete(Number[ks], 'number', loc)
+                        : D.opaque([], 'Number', loc));
                   const dId = siteObjId(ctx, state, instr, 'gopdb');
                   const df = Object.create(null);
                   df.value = cVal;
@@ -1242,7 +1244,7 @@ function createObjectProtoMeta(deps, descHelpers) {
                   return mkDataDesc(D.concrete(BUILTIN_TO_STRING_TAG[ptName], 'string', loc), false, false, true, 'gopdst');
                 }
                 if (ks === 'iterator') {
-                  const itSpec = builtinIteratorSpec(ptName, DEFAULT_ITERATOR_METHOD);
+                  const itSpec = builtinIteratorSpec(ptName, DEFAULT_ITERATOR_METHOD, true);
                   if (itSpec) {
                     return mkDataDesc(D.boundMethod(itSpec.ownerType, itSpec.methodName, loc), true, false, true, 'gopdsi');
                   }

@@ -75,6 +75,43 @@ function createCoreBuiltins(deps) {
     return finishCoerceToString(state, arg, loc);
   }
 
+  function finishCoerceToNumber(state, arg, loc) {
+    if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(NaN, 'number', loc), threw: false };
+    if (isSymbolVal(arg) || (arg.kind === D.V.CONCRETE && typeof arg.value === 'bigint') ||
+        (arg.kind === D.V.OPAQUE && arg.typeName === 'BigInt')) {
+      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+    }
+    if (arg.kind === D.V.CONCRETE) {
+      const n = Number(arg.value);
+      let out = D.withFormula(D.concrete(n, 'number', loc, arg.labels), SMT.mkConst(n));
+      if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+      return { state, value: out, threw: false };
+    }
+    return { state, value: arg, threw: false };
+  }
+
+  function coerceToNumberArg(ctx, state, instr, rawArg, loc) {
+    let arg = rawArg;
+    if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(NaN, 'number', loc), threw: false };
+    if (isSymbolVal(arg) || (arg.kind === D.V.CONCRETE && typeof arg.value === 'bigint') ||
+        (arg.kind === D.V.OPAQUE && arg.typeName === 'BigInt')) {
+      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+    }
+    if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
+      const cr = coerceObjectToPrimitive(ctx, state, instr, arg, 'number', loc);
+      const after = (crRes) => {
+        const st = crRes.state;
+        if (crRes.threw || D.isDefiniteThrow(st)) {
+          return { state: st, value: D.bottom(), threw: true, thrownValue: crRes.thrownValue || D.pendingThrown(st) || D.opaque([], 'TypeError', loc) };
+        }
+        const nextArg = (crRes.value && crRes.value.kind !== D.V.BOTTOM) ? crRes.value : arg;
+        return finishCoerceToNumber(st, nextArg, loc);
+      };
+      return (cr && typeof cr.then === 'function') ? cr.then(after) : after(cr);
+    }
+    return finishCoerceToNumber(state, arg, loc);
+  }
+
   // Preserve taint labels and assumptionIds on numeric/boolean conversions
   // while attaching `TF.NUM_ATOM`, so numbers stay inert in HTML/code/CSS/
   // navigation sinks EXCEPT URL host/origin position (decimal IPv4 host)
@@ -349,6 +386,46 @@ function createCoreBuiltins(deps) {
       }
     }
 
+    if (tvBuiltin === 'String' && m === 'fromCodePoint') {
+      return (async () => {
+        const cps = [];
+        let allConcrete = true;
+        let mayThrow = false;
+        let labels = D.EMPTY_LABELS;
+        const ids = [];
+        for (let i = 0; i < effectiveArgs.length; i++) {
+          const raw = unwrapPromiseValue(effectiveArgs[i]);
+          if (raw && raw.labels && raw.labels.size > 0) labels = mergeLabelSets(labels, raw.labels);
+          if (raw && raw.assumptionIds) {
+            for (let j = 0; j < raw.assumptionIds.length; j++) {
+              if (ids.indexOf(raw.assumptionIds[j]) < 0) ids.push(raw.assumptionIds[j]);
+            }
+          }
+          const cr = await coerceToNumberArg(ctx, state, instr, raw, loc);
+          state = cr.state;
+          if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+          const nv = cr.value;
+          if (nv && nv.kind === D.V.CONCRETE && typeof nv.value === 'number') {
+            const n = nv.value;
+            if (!Number.isInteger(n) || n < 0 || n > 0x10FFFF) {
+              return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+            }
+            cps.push(n);
+          } else {
+            allConcrete = false;
+            mayThrow = true;
+          }
+        }
+        if (allConcrete) {
+          const str = String.fromCodePoint.apply(String, cps);
+          let out = D.withFormula(D.concrete(str, 'string', loc, labels), SMT.mkConst(str));
+          if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+          return { state, value: out };
+        }
+        return { state, value: D.opaque(ids, 'String', loc, labels), mayThrow };
+      })();
+    }
+
     if (tvBuiltin === 'Date') {
       if (m === 'now') {
         return { state, value: D.interval(0, 8640000000000000, loc, undefined, true) };
@@ -362,15 +439,27 @@ function createCoreBuiltins(deps) {
         }
       }
       if (m === 'UTC' && effectiveArgs.length >= 1) {
-        const allNum = effectiveArgs.every(a => {
-          const u = unwrapPromiseValue(a);
-          return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');
-        });
-        if (allNum) {
-          const numArgs = effectiveArgs.map(a => Number(unwrapPromiseValue(a).value));
-          const ts = Date.UTC.apply(Date, numArgs);
-          return { state, value: wrapNumResult(D.withFormula(D.concrete(ts, 'number', loc), SMT.mkConst(ts)), effectiveArgs) };
-        }
+        return (async () => {
+          const lim = Math.min(effectiveArgs.length, 7);
+          const numArgs = [];
+          let allConcrete = true;
+          for (let i = 0; i < lim; i++) {
+            const raw = unwrapPromiseValue(effectiveArgs[i]);
+            const cr = await coerceToNumberArg(ctx, state, instr, raw, loc);
+            state = cr.state;
+            if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+            if (cr.value && cr.value.kind === D.V.CONCRETE && typeof cr.value.value === 'number') {
+              numArgs.push(cr.value.value);
+            } else {
+              allConcrete = false;
+            }
+          }
+          if (allConcrete) {
+            const ts = Date.UTC.apply(Date, numArgs);
+            return { state, value: wrapNumResult(D.withFormula(D.concrete(ts, 'number', loc), SMT.mkConst(ts)), effectiveArgs) };
+          }
+          return { state, value: D.opaque([], 'Number', loc) };
+        })();
       }
     }
 
@@ -566,6 +655,72 @@ function createCoreBuiltins(deps) {
         if (tv.assumptionIds && tv.assumptionIds.length > 0) out = D.withAssumptionIds(out, tv.assumptionIds);
         return { state, value: out };
       }
+    }
+    if (m === 'register' && tv.typeName === 'FinalizationRegistry' && !(tv.typeNames && tv.typeNames.size > 1)) {
+      const target = args.length >= 1 ? args[0] : null;
+      const isNonWeakPrim = (x) => !x || x.kind === D.V.BOTTOM || x.kind === D.V.INTERVAL || x.kind === D.V.STR_PATTERN ||
+        (x.kind === D.V.CONCRETE && typeof x.value !== 'object' && typeof x.value !== 'function' && typeof x.value !== 'symbol') ||
+        (x.kind === D.V.CONCRETE && x.value === null) ||
+        (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 &&
+          x.values.every(ov => ov === null || (typeof ov !== 'object' && typeof ov !== 'function' && typeof ov !== 'symbol'))) ||
+        (x.kind === D.V.OPAQUE && (x.typeName === 'String' || x.typeName === 'Number' || x.typeName === 'Boolean' || x.typeName === 'BigInt'));
+      const tVars = target ? D.disjunctVariants(target) : [];
+      if (tVars.length === 0 || tVars.every(isNonWeakPrim)) {
+        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const unreg = args.length >= 3 ? args[2] : null;
+      if (unreg && !(unreg.kind === D.V.CONCRETE && unreg.value === undefined)) {
+        const uVars = D.disjunctVariants(unreg);
+        if (uVars.length > 0 && uVars.every(isNonWeakPrim)) {
+          return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+      }
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+    const DATE_SET_ARITY = {
+      setTime: 1, setMilliseconds: 1, setUTCMilliseconds: 1,
+      setSeconds: 2, setUTCSeconds: 2, setMinutes: 3, setUTCMinutes: 3,
+      setHours: 4, setUTCHours: 4, setDate: 1, setUTCDate: 1,
+      setMonth: 2, setUTCMonth: 2, setFullYear: 3, setUTCFullYear: 3,
+    };
+    if (hasOwn(DATE_SET_ARITY, m) && tv.typeName === 'Date' && !(tv.typeNames && tv.typeNames.size > 1)) {
+      const maxArgs = Math.min(args.length, DATE_SET_ARITY[m]);
+      if (maxArgs > 0) {
+        return (async () => {
+          for (let i = 0; i < maxArgs; i++) {
+            const cr = await coerceToNumberArg(ctx, state, instr, args[i], loc);
+            state = cr.state;
+            if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+          }
+          return { state, value: D.opaque([], 'Number', loc) };
+        })();
+      }
+    }
+    if ((m === 'toString') && (
+        (tv.kind === D.V.CONCRETE && (typeof tv.value === 'number' || typeof tv.value === 'bigint')) ||
+        (tv.kind === D.V.OPAQUE && (tv.typeName === 'Number' || tv.typeName === 'BigInt') && !(tv.typeNames && tv.typeNames.size > 1)))) {
+      if (isAbsent(args[0])) {
+        if (tv.kind === D.V.CONCRETE) return derive(tv.value.toString(), 'string');
+        return null;
+      }
+      if (intIn(args[0], 2, 36)) {
+        if (tv.kind === D.V.CONCRETE) return derive(tv.value.toString(args[0].value), 'string');
+        return null;
+      }
+      return (async () => {
+        const cr = await coerceToNumberArg(ctx, state, instr, args[0], loc);
+        state = cr.state;
+        if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+        const rv = cr.value;
+        if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'number') {
+          const ri = Number.isNaN(rv.value) ? 0 : Math.trunc(rv.value);
+          if (ri < 2 || ri > 36) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+          }
+          if (tv.kind === D.V.CONCRETE) return derive(tv.value.toString(ri), 'string');
+        }
+        return { state, value: D.opaque([], 'String', loc, tv.labels), mayThrow: true };
+      })();
     }
     if (tv.kind !== D.V.CONCRETE) return null;
     const v = tv.value;

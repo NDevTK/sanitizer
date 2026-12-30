@@ -17,7 +17,7 @@ function createObjectDescriptors(deps) {
     hasOwn, unwrapPromiseValue, collectReachableHeapTaint, writePropCore,
     recordDynamicOpaqueWrite, noteOpaquePropWrite, recordProtoPollutionWrite, replaceHeapCell,
     invokeCalleeValue, siteObjId, resolveProxyChain, markMayThrow,
-    markDefiniteThrow, maybeEmitDynamicDomWriteSink, resolveDynRef,
+    markDefiniteThrow, maybeEmitDynamicDomWriteSink, resolveDynRef, coerceObjectToPrimitive,
   } = deps;
 
   function isConcreteRegex(v) {
@@ -317,10 +317,10 @@ function createObjectDescriptors(deps) {
           });
           state = replaceHeapCell(state, gKey, D.cellWithMeta(prevG, 'hasAccessor', D.concrete(true, 'boolean', loc)), true);
         } else if (isSymbol && descInfo.value && descInfo.value.kind !== D.V.BOTTOM) {
-          state = await writePropCore(ctx, state, tgt, ks || 'any', descInfo.value, loc, w, 'symbol');
+          state = await writePropCore(ctx, state, tgt, ks || 'any', descInfo.value, loc, w, 'symbol', null, true);
         } else if (!isSymbol && typeof ks === 'string' && ks !== 'prototype' &&
             descInfo.value && descInfo.value.kind !== D.V.BOTTOM) {
-          state = await writePropCore(ctx, state, tgt, ks, descInfo.value, loc, w);
+          state = await writePropCore(ctx, state, tgt, ks, descInfo.value, loc, w, 'field', null, true);
         }
       }
       noteOk(null);
@@ -667,6 +667,36 @@ function createObjectDescriptors(deps) {
       } else if (finalConfig === true && nextNonConfig) {
         nextNonConfig.delete(ks);
       }
+      // ECMA-262 §10.4.5.3: TypedArray exotic [[DefineOwnProperty]] coerces
+      // canonical numeric index values via ToBigInt/ToNumber (invoking valueOf /
+      // @@toPrimitive and throwing on abrupt completions or Symbol/type mismatch).
+      if (tc0.kind === 'TypedArray' && hasValue && !isAccessor && /^\d+$/.test(ks)) {
+        const isBigTa = tc0.typeName === 'BigInt64Array' || tc0.typeName === 'BigUint64Array';
+        let rawVal = unwrapPromiseValue(propVal);
+        if (rawVal && (rawVal.kind === D.V.OBJECT || rawVal.kind === D.V.DISJUNCT) && coerceObjectToPrimitive) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, rawVal, 'number', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+            return state;
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) rawVal = unwrapPromiseValue(cr.value);
+        }
+        const isSymVal = !!(rawVal && ((rawVal.kind === D.V.CONCRETE && typeof rawVal.value === 'symbol') ||
+          (rawVal.kind === D.V.OPAQUE && rawVal.typeName === 'Symbol')));
+        const badBig = isBigTa && rawVal && (
+          (rawVal.kind === D.V.CONCRETE && (typeof rawVal.value === 'number' || rawVal.value === undefined || rawVal.value === null)) ||
+          (rawVal.kind === D.V.OPAQUE && rawVal.typeName === 'Number')
+        );
+        const badNum = !isBigTa && rawVal && (
+          (rawVal.kind === D.V.CONCRETE && typeof rawVal.value === 'bigint') ||
+          (rawVal.kind === D.V.OPAQUE && rawVal.typeName === 'BigInt')
+        );
+        if (isSymVal || badBig || badNum) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return state;
+        }
+      }
       // ECMA-262 §10.4.2.1: Array exotic [[DefineOwnProperty]] keeps `.length`
       // coherent on integer index writes, truncates elements >= new length, and
       // invalidates cached string-split metadata.
@@ -705,7 +735,7 @@ function createObjectDescriptors(deps) {
             }
             for (const k in nextCell.fields) {
               const n = Number(k);
-              if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
+              if (!Number.isInteger(n) || n < 0 || n >= 0xffffffff || String(n) !== k) continue;
               if (exactN !== null && n < exactN) continue;
               if (nextNonConfig && nextNonConfig.has(k)) continue;
               if (!nf) nf = Object.assign(Object.create(null), nextCell.fields);
@@ -720,7 +750,7 @@ function createObjectDescriptors(deps) {
             if (exactN !== null && !w && nextCell.getters) {
               for (const k in nextCell.getters) {
                 const n = Number(k);
-                if (!Number.isInteger(n) || n < 0 || String(n) !== k || n < exactN) continue;
+                if (!Number.isInteger(n) || n < 0 || n >= 0xffffffff || String(n) !== k || n < exactN) continue;
                 if (nextNonConfig && nextNonConfig.has(k)) continue;
                 if (!ng) ng = Object.assign(Object.create(null), nextCell.getters);
                 delete ng[k];
@@ -729,7 +759,7 @@ function createObjectDescriptors(deps) {
             if (exactN !== null && !w && nextCell.setters) {
               for (const k in nextCell.setters) {
                 const n = Number(k);
-                if (!Number.isInteger(n) || n < 0 || String(n) !== k || n < exactN) continue;
+                if (!Number.isInteger(n) || n < 0 || n >= 0xffffffff || String(n) !== k || n < exactN) continue;
                 if (nextNonConfig && nextNonConfig.has(k)) continue;
                 if (!ns) ns = Object.assign(Object.create(null), nextCell.setters);
                 delete ns[k];

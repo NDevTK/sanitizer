@@ -193,9 +193,29 @@ function createSpreadArgs(deps) {
       if (arrayLike) {
         // ECMA-262 §7.3.19 CreateListFromArrayLike: non-objects throw TypeError.
         if (isDefinitelyNonIterablePrim(v, false)) return { kind: 'throw' };
+        if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+            v.values.every(x => x === null || x === undefined || (typeof x !== 'object' && typeof x !== 'function'))) {
+          return { kind: 'throw' };
+        }
+        if (v.kind === D.V.OPAQUE && v.typeNames && v.typeNames.size > 0) {
+          let allPrim = true;
+          for (const tn of v.typeNames) {
+            if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean' && tn !== 'BigInt' && tn !== 'Symbol') {
+              allPrim = false; break;
+            }
+          }
+          if (allPrim) return { kind: 'throw' };
+        }
         if (v.kind === D.V.OBJECT && v.objId) {
           const cell = D.overlayGet(state.heap, v.objId);
           if (cell && cell.kind !== 'Proxy' && cell.fields) {
+            if (cell.getters && hasOwn(cell.getters, 'length')) {
+              const lgr = await invokeCalleeValue(ctx, state, instr, cell.getters.length, v, [], loc);
+              state = lgr.state;
+              if (D.isDefiniteThrow(state)) {
+                return { kind: 'throw', thrown: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+              }
+            }
             const info = inspectArrayCell(cell);
             if (info.exactLen !== null && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any')) {
               const items = [];
@@ -205,6 +225,9 @@ function createSpreadArgs(deps) {
                 if (cell.getters && hasOwn(cell.getters, k)) {
                   const gr = await invokeCalleeValue(ctx, state, instr, cell.getters[k], v, [], loc);
                   state = gr.state;
+                  if (D.isDefiniteThrow(state)) {
+                    return { kind: 'throw', thrown: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                  }
                   el = gr.value;
                 } else {
                   el = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
@@ -414,12 +437,14 @@ function createSpreadArgs(deps) {
         ? src.variants : [src];
       const okRes = [];
       let throwsCount = 0;
+      let thrownErr = null;
       let anyMayThrow = false;
       for (let vi = 0; vi < variants.length; vi++) {
         const vv = variants[vi];
         const res = await expandSingleVariant(vv, i + '_' + vi);
         if (res.kind === 'throw') {
           throwsCount++;
+          if (res.thrown) thrownErr = thrownErr ? D.join(thrownErr, res.thrown, ctx.typeDB) : res.thrown;
         } else {
           if (vv && vv._via && vv._via.length > 0) {
             if (res.kind === 'exact' && Array.isArray(res.items)) {
@@ -434,7 +459,7 @@ function createSpreadArgs(deps) {
         }
       }
       if (okRes.length === 0) {
-        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        state = markDefiniteThrow(ctx, state, thrownErr || D.opaque([], 'TypeError', loc), loc);
         return { state, args: out, threw: true };
       }
       if (throwsCount > 0 || anyMayThrow) {

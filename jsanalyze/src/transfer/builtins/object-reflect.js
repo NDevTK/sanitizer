@@ -603,7 +603,7 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         }
         const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
         state = exp.state;
-        if (exp.threw) return { state, value: D.bottom(), threw: true };
+        if (exp.threw) return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
         const cr = await applyConstructValue(ctx, state, instr, ctorVal, exp.args, loc, newTargetVal);
         return D.isDefiniteThrow(cr.state)
           ? { state: cr.state, value: cr.value, threw: true }

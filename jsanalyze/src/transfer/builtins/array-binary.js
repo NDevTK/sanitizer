@@ -233,6 +233,42 @@ function createArrayBinaryBuiltins(deps, helpers) {
         if (tv.assumptionIds && tv.assumptionIds.length > 0) outRef = D.withAssumptionIds(outRef, tv.assumptionIds);
         return { state, value: outRef };
       }
+      // ECMA-262 §25.1.5.3 / §7.3.23: SpeciesConstructor(O, %ArrayBuffer%).
+      if (cell.fields && hasOwn(cell.fields, 'constructor')) {
+        const cVal = unwrapPromiseValue(cell.fields.constructor);
+        if (cVal && !(cVal.kind === D.V.CONCRETE && cVal.value === undefined) &&
+            !(cVal.kind === D.V.OPAQUE && cVal.typeName === 'GlobalArrayBufferCtor')) {
+          if (cVal.kind === D.V.CONCRETE || cVal.kind === D.V.INTERVAL || cVal.kind === D.V.STR_PATTERN) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (cVal.kind === D.V.OBJECT && cVal.objId) {
+            const cCell = D.overlayGet(state.heap, cVal.objId);
+            if (cCell && cCell.symbols && hasOwn(cCell.symbols, 'species')) {
+              const sp = unwrapPromiseValue(cCell.symbols.species);
+              if (sp && !(sp.kind === D.V.CONCRETE && (sp.value === undefined || sp.value === null))) {
+                const isNonCtorSp = (sv) => {
+                  if (!sv || sv.kind === D.V.BOTTOM) return true;
+                  if (sv.kind === D.V.CONCRETE || sv.kind === D.V.INTERVAL || sv.kind === D.V.STR_PATTERN || sv.kind === D.V.BOUND_METHOD) return true;
+                  if (sv.kind === D.V.OBJECT) {
+                    if (sv.objId === 'builtin:Function.prototype') return true;
+                    const sc = sv.objId ? D.overlayGet(state.heap, sv.objId) : null;
+                    if (sc && sc.kind !== 'Proxy' && sc.kind !== 'Class' && !sc.ctorFnId && !D.cellMeta(sc, 'callable')) return true;
+                  }
+                  if (sv.kind === D.V.CLOSURE && sv.functionId && ctx && ctx.module) {
+                    const fn = ctx.module.functions && ctx.module.functions.find(f => f.id === sv.functionId);
+                    if (fn && (fn.isArrow || fn.isAsync || fn.isGenerator || fn.isMethod)) return true;
+                  }
+                  return false;
+                };
+                const spVars = D.disjunctVariants(sp);
+                if (spVars.length > 0 && spVars.every(isNonCtorSp)) {
+                  return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+              }
+            }
+          }
+        }
+      }
       let outLen = D.opaque([], 'Number', loc);
       if (curLen !== null) {
         const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);

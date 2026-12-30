@@ -20,6 +20,7 @@ const {
   noteArrayLengthShrunk,
 } = require('../primitives.js');
 const {
+  BUILTIN_SPECIES_CTORS,
   BUILTIN_TO_STRING_TAG,
   GLOBAL_NON_WRITABLE_CONSTANTS,
   GLOBAL_TO_STRING_TAG,
@@ -515,6 +516,13 @@ function createSetProp(deps, hooks) {
                 hasOwn(GLOBAL_TO_STRING_TAG, variant.typeName) &&
                 !(cell && ((cell.absentOwn && cell.absentOwn.has('\x01sym:toStringTag')) ||
                            (cell.symbols && hasOwn(cell.symbols, 'toStringTag'))))) {
+              return markMayThrow(newState);
+            }
+            if (!defineOwnOnly && globalBuiltinCell && propName === 'species' &&
+                BUILTIN_SPECIES_CTORS.has(variant.typeName) &&
+                !(cell && ((cell.absentOwn && cell.absentOwn.has('\x01sym:species')) ||
+                           (cell.symbols && hasOwn(cell.symbols, 'species')) ||
+                           (cell.symbolSetters && hasOwn(cell.symbolSetters, 'species'))))) {
               return markMayThrow(newState);
             }
             if (propName === 'any') {
@@ -1305,7 +1313,7 @@ function createSetProp(deps, hooks) {
               let nf = null;
               for (const k in nextArrCell.fields) {
                 const n = Number(k);
-                if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
+                if (!Number.isInteger(n) || n < 0 || n >= 0xffffffff || String(n) !== k) continue;
                 if (exactN !== null && n < exactN) continue;
                 if (!nf) nf = Object.assign(Object.create(null), nextArrCell.fields);
                 if (exactN !== null && !cellWeak) delete nf[k];
@@ -1331,7 +1339,7 @@ function createSetProp(deps, hooks) {
             }
           }
           const idx = Number(propName);
-          if (Number.isInteger(idx) && idx >= 0 && String(idx) === propName) {
+          if (Number.isInteger(idx) && idx >= 0 && idx < 0xffffffff && String(idx) === propName) {
             const oldLen = cell.fields && cell.fields.length;
             const denseAtIdx = idx === 0 || !!(oldLen && (
               (oldLen.kind === D.V.CONCRETE && typeof oldLen.value === 'number' && idx <= oldLen.value) ||

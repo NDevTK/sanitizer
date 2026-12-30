@@ -15,7 +15,9 @@ function createArrayHelpers(deps) {
   } = deps;
 
   function toIntOrZero(n) {
-    return Number.isNaN(n) ? 0 : Math.trunc(n);
+    if (Number.isNaN(n)) return 0;
+    const t = Math.trunc(n);
+    return t === 0 ? 0 : t;
   }
 
   function normRelIndex(n, len) {
@@ -145,16 +147,39 @@ function createArrayHelpers(deps) {
     };
     const isBig = taName === 'BigInt64Array' || taName === 'BigUint64Array';
     const taSpec = { typeName: taName };
+    let coerceThrew = false;
     const coerceElem = (raw) => {
       const ev = unwrapPromiseValue(raw);
-      if (!ev || ev.kind === D.V.BOTTOM) return D.concrete(isBig ? 0n : 0, isBig ? 'bigint' : 'number', loc);
+      if (!ev || ev.kind === D.V.BOTTOM) {
+        if (isBig) { coerceThrew = true; return null; }
+        return D.concrete(0, 'number', loc);
+      }
       recordElemTaint(ev);
+      if ((ev.kind === D.V.CONCRETE && typeof ev.value === 'symbol') ||
+          (ev.kind === D.V.OPAQUE && ev.typeName === 'Symbol')) {
+        coerceThrew = true;
+        return null;
+      }
       if (ev.kind === D.V.CONCRETE) {
-        if (isBig) return ev;
+        if (isBig) {
+          if (typeof ev.value === 'number' || ev.value === undefined || ev.value === null) {
+            coerceThrew = true;
+            return null;
+          }
+          return ev;
+        }
+        if (typeof ev.value === 'bigint') {
+          coerceThrew = true;
+          return null;
+        }
         if (typeof ev.value === 'number') return ev;
         let numVal = D.concrete(Number(ev.value) || 0, 'number', loc, ev.labels);
         if (ev.assumptionIds && ev.assumptionIds.length > 0) numVal = D.withAssumptionIds(numVal, ev.assumptionIds);
         return numVal;
+      }
+      if (ev.kind === D.V.OPAQUE && ((isBig && ev.typeName === 'Number') || (!isBig && ev.typeName === 'BigInt'))) {
+        coerceThrew = true;
+        return null;
       }
       return coerceTypedArrayWriteVal(taSpec, ev, loc);
     };
@@ -162,12 +187,15 @@ function createArrayHelpers(deps) {
     if (exact) {
       elemLen = elems.length;
       for (let i = 0; i < elems.length; i++) {
-        fields[String(i)] = coerceElem(elems[i]);
+        const cv = coerceElem(elems[i]);
+        if (coerceThrew) return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        fields[String(i)] = cv;
       }
     } else {
       let joined = null;
       for (let i = 0; i < elems.length; i++) {
         const cv = coerceElem(elems[i]);
+        if (coerceThrew) return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         joined = joined ? D.join(joined, cv) : cv;
       }
       if (joined) taMeta.any = joined;

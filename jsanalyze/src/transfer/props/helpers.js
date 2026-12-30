@@ -176,13 +176,20 @@ const GLOBAL_TYPED_ARRAY_BPE = Object.freeze({
 
 const BPE_CONST_SET = new Set(['BYTES_PER_ELEMENT']);
 
-// ECMA-262 §21.1.2 / §21.3.1 / §23.2.5.1: non-writable, non-configurable built-in numeric constants.
+const SYMBOL_WELL_KNOWN_CONSTANTS = new Set([
+  'asyncIterator', 'hasInstance', 'isConcatSpreadable', 'iterator',
+  'match', 'matchAll', 'replace', 'search', 'species', 'split',
+  'toPrimitive', 'toStringTag', 'unscopables', 'dispose', 'asyncDispose',
+]);
+
+// ECMA-262 §21.1.2 / §21.3.1 / §20.4.2 / §23.2.5.1: non-writable, non-configurable built-in constants.
 const GLOBAL_NON_WRITABLE_CONSTANTS = Object.freeze({
   GlobalMath: new Set(['E', 'LN10', 'LN2', 'LOG10E', 'LOG2E', 'PI', 'SQRT1_2', 'SQRT2']),
   GlobalNumber: new Set([
     'EPSILON', 'MAX_SAFE_INTEGER', 'MAX_VALUE', 'MIN_SAFE_INTEGER',
     'MIN_VALUE', 'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY',
   ]),
+  GlobalSymbolCtor: SYMBOL_WELL_KNOWN_CONSTANTS,
   GlobalInt8ArrayCtor: BPE_CONST_SET,
   GlobalUint8ArrayCtor: BPE_CONST_SET,
   GlobalUint8ClampedArrayCtor: BPE_CONST_SET,
@@ -220,7 +227,9 @@ const TYPED_ARRAY_TYPE_SET = new Set([
 // Array/Arguments -> Array.prototype.values; TypedArray -> TypedArray.prototype.values;
 // Set -> Set.prototype.values; Map/URLSearchParams/Headers/FormData -> *.prototype.entries;
 // String/Generator/Iterator -> unique `@@iterator`.
-function builtinIteratorSpec(typeName, defaultMethod) {
+// When `ownOnly` is true, concrete TypedArray prototypes (`Uint8Array.prototype`, …)
+// return null because `@@iterator` is own only on `%TypedArray%.prototype` (§23.2.3.32).
+function builtinIteratorSpec(typeName, defaultMethod, ownOnly) {
   if (typeName === 'Array' || typeName === 'Arguments') {
     return { ownerType: 'Array', methodName: 'values' };
   }
@@ -228,6 +237,7 @@ function builtinIteratorSpec(typeName, defaultMethod) {
     return { ownerType: 'Set', methodName: 'values' };
   }
   if (TYPED_ARRAY_TYPE_SET.has(typeName)) {
+    if (ownOnly && typeName !== 'TypedArray') return null;
     return { ownerType: 'TypedArray', methodName: 'values' };
   }
   if (typeName === 'Map' || typeName === 'URLSearchParams' ||

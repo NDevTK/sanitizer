@@ -386,7 +386,7 @@ function createConstructEs(deps) {
     return { state, value: ref };
   }
 
-  async function constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
+  async function constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc, effectiveNewTarget) {
     // ECMA-262 §20.4.1.1 (`Symbol`) / §21.2.1.1 (`BigInt`): neither intrinsic
     // is a constructor; invoking with `new` always throws a TypeError.
     if (ctorBuiltin === 'Symbol' || ctorBuiltin === 'BigInt') {
@@ -394,7 +394,33 @@ function createConstructEs(deps) {
       return { state, value: D.bottom() };
     }
 
-    // Builtin `new ArrayBuffer(byteLength)` / `new SharedArrayBuffer(byteLength)`.
+    // ECMA-262 §26.2.1.1 `new FinalizationRegistry(cleanupCallback)`:
+    // Validate `IsCallable(cleanupCallback)` and perform
+    // `GetPrototypeFromConstructor(newTarget, FinalizationRegistry.prototype)`
+    // so abrupt `newTarget.prototype` getters propagate faithfully.
+    if (ctorBuiltin === 'FinalizationRegistry') {
+      const cbArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const isPrimOrNull = (v) => !v || v.kind === D.V.BOTTOM || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+        (v.kind === D.V.CONCRETE && typeof v.value !== 'function') ||
+        (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol'));
+      if (!cbArg || D.disjunctVariants(cbArg).every(isPrimOrNull)) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return { state, value: D.bottom() };
+      }
+      const nt = effectiveNewTarget ? unwrapPromiseValue(effectiveNewTarget) : null;
+      if (nt && nt !== ctorValue && (nt.kind === D.V.OBJECT || nt.kind === D.V.CLOSURE || nt.boundCall)) {
+        const ntCellId = nt.objId || nt.fnCell || null;
+        const ntCell = ntCellId ? D.overlayGet(state.heap, ntCellId) : null;
+        if (ntCell && ntCell.getters && hasOwn(ntCell.getters, 'prototype')) {
+          const gr = await invokeCalleeValue(ctx, state, instr, ntCell.getters.prototype, nt, [], loc);
+          state = gr.state;
+          if (D.isDefiniteThrow(state)) return { state, value: D.bottom() };
+        }
+      }
+      return { state, value: D.opaque([], 'FinalizationRegistry', loc) };
+    }
+
+    // Builtin `new ArrayBuffer(byteLength, options?)` / `new SharedArrayBuffer(byteLength, options?)`.
     if (ctorBuiltin === 'ArrayBuffer' || ctorBuiltin === 'SharedArrayBuffer') {
       const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
       const idx = classifyToIndex(lenArg);
@@ -405,13 +431,50 @@ function createConstructEs(deps) {
       if (idx.kind === 'unknown' ? idx.mayThrow : idx.large) {
         state = markMayThrow(state);
       }
+      let maxByteLenVal = null;
+      const optArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (optArg && optArg.kind === D.V.OBJECT && optArg.objId) {
+        const optCell = D.overlayGet(state.heap, optArg.objId);
+        let rawMax = null;
+        if (optCell && optCell.getters && hasOwn(optCell.getters, 'maxByteLength')) {
+          const gr = await invokeCalleeValue(ctx, state, instr, optCell.getters.maxByteLength, optArg, [], loc);
+          state = gr.state;
+          if (D.isDefiniteThrow(state)) return { state, value: D.bottom() };
+          rawMax = unwrapPromiseValue(gr.value);
+        } else if (optCell && optCell.fields && hasOwn(optCell.fields, 'maxByteLength')) {
+          rawMax = unwrapPromiseValue(optCell.fields.maxByteLength);
+        }
+        if (rawMax && !(rawMax.kind === D.V.CONCRETE && rawMax.value === undefined)) {
+          const maxIdx = classifyToIndex(rawMax);
+          if (maxIdx.kind === 'throw') {
+            state = markDefiniteThrow(ctx, state, D.opaque([], maxIdx.errType, loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (maxIdx.kind === 'exact' && idx.kind === 'exact' && maxIdx.value < idx.value) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'RangeError', loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (maxIdx.kind === 'unknown' ? maxIdx.mayThrow : maxIdx.large) {
+            state = markMayThrow(state);
+          }
+          maxByteLenVal = maxIdx.kind === 'exact'
+            ? D.withFormula(D.concrete(maxIdx.value, 'number', loc), SMT.mkConst(maxIdx.value))
+            : D.interval(0, Infinity, loc, undefined, true);
+        }
+      }
       const byteLenVal = idx.kind === 'exact'
         ? D.withFormula(D.concrete(idx.value, 'number', loc), SMT.mkConst(idx.value))
         : D.interval(0, Infinity, loc, undefined, true);
       const abId = siteObjId(ctx, state, instr, 'ab');
+      const abFields = Object.create(null);
+      abFields.byteLength = byteLenVal;
+      if (maxByteLenVal) {
+        abFields.maxByteLength = maxByteLenVal;
+        abFields.resizable = D.concrete(true, 'boolean', loc);
+      }
       const abCell = Object.freeze({
         kind: 'ArrayBuffer',
-        fields: Object.freeze({ byteLength: byteLenVal }),
+        fields: Object.freeze(abFields),
         typeName: ctorBuiltin,
         origin: loc,
       });
@@ -1557,6 +1620,24 @@ function createConstructEs(deps) {
       };
       const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
       const initVars = initArg ? D.disjunctVariants(initArg) : [];
+      const hasNonNullishInit = initVars.some(iv => iv && iv.kind !== D.V.BOTTOM && !(iv.kind === D.V.CONCRETE && iv.value == null));
+      if (hasNonNullishInit) {
+        const wsProto = D.overlayGet(state.heap, 'builtin:WeakSet.prototype');
+        if (wsProto && wsProto.fields && hasOwn(wsProto.fields, 'add')) {
+          const addFn = unwrapPromiseValue(wsProto.fields.add);
+          const isDefinitelyNonCallableAdd = (v) => !v || v.kind === D.V.BOTTOM || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+            (v.kind === D.V.CONCRETE && typeof v.value !== 'function') ||
+            (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol'));
+          const addVars = addFn ? D.disjunctVariants(addFn) : [];
+          if (addVars.length === 0 || addVars.every(isDefinitelyNonCallableAdd)) {
+            if (initVars.every(iv => iv && iv.kind !== D.V.BOTTOM && !(iv.kind === D.V.CONCRETE && iv.value == null))) {
+              state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+              return { state, value: D.bottom() };
+            }
+            state = markMayThrow(state);
+          }
+        }
+      }
       const multiInit = initVars.length > 1;
       let validInitCount = 0;
       let invalidInitCount = 0;
