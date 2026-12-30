@@ -1143,10 +1143,12 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     domMutations: [],
   });
 
-  // Sealed per-run collector dedup indices (replaces 6 flat ctx._* fields).
+  // Sealed per-run collector dedup indices.
   const dedup = Object.seal({
     emittedFlowsByKey: new Map(),
     unconstrainedFlows: new WeakSet(),
+    pendingDetachedAnchorFlows: new Map(),
+    activatedAnchorCells: new Set(),
     taintEscapesByKey: new Map(),
     callsByKey: new Map(),
     domMutationsByKey: new Map(),

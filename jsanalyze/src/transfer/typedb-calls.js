@@ -72,6 +72,7 @@ function createTypedbCalls(deps) {
     attachDomSubtreeNamedEffects,
     isStaticDocQueryEmpty,
     markDomAttrsDirty,
+    flushDetachedAnchorSubtree,
   } = deps;
 
   // --- Taint escapes -------------------------------------------------------
@@ -2216,7 +2217,13 @@ function createTypedbCalls(deps) {
           }
         }
       }
-    } else if ((callName === 'insertAdjacentHTML' || callName === 'insertAdjacentElement' ||
+    }
+    if ((callName === 'click' || callName === 'dispatchEvent' || callName === 'cloneNode') && thisValue) {
+      flushDetachedAnchorSubtree(ctx, state, thisValue);
+    } else if ((callName === 'importNode' || callName === 'serializeToString') && argValues.length >= 1) {
+      flushDetachedAnchorSubtree(ctx, state, argValues[0]);
+    }
+    if ((callName === 'insertAdjacentHTML' || callName === 'insertAdjacentElement' ||
                 callName === 'append' || callName === 'prepend' ||
                 callName === 'replaceChildren' || callName === 'setHTMLUnsafe' ||
                 callName === 'before' || callName === 'after' || callName === 'replaceWith') &&
@@ -2266,6 +2273,22 @@ function createTypedbCalls(deps) {
               if (callName !== 'setHTMLUnsafe') {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignMainDocChild', D.concrete(true, 'boolean', loc));
+                const linkStart = callName === 'insertAdjacentElement' ? 1 : 0;
+                const isSib = callName === 'before' || callName === 'after' || callName === 'replaceWith';
+                if (!isSib && !parentAttached) {
+                  for (let ai = linkStart; ai < argValues.length; ai++) {
+                    const cVars = D.disjunctVariants(argValues[ai]);
+                    for (let ci = 0; ci < cVars.length; ci++) {
+                      const cv = cVars[ci];
+                      if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
+                        state = domSubtreeLinkChild(state, pv.domCell, cv.domCell, loc);
+                      } else if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' &&
+                          cv.domCell.startsWith('celchild:cel:')) {
+                        state = domSubtreeLinkChild(state, pv.domCell, cv.domCell.slice('celchild:'.length), loc);
+                      }
+                    }
+                  }
+                }
               }
             }
           } else if (pv.domCell.startsWith('celchild:')) {

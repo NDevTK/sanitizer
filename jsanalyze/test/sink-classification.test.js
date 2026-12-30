@@ -409,6 +409,72 @@ const tests = [
       assert(flows[0].source.every(s => s.location && s.location.file));
     },
   },
+  {
+    name: 'Detached function-local anchor URL parser emits no flow; attach/click/escape/return emit flow',
+    fn: async () => {
+      const urlParserFlows = await flowsFor(
+        'function parseUrl(u) { var a = document.createElement("a"); a.href = u; a.href = a.href; return a.protocol + "//" + a.host; }' +
+        'var host = parseUrl(location.hash);'
+      );
+      assertEqual(urlParserFlows.length, 0, 'function-local detached anchor URL parser must not emit FP');
+
+      const setAttrLocal = await flowsFor(
+        'function parseAttr(u) { var a = document.createElement("a"); a.setAttribute("href", u); return a.hostname; }' +
+        'var h = parseAttr(location.hash);'
+      );
+      assertEqual(setAttrLocal.length, 0, 'function-local detached anchor setAttribute(href) must not emit FP');
+
+      const attachedFlows = await flowsFor(
+        'function addLink(u) { var d = document.createElement("div"); var a = document.createElement("a"); a.href = u; d.append(a); document.body.appendChild(d); }' +
+        'addLink(location.hash);'
+      );
+      assertEqual(attachedFlows.length, 1, 'nested detached anchor appended to document must emit flow');
+
+      const clickedFlows = await flowsFor(
+        'function nav(u) { var a = document.createElement("a"); a.href = u; a.click(); }' +
+        'nav(location.hash);'
+      );
+      assertEqual(clickedFlows.length, 1, 'detached anchor activated via click() must emit flow');
+
+      const escapedFlows = await flowsFor(
+        'function pass(u) { var a = document.createElement("a"); a.href = u; unknownSink(a); }' +
+        'pass(location.hash);'
+      );
+      assertEqual(escapedFlows.length, 1, 'detached anchor escaping to opaque call must emit flow');
+
+      const returnedFlows = await flowsFor(
+        'function makeLink(u) { var a = document.createElement("a"); a.href = u; return a; }' +
+        'var link = makeLink(location.hash);'
+      );
+      assertEqual(returnedFlows.length, 1, 'detached anchor returned to top-level binding must emit flow');
+    },
+  },
+  {
+    name: 'Same sink reached by distinct taint label subsets merges into one flow carrying all sources',
+    fn: async () => {
+      const flows = await flowsFor(
+        'function put(x) { document.body.innerHTML = x; }' +
+        'put(location.hash); put(document.cookie);'
+      );
+      assertEqual(flows.length, 1, 'distinct labels hitting same sink must merge into 1 flow');
+      const labels = new Set(flows[0].source.map(s => s.label));
+      assert(labels.has('url') && labels.has('cookie'),
+        'merged flow must carry both url and cookie sources: ' + Array.from(labels).join(','));
+    },
+  },
+  {
+    name: 'Browser DOM-XSS code and html sinks share unified high severity',
+    fn: async () => {
+      const scriptFlows = await flowsFor(
+        'var s = document.createElement("script"); s.text = location.hash;'
+      );
+      assertEqual(scriptFlows.length, 1);
+      assertEqual(scriptFlows[0].severity, 'high', 'browser script.text sink severity must be high');
+      const htmlFlows = await flowsFor('document.body.innerHTML = location.hash;');
+      assertEqual(htmlFlows.length, 1);
+      assertEqual(htmlFlows[0].severity, 'high', 'browser innerHTML sink severity must be high');
+    },
+  },
 ];
 
 module.exports = { tests };

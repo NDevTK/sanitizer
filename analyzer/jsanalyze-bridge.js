@@ -179,14 +179,20 @@
 
   // --- Taint findings (shape for the sidebar) ------------------------
   //
-  // Reshapes trace.taintFlows into the UI's { findings, summary }
-  // schema. Each finding carries its own `assumptions: Assumption[]`
-  // so the UI can render "what the engine had to assume" next to
-  // each sink.
-  function taintFindingsFromTrace(trace) {
+  // Reshapes taint-report findings (with external-library sink fan-out
+  // rolled up per caller call site by the shared consumer core) into
+  // the UI's { findings, summary } schema. Each finding carries its
+  // own `assumptions: Assumption[]` and, when rolled up from multiple
+  // internal library sinks, its `sinks: [...]` breakdown.
+  function taintFindingsFromTrace(trace, taintReport) {
     var findings = [];
     var byId = buildAssumptionIndex(trace);
-    var flows = (trace && trace.taintFlows) || [];
+    var flows = (taintReport && Array.isArray(taintReport.findings))
+      ? taintReport.findings
+      : ((trace && trace.taintFlows) || []);
+    var rawFlowCount = (trace && Array.isArray(trace.taintFlows))
+      ? trace.taintFlows.length
+      : flows.length;
     for (var i = 0; i < flows.length; i++) {
       var f = flows[i];
       var sources = [];
@@ -222,8 +228,30 @@
           }
         }
       }
+      var memberSinks = Array.isArray(f.sinks) ? f.sinks.map(function (ms) {
+        var mloc = ms && ms.location;
+        return {
+          id: ms.id,
+          prop: ms.prop || null,
+          kind: ms.kind || null,
+          targetType: ms.targetType || null,
+          elementTag: ms.elementTag || null,
+          severity: ms.severity || 'medium',
+          file: mloc ? mloc.file : null,
+          location: mloc ? { line: mloc.line || 0, col: mloc.col || 0 } : null,
+          sources: Array.isArray(ms.sources) ? ms.sources : [],
+          poc: ms.poc ? {
+            verdict: ms.poc.verdict || null,
+            payload: ms.poc.payload != null ? ms.poc.payload : null,
+            attempt: ms.poc.attempt || null,
+          } : null,
+        };
+      }) : [];
       findings.push({
         id: f.id,
+        flowIds: Array.isArray(f.flowIds) ? f.flowIds : [f.id],
+        grouped: !!(f.grouped && memberSinks.length > 1),
+        callSite: f.callSite || null,
         sources: sources,
         sourceLocations: sourceLocations,
         sink: {
@@ -232,6 +260,7 @@
           targetType:  (f.sink && f.sink.targetType)  || null,
           elementTag:  (f.sink && f.sink.elementTag)  || null,
         },
+        sinks: memberSinks,
         severity: f.severity || 'medium',
         file: originatingFile,
         location: sinkLoc ? { line: sinkLoc.line || 0, col: sinkLoc.col || 0 } : null,
@@ -255,7 +284,7 @@
         } : null,
       });
     }
-    var counts = { critical: 0, high: 0, medium: 0, low: 0, total: findings.length };
+    var counts = { critical: 0, high: 0, medium: 0, low: 0, total: findings.length, rawFlows: rawFlowCount };
     for (var k = 0; k < findings.length; k++) {
       var s = findings[k].severity;
       if (Object.prototype.hasOwnProperty.call(counts, s)) counts[s]++;
@@ -369,7 +398,7 @@
 
     return {
       convertedFiles: convertedFiles,
-      taint:    taintFindingsFromTrace(res.trace),
+      taint:    taintFindingsFromTrace(res.trace, res.taint),
       csp:      res.csp,
       fetches:  res.fetches,
       deadCode: res.deadCode,

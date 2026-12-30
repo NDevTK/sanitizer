@@ -986,6 +986,69 @@ const tests = [
       assert(uiSandbox.findingTouchesFile(htmlFinding, 'index.html'), 'findingTouchesFile matches index.html');
     },
   },
+
+  {
+    name: 'External-library sink fan-out rolls up per caller call site with expandable sinks, zero detached-anchor FP, and unified high XSS severity',
+    async fn() {
+      const { sandbox } = createBrowserSandbox();
+      const libSrc = [
+        'window.ExtLib = {',
+        '  inject: function (id, html) {',
+        '    var parser = document.createElement("a");',
+        '    parser.href = html;',
+        '    var host = parser.host;',
+        '    document.getElementById(id).innerHTML = html;',
+        '    var s = document.createElement("script");',
+        '    s.text = html;',
+        '    document.head.appendChild(s);',
+        '    return host;',
+        '  },',
+        '  setHref: function (id, u) { document.getElementById(id).setAttribute("href", u); }',
+        '};',
+      ].join('\n');
+      const mockFetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/javascript' },
+        text: async () => libSrc,
+      });
+      const html = [
+        '<!doctype html>',
+        '<html><body>',
+        '<div id="out"></div><a id="lnk"></a>',
+        '<script src="https://cdn.example/fanout-lib.js"></script>',
+        '<script>',
+        '  var p = new URLSearchParams(location.search);',
+        '  var bio = p.get("bio") || "";',
+        '  var next = p.get("next") || "/";',
+        '  ExtLib.inject("out", bio);',
+        '  ExtLib.setHref("lnk", next);',
+        '</script>',
+        '</body></html>',
+      ].join('\n');
+      const res = await sandbox.__runAllConsumers(
+        { 'index.html': html },
+        { fetchExternal: { fetch: mockFetch }, z3: false }
+      );
+      assertEqual(res.taint.summary.critical, 0, 'browser DOM-XSS sinks must not split into critical');
+      assertEqual(res.taint.summary.high, 2, '2 grouped high findings matching 2 app call sites');
+      assertEqual(res.taint.summary.total, 2, 'grouped UI findings total is 2');
+      assertEqual(res.taint.summary.rawFlows, 3, '3 raw flows (innerHTML + script.text + setAttribute(href), 0 detached-anchor FP)');
+      assertEqual(res.taint.findings.length, 2, '2 grouped findings returned');
+      const injectFinding = res.taint.findings.find(f => f.callSite && f.callSite.line === 9);
+      const hrefFinding = res.taint.findings.find(f => f.callSite && f.callSite.line === 10);
+      assert(injectFinding && hrefFinding, 'findings anchored at index.html lines 9 and 10');
+      assertEqual(injectFinding.grouped, true, 'multi-sink library call site marked grouped');
+      assertEqual(injectFinding.sink.prop, 'innerHTML', 'primary representative sink prefers html over secondary sinks');
+      assertEqual(injectFinding.sinks.length, 2, 'grouped finding carries both underlying library sinks');
+      const memberProps = injectFinding.sinks.map(s => s.prop).sort().join(',');
+      assertEqual(memberProps, 'innerHTML,text', 'underlying library sinks include innerHTML and script.text');
+      assertEqual(hrefFinding.grouped, false, 'single-sink library call site not marked grouped');
+      const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
+      parse(monacoSrc);
+      assert(monacoSrc.includes('Library Sinks ('), 'analyzer UI includes Library Sinks drawer toggle');
+    },
+  },
 ];
 
 module.exports = { tests };

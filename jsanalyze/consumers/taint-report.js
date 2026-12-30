@@ -1755,6 +1755,248 @@ async function synthesisePocs(trace, options) {
   }));
 }
 
+const SEVERITY_RANK = Object.freeze({ critical: 4, high: 3, medium: 2, low: 1 });
+const SINK_KIND_RANK = Object.freeze({ command: 5, html: 4, code: 3, url: 2, navigation: 2, path: 2, css: 1 });
+
+function collectExternalFileSet(trace) {
+  const ext = new Set();
+  if (!trace || typeof trace !== 'object') return ext;
+  const scripts = trace.htmlResources && Array.isArray(trace.htmlResources.scripts)
+    ? trace.htmlResources.scripts : null;
+  if (scripts) {
+    for (let i = 0; i < scripts.length; i++) {
+      const s = scripts[i];
+      if (!s) continue;
+      if (s.external || s.status === 'loaded' || s.status === 'external' || s.status === 'fetch-failed') {
+        if (s.resolvedUrl) ext.add(s.resolvedUrl);
+        if (s.src) ext.add(s.src);
+        if (s.url) ext.add(s.url);
+      }
+    }
+  }
+  if (Array.isArray(trace.externalScripts)) {
+    for (let i = 0; i < trace.externalScripts.length; i++) {
+      const s = trace.externalScripts[i];
+      if (!s) continue;
+      if (typeof s === 'string') ext.add(s);
+      else {
+        if (s.resolvedUrl) ext.add(s.resolvedUrl);
+        if (s.url) ext.add(s.url);
+        if (s.src) ext.add(s.src);
+        if (s.file) ext.add(s.file);
+      }
+    }
+  }
+  if (Array.isArray(trace.units)) {
+    for (let i = 0; i < trace.units.length; i++) {
+      const u = trace.units[i];
+      if (u && u.external && u.file) ext.add(u.file);
+    }
+  }
+  return ext;
+}
+
+function isExternalFilePath(file, extSet) {
+  if (!file || typeof file !== 'string') return false;
+  if (extSet && extSet.has(file)) return true;
+  if (/^https?:\/\//i.test(file) || file.startsWith('//')) return true;
+  if (/(?:^|\/)node_modules\//.test(file)) return true;
+  return false;
+}
+
+function uniqueSourceLabels(flow) {
+  const out = [];
+  const seen = new Set();
+  for (const s of (flow && flow.source) || []) {
+    if (s && s.label && !seen.has(s.label)) {
+      seen.add(s.label);
+      out.push(s.label);
+    }
+  }
+  return out;
+}
+
+function summarizeMemberSink(flow) {
+  return {
+    id: flow.id,
+    prop: (flow.sink && flow.sink.prop) || null,
+    kind: (flow.sink && flow.sink.kind) || null,
+    targetType: (flow.sink && flow.sink.targetType) || null,
+    elementTag: (flow.sink && flow.sink.elementTag) || null,
+    severity: flow.severity || 'medium',
+    location: (flow.sink && flow.sink.location) || null,
+    poc: flow.poc || null,
+    sources: uniqueSourceLabels(flow),
+  };
+}
+
+function rankRepresentativeFlow(a, b, extSet) {
+  const sa = SEVERITY_RANK[a.severity] || 0;
+  const sb = SEVERITY_RANK[b.severity] || 0;
+  if (sa !== sb) return sb - sa;
+  const pa = (a.poc && a.poc.verdict === 'synthesised') ? 1 : 0;
+  const pb = (b.poc && b.poc.verdict === 'synthesised') ? 1 : 0;
+  if (pa !== pb) return pb - pa;
+  const ka = SINK_KIND_RANK[a.sink && a.sink.kind] || 0;
+  const kb = SINK_KIND_RANK[b.sink && b.sink.kind] || 0;
+  if (ka !== kb) return kb - ka;
+  const ua = (a.source || []).some(s => s && s.location && s.location.file && !isExternalFilePath(s.location.file, extSet)) ? 1 : 0;
+  const ub = (b.source || []).some(s => s && s.location && s.location.file && !isExternalFilePath(s.location.file, extSet)) ? 1 : 0;
+  if (ua !== ub) return ub - ua;
+  return (a.id || 0) - (b.id || 0);
+}
+
+// Roll up external-library sink fan-out per local caller call site while
+// preserving direct user-code sinks individually. Each returned finding carries
+// `flowIds`, `callSite`, `grouped`, and `sinks` (the full breakdown of every
+// underlying DOM/code sink reached by that call site).
+function groupFlowsByCallSite(flows, trace) {
+  if (!Array.isArray(flows) || flows.length === 0) return [];
+  const extSet = collectExternalFileSet(trace);
+  const buckets = [];
+  const byKey = new Map();
+
+  for (let i = 0; i < flows.length; i++) {
+    const f = flows[i];
+    if (!f) continue;
+    const sinkFile = f.sink && f.sink.location && f.sink.location.file;
+    const sinkIsExternal = isExternalFilePath(sinkFile, extSet);
+    let primaryCaller = null;
+    if (Array.isArray(f.callSites)) {
+      for (let ci = 0; ci < f.callSites.length; ci++) {
+        const cs = f.callSites[ci];
+        if (cs && cs.file && cs.line > 0 && !isExternalFilePath(cs.file, extSet)) {
+          primaryCaller = cs;
+          break;
+        }
+      }
+    }
+    if (sinkIsExternal && primaryCaller) {
+      const key = primaryCaller.file + ':' + primaryCaller.line + ':' + (primaryCaller.col || 0);
+      let bucket = byKey.get(key);
+      if (!bucket) {
+        bucket = { key, primaryCaller, members: [] };
+        byKey.set(key, bucket);
+        buckets.push(bucket);
+      }
+      bucket.members.push(f);
+    } else {
+      buckets.push({ key: null, primaryCaller, members: [f] });
+    }
+  }
+
+  const findings = [];
+  for (let bi = 0; bi < buckets.length; bi++) {
+    const b = buckets[bi];
+    const members = b.members;
+    if (members.length === 1) {
+      const m = members[0];
+      findings.push(Object.assign({}, m, {
+        flowIds: [m.id],
+        callSite: b.primaryCaller || null,
+        grouped: false,
+        sinks: [summarizeMemberSink(m)],
+      }));
+      continue;
+    }
+    const sorted = members.slice().sort((x, y) => rankRepresentativeFlow(x, y, extSet));
+    const primary = sorted[0];
+
+    // Prefer user-file sources first and deduplicate per (label, delivery, param/key).
+    const localSources = [];
+    const extSources = [];
+    for (let mi = 0; mi < sorted.length; mi++) {
+      const m = sorted[mi];
+      for (const s of (m.source || [])) {
+        if (!s || !s.label) continue;
+        if (s.location && s.location.file && !isExternalFilePath(s.location.file, extSet)) {
+          localSources.push(s);
+        } else {
+          extSources.push(s);
+        }
+      }
+    }
+    const mergedSources = [];
+    const seenSrcKeys = new Set();
+    const seenLocalLabels = new Set();
+    const seenLabels = new Set();
+    for (let si = 0; si < localSources.length; si++) {
+      const s = localSources[si];
+      const sk = s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '') + '|' + (s.storageKey || '') + '|' + (s.cookieKey || '');
+      if (seenSrcKeys.has(sk)) continue;
+      if (!s.delivery && seenLocalLabels.has(s.label)) continue;
+      seenSrcKeys.add(sk);
+      seenLocalLabels.add(s.label);
+      seenLabels.add(s.label);
+      mergedSources.push(s);
+    }
+    for (let si = 0; si < extSources.length; si++) {
+      const s = extSources[si];
+      if (seenLocalLabels.has(s.label)) continue;
+      const sk = s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '') + '|' + (s.storageKey || '') + '|' + (s.cookieKey || '');
+      if (seenSrcKeys.has(sk)) continue;
+      if (!s.delivery && seenLabels.has(s.label)) continue;
+      seenSrcKeys.add(sk);
+      seenLabels.add(s.label);
+      mergedSources.push(s);
+    }
+
+    const mergedCallSites = [];
+    const seenCs = new Set();
+    if (b.primaryCaller) {
+      const pk = b.primaryCaller.file + ':' + b.primaryCaller.line + ':' + (b.primaryCaller.col || 0);
+      seenCs.add(pk);
+      mergedCallSites.push(b.primaryCaller);
+    }
+    for (let mi = 0; mi < sorted.length; mi++) {
+      const css = sorted[mi].callSites || [];
+      for (let ci = 0; ci < css.length; ci++) {
+        const cs = css[ci];
+        if (!cs || !cs.file) continue;
+        const ck = cs.file + ':' + (cs.line || 0) + ':' + (cs.col || 0);
+        if (seenCs.has(ck)) continue;
+        seenCs.add(ck);
+        mergedCallSites.push(cs);
+      }
+    }
+
+    const assumptionIdSet = new Set();
+    const viaOut = [];
+    const seenVia = new Set();
+    let bestPoc = primary.poc || null;
+    for (let mi = 0; mi < sorted.length; mi++) {
+      const m = sorted[mi];
+      if ((!bestPoc || bestPoc.verdict !== 'synthesised') && m.poc && m.poc.verdict === 'synthesised') {
+        bestPoc = m.poc;
+      }
+      for (const aid of (m.assumptionIds || [])) assumptionIdSet.add(aid);
+      for (const vs of (m.via || [])) {
+        if (!vs) continue;
+        const vk = (vs.kind || '') + '|' + (vs.target || '') + '|' + (vs.property || '') + '|' +
+          (Array.isArray(vs.keyPath) ? vs.keyPath.join('.') : '');
+        if (!seenVia.has(vk)) {
+          seenVia.add(vk);
+          viaOut.push(vs);
+        }
+      }
+    }
+
+    findings.push(Object.assign({}, primary, {
+      flowIds: sorted.map(m => m.id),
+      callSite: b.primaryCaller,
+      callSites: mergedCallSites,
+      source: mergedSources.length > 0 ? mergedSources : primary.source,
+      assumptionIds: Array.from(assumptionIdSet),
+      via: viaOut,
+      poc: bestPoc,
+      grouped: true,
+      sinks: sorted.map(summarizeMemberSink),
+    }));
+  }
+
+  return findings;
+}
+
 async function analyzeReport(inputOrTrace, options) {
   assertPlainOptions('taint-report.analyze', options);
   options = options || {};
@@ -1766,11 +2008,13 @@ async function analyzeReport(inputOrTrace, options) {
 
   const flows = (enrichedTrace && enrichedTrace.taintFlows) || [];
   const refuted = (enrichedTrace && enrichedTrace.refutedFlows) || [];
+  const findings = groupFlowsByCallSite(flows, enrichedTrace);
 
   const bySource = Object.create(null);
   const bySink = Object.create(null);
   const bySeverity = Object.create(null);
   const byFile = Object.create(null);
+  const byCallSite = Object.create(null);
 
   for (const f of flows) {
     const seenSrc = new Set();
@@ -1790,6 +2034,14 @@ async function analyzeReport(inputOrTrace, options) {
     const file = (f.sink && f.sink.location && f.sink.location.file) || '<anonymous>';
     if (!byFile[file]) byFile[file] = [];
     byFile[file].push(f);
+  }
+  for (const gf of findings) {
+    const csKey = gf.callSite && gf.callSite.file
+      ? gf.callSite.file + ':' + (gf.callSite.line || 0)
+      : ((gf.sink && gf.sink.location && gf.sink.location.file) || '<anonymous>') +
+        ':' + ((gf.sink && gf.sink.location && gf.sink.location.line) || 0);
+    if (!byCallSite[csKey]) byCallSite[csKey] = [];
+    byCallSite[csKey].push(gf);
   }
 
   // Taint escapes: tainted data that left the analysed code (an
@@ -1827,6 +2079,7 @@ async function analyzeReport(inputOrTrace, options) {
 
   const counts = {
     total:    flows.length,
+    findings: findings.length,
     critical: (bySeverity.critical || []).length,
     high:     (bySeverity.high || []).length,
     medium:   (bySeverity.medium || []).length,
@@ -1840,11 +2093,12 @@ async function analyzeReport(inputOrTrace, options) {
   return {
     schemaVersion: '2',
     flows,
+    findings,
     refuted,
     escapes,
     deadCode,
     attackerSlice,
-    grouped: { bySource, bySink, bySeverity, byFile },
+    grouped: { bySource, bySink, bySeverity, byFile, byCallSite },
     counts,
     partial:  enrichedTrace.partial,
     warnings: enrichedTrace.warnings,
@@ -1878,6 +2132,7 @@ function render(report, opts) {
     sink:     { label: 'sink',     buckets: report.grouped && report.grouped.bySink },
     severity: { label: 'severity', buckets: report.grouped && report.grouped.bySeverity },
     file:     { label: 'file',     buckets: report.grouped && report.grouped.byFile },
+    callSite: { label: 'callSite', buckets: report.grouped && report.grouped.byCallSite },
   };
   const chosen = Object.prototype.hasOwnProperty.call(groupMap, groupBy) ? groupMap[groupBy] : groupMap.source;
   const buckets = chosen.buckets || {};
@@ -1916,4 +2171,5 @@ module.exports = Object.freeze({
   render,
   synthesisePocs,
   buildReproducer,
+  groupFlowsByCallSite,
 });

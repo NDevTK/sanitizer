@@ -896,9 +896,15 @@ function snapshotCtxForRecPass(ctx) {
   if (protoLens) {
     for (const [k, arr] of ctx.tamper.protoWrites) protoLens.set(k, arr ? arr.length : 0);
   }
+  const anchorLens = (ctx.dedup.pendingDetachedAnchorFlows && ctx.dedup.pendingDetachedAnchorFlows.size > 0) ? new Map() : null;
+  if (anchorLens) {
+    for (const [k, arr] of ctx.dedup.pendingDetachedAnchorFlows) anchorLens.set(k, arr ? arr.length : 0);
+  }
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
     emittedFlowSize: ctx.dedup.emittedFlowsByKey.size,
+    activatedAnchorSize: ctx.dedup.activatedAnchorCells ? ctx.dedup.activatedAnchorCells.size : 0,
+    anchorLens,
     flowEmitCount: ctx.epochs.flowEmit || 0,
     flowChangedCount: ctx.epochs.flowChanged || 0,
     taintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
@@ -943,6 +949,18 @@ function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   if (!preserveSideOutputs) {
     if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
     truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
+    if (ctx.dedup.activatedAnchorCells) truncateCollectionToSize(ctx.dedup.activatedAnchorCells, snap.activatedAnchorSize);
+    if (ctx.dedup.pendingDetachedAnchorFlows) {
+      if (!snap.anchorLens) {
+        ctx.dedup.pendingDetachedAnchorFlows.clear();
+      } else {
+        for (const [k, arr] of Array.from(ctx.dedup.pendingDetachedAnchorFlows.entries())) {
+          const prevLen = snap.anchorLens.get(k);
+          if (prevLen === undefined) ctx.dedup.pendingDetachedAnchorFlows.delete(k);
+          else if (arr && arr.length > prevLen) arr.length = prevLen;
+        }
+      }
+    }
     ctx.epochs.flowEmit = snap.flowEmitCount;
     ctx.epochs.flowChanged = snap.flowChangedCount;
     if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;

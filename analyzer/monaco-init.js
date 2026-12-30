@@ -2251,8 +2251,12 @@
         arrow.textContent = ' \u2192 ';  // right arrow
         head.appendChild(arrow);
         var sinkSpan = document.createElement('span');
+        var extraSinks = (finding.grouped && Array.isArray(finding.sinks) && finding.sinks.length > 1)
+          ? (finding.sinks.length - 1)
+          : 0;
         var sinkText = (finding.sink.prop || finding.sink.kind || '(unknown)') +
-          (finding.sink.elementTag ? ' on <' + finding.sink.elementTag + '>' : '');
+          (finding.sink.elementTag ? ' on <' + finding.sink.elementTag + '>' : '') +
+          (extraSinks > 0 ? ' (+' + extraSinks + ' library ' + (extraSinks === 1 ? 'sink' : 'sinks') + ')' : '');
         sinkSpan.textContent = sinkText;
         head.appendChild(sinkSpan);
 
@@ -2326,8 +2330,13 @@
         var traceSteps = (finding.path && Array.isArray(finding.path.steps) && finding.path.steps.length)
           ? finding.path.steps
           : null;
+        var groupedSinks = (finding.grouped && Array.isArray(finding.sinks) && finding.sinks.length > 1)
+          ? finding.sinks
+          : null;
         var actionsBar = null;
         var reproPreEl = null;
+        var traceBoxEl = null;
+        var sinksBoxEl = null;
 
         if (finding.poc && finding.poc.payload != null) {
           // Payload (the value that arrives at the sink).
@@ -2383,60 +2392,49 @@
           }
         }
 
-        if (traceSteps) {
+        var attachToggleBox = function (rows, openLabel, closeLabel, titleText) {
+          if (!uiShell || typeof uiShell.buildToggleBox !== 'function') return null;
           if (!actionsBar) {
             actionsBar = document.createElement('div');
             actionsBar.className = 'reproducer-actions';
           }
-          const traceBox = document.createElement('div');
-          traceBox.className = 'trace-box';
-          for (var si = 0; si < traceSteps.length; si++) {
-            const st = traceSteps[si];
-            const stepRow = document.createElement('div');
-            stepRow.className = 'trace-step';
-            const kindBadge = document.createElement('span');
-            kindBadge.className = 'trace-kind' +
-              (st.kind === 'source' ? ' source' : st.kind === 'sink' ? ' sink' : '');
-            kindBadge.textContent = st.kind === 'assumption'
-              ? (st.reason || 'step')
-              : (st.kind || 'step');
-            stepRow.appendChild(kindBadge);
-            const detailSpan = document.createElement('span');
-            detailSpan.className = 'trace-detail';
-            detailSpan.textContent = st.detail || '';
-            stepRow.appendChild(detailSpan);
-            if (st.location && st.location.file) {
-              const stepLoc = document.createElement('span');
-              stepLoc.className = 'row-loc';
-              stepLoc.textContent = st.location.file +
-                (st.location.line ? ':' + st.location.line : '');
-              stepRow.appendChild(stepLoc);
-            }
-            stepRow.addEventListener('click', function (ev) {
-              ev.stopPropagation();
-              if (st.location && st.location.file && hasOwn(folderFiles, st.location.file)) {
-                jumpToLocation(st.location.file, st.location.line);
-              }
-            });
-            traceBox.appendChild(stepRow);
-          }
-          const traceLabel = 'Show Trace (' + traceSteps.length + ')';
-          const traceBtn = document.createElement('button');
-          traceBtn.className = 'show-reproducer';
-          traceBtn.textContent = traceLabel;
-          traceBtn.title = 'Inspect source-to-sink provenance steps';
-          traceBtn.addEventListener('click', function (ev) {
-            ev.stopPropagation();
-            const visible = traceBox.classList.toggle('visible');
-            traceBtn.textContent = visible ? 'Hide Trace' : traceLabel;
-          });
-          actionsBar.appendChild(traceBtn);
+          var built = uiShell.buildToggleBox(rows, openLabel, closeLabel, titleText);
+          actionsBar.appendChild(built.button);
+          return built.box;
+        };
+
+        if (groupedSinks) {
+          sinksBoxEl = attachToggleBox(groupedSinks.map(function (gs) {
+            var gsDesc = (gs.prop || gs.kind || '(unknown)') +
+              (gs.elementTag ? ' on <' + gs.elementTag + '>' : '') +
+              (gs.poc && gs.poc.payload != null ? '  [' + gs.poc.payload + ']' : '');
+            var gsLocText = gs.file
+              ? shortFileLabel(gs.file) + (gs.location && gs.location.line ? ':' + gs.location.line + (gs.location.col ? ':' + gs.location.col : '') : '')
+              : '';
+            return { kindCls: 'sink', badge: gs.kind || 'sink', detail: gsDesc, locText: gsLocText };
+          }), 'Library Sinks (' + groupedSinks.length + ')', 'Hide Sinks', 'Inspect all underlying library sinks reached by this call site');
+        }
+
+        if (traceSteps) {
+          traceBoxEl = attachToggleBox(traceSteps.map(function (st) {
+            return {
+              kindCls: st.kind === 'source' ? 'source' : (st.kind === 'sink' ? 'sink' : ''),
+              badge: st.kind === 'assumption' ? (st.reason || 'step') : (st.kind || 'step'),
+              detail: st.detail || '',
+              locText: st.location && st.location.file ? st.location.file + (st.location.line ? ':' + st.location.line : '') : '',
+              onClick: function (ev) {
+                ev.stopPropagation();
+                if (st.location && st.location.file && hasOwn(folderFiles, st.location.file)) jumpToLocation(st.location.file, st.location.line);
+              },
+            };
+          }), 'Show Trace (' + traceSteps.length + ')', 'Hide Trace', 'Inspect source-to-sink provenance steps');
+        }
+
+        if (actionsBar) {
           el.appendChild(actionsBar);
           if (reproPreEl) el.appendChild(reproPreEl);
-          el.appendChild(traceBox);
-        } else if (actionsBar) {
-          el.appendChild(actionsBar);
-          if (reproPreEl) el.appendChild(reproPreEl);
+          if (sinksBoxEl) el.appendChild(sinksBoxEl);
+          if (traceBoxEl) el.appendChild(traceBoxEl);
         }
 
         if (finding.poc && finding.poc.payload != null) {
@@ -3052,8 +3050,12 @@
         var targets = resolveFindingEditorTargets(f);
         if (!targets.length) continue;
         var cls = 'taint-decoration-' + f.severity;
+        var extraSinks = (f.grouped && Array.isArray(f.sinks) && f.sinks.length > 1)
+          ? (f.sinks.length - 1)
+          : 0;
         var sinkLabel = (f.sink.kind ? f.sink.kind + ':' : '') + (f.sink.prop || '(unknown)') +
-          (f.sink.elementTag ? ' on <' + f.sink.elementTag + '>' : '');
+          (f.sink.elementTag ? ' on <' + f.sink.elementTag + '>' : '') +
+          (extraSinks > 0 ? ' (+' + extraSinks + ' library ' + (extraSinks === 1 ? 'sink' : 'sinks') + ')' : '');
         var extSuffix = '';
         if (f.file && f.file !== file) {
           extSuffix = ' (via ' + shortFileLabel(f.file) + (f.location && f.location.line ? ':' + f.location.line : '') + ')';

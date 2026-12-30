@@ -122,6 +122,8 @@ function createCells(deps) {
     stateRegsMentionObjId,
     isObjIdDeadGarbage,
     domCellRead,
+    flushDetachedAnchorFlows,
+    flushDetachedAnchorSubtree,
   } = deps;
 
   function makeStatefulRegExpCell(reSpec, labels, loc) {
@@ -1692,8 +1694,11 @@ function createCells(deps) {
       seen.add(cid);
       const existing = D.overlayGet(st.heap, cid);
       const childMayBeForm = item.mayBeForm || !!(existing && existing.meta && (existing.meta.mayBeInForm || existing.meta.hasFormAttr));
-      if (parentAttached && !(existing && existing.meta && existing.meta.attachedToDoc)) {
-        st = writeHeapMeta(st, cid, 'attachedToDoc', D.concrete(true, 'boolean', loc));
+      if (parentAttached) {
+        flushDetachedAnchorFlows(ctx, cid);
+        if (!(existing && existing.meta && existing.meta.attachedToDoc)) {
+          st = writeHeapMeta(st, cid, 'attachedToDoc', D.concrete(true, 'boolean', loc));
+        }
       }
       if (underNonFormDocRoot && !childMayBeForm) {
         if (!(existing && existing.meta && existing.meta.attachedDirectToDocRoot)) {
@@ -2531,6 +2536,7 @@ function createCells(deps) {
       mutatedKeys.add(oid);
     }
     for (let ci = 0; ci < celInvalidate.length; ci++) {
+      flushDetachedAnchorSubtree(ctx, nextState, celInvalidate[ci]);
       nextState = domSubtreeClearChild(nextState, celInvalidate[ci], loc, ctx);
       nextState = writeHeapMeta(nextState, celInvalidate[ci], 'attachedToDoc', D.concrete(true, 'boolean', loc));
     }

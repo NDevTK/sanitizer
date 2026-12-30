@@ -791,10 +791,10 @@ function applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveA
 function applyCallPostCoerce(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     for (const thisVariant of thisValue.variants) {
-      maybeEmitSinkFlowForCall(ctx, instr, thisVariant, effectiveArgs, loc, callee, false);
+      maybeEmitSinkFlowForCall(ctx, instr, thisVariant, effectiveArgs, loc, callee, false, state);
     }
   } else {
-    maybeEmitSinkFlowForCall(ctx, instr, thisValue, effectiveArgs, loc, callee, false);
+    maybeEmitSinkFlowForCall(ctx, instr, thisValue, effectiveArgs, loc, callee, false, state);
   }
 
   if (ctx.onCall) {
@@ -1711,6 +1711,7 @@ const {
   extractValueFormula,
   attributeTaintSources,
   emitTaintFlow,
+  flushEscapedDetachedAnchors,
   maybeEmitSinkFlowForCall,
   resolveCallDescriptor,
   recordCallSite,
@@ -1750,6 +1751,7 @@ const {
 } = _reg.register('cells', createCells(_reg.scopedView('cells', [
   'hasOwn', 'dbType', 'siteObjId', 'markEscapedObjIds',
   'stateRegsMentionObjId', 'isObjIdDeadGarbage', 'domCellRead',
+  'flushDetachedAnchorFlows', 'flushDetachedAnchorSubtree',
 ])));
 
 const {
@@ -1803,6 +1805,7 @@ const {
   'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
   'isDetachedCelCell', 'markDomDocDirty',
   'attachDomSubtreeNamedEffects', 'isStaticDocQueryEmpty', 'markDomAttrsDirty',
+  'flushDetachedAnchorSubtree',
 ])));
 
 const {
@@ -1838,7 +1841,7 @@ const {
   'formulaForValue', 'extractStringCandidates', 'writeHeapCell',
   'allocSourceSym', 'allocChildSym', 'parentScopeFromSym',
   'recordSourceDelivery', 'instrLoc', 'domCellKey', 'domCellRead',
-  'readTypeToSort', 'sourceLabelToReason', 'emitTaintFlow',
+  'readTypeToSort', 'sourceLabelToReason', 'emitTaintFlow', 'flushDetachedAnchorSubtree',
   'maybeEmitSinkFlowForWrite', 'maybeEmitDynamicDomWriteSink',
   'resolveCallDescriptor', 'recordDomMutationForWrite', 'isDomMutationType',
   'recordStringLiteralSetProp', 'maybeRecordInnerHtmlAssignment',
@@ -2058,6 +2061,7 @@ module.exports = Object.freeze({
   hasStaleAwaitReads,
   promiseBoxRoots,
   registerEntryPoints,
+  flushEscapedDetachedAnchors,
   computeModuleEffectSummaries,
   effectSummaryOf,
   snapshotEpochs,

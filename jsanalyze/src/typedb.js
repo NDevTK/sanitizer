@@ -193,12 +193,16 @@ function lookupModule(db, specifier) {
 // --- Default severity per sink kind ---------------------------------------
 //
 // Every sink kind has a default severity. Individual descriptors
-// may override via an explicit `severity` field. 'safe'-severity
+// may override via an explicit `severity` field (for example,
+// Node.js server-side code execution sinks in `node-typedb.js`
+// explicitly set `severity: 'critical'`). In browser DOM-XSS,
+// `code`, `html`, `url`, and `navigation` all yield arbitrary
+// same-origin script execution and share `'high'`. 'safe'-severity
 // descriptors are treated as non-sinks by consumers.
 function defaultSinkSeverity(sinkKind) {
   switch (sinkKind) {
-    case 'code':       return 'critical';
     case 'command':    return 'critical';
+    case 'code':       return 'high';
     case 'safe':       return 'safe';
     case 'text':       return 'safe';
     case 'navigation': return 'high';

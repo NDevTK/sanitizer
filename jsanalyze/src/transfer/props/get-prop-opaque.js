@@ -172,9 +172,10 @@ const KNOWN_DOCUMENT_IDL_MEMBERS = new Set([
 function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
-    domStateFallbackRead, formulaForValue, hasOwn, isTrackedDomSubtreeCell,
-    iteratedElementTypeForValue, parentScopeFromSym, readTrackedDomSubtreeHtml,
-    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForDomCell,
+    domStateFallbackRead, flushDetachedAnchorSubtree, formulaForValue, hasOwn,
+    isTrackedDomSubtreeCell, iteratedElementTypeForValue, parentScopeFromSym,
+    readTrackedDomSubtreeHtml, readTypeToSort, recordSourceDelivery,
+    sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
   const {
     builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId,
@@ -184,6 +185,10 @@ function createGetPropOpaque(deps, hooks) {
 
   function lookupOpaqueProp(ctx, state, obj, instr, loc) {
     const db = ctx.typeDB;
+    if (obj && typeof obj.domCell === 'string' && obj.domCell.startsWith('cel:') &&
+        (instr.propName === 'outerHTML' || instr.propName === 'innerHTML' || instr.propName === 'getHTML')) {
+      flushDetachedAnchorSubtree(ctx, state, obj.domCell);
+    }
     if (obj.typeName === 'Symbol' && instr.propName === 'description' &&
         obj.symbolName && obj.symbolName !== 'any') {
       const descStr = obj.symbolName.startsWith('for:')

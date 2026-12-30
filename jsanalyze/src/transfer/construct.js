@@ -129,7 +129,7 @@ function createConstruct(deps) {
     noteCodeFromData(ctx, ctorValue, effectiveArgs, loc);
   
     // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
-    maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
+    maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true, state);
 
     // ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): coerce arguments via
     // ToString (including ToPrimitive('string') on object arguments) and compile

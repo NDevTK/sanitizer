@@ -437,6 +437,40 @@
     closeControls: function () {
       setControlsOpen(false);
     },
+    buildToggleBox: function (rows, openLabel, closeLabel, titleText) {
+      var box = document.createElement('div');
+      box.className = 'trace-box';
+      for (var ri = 0; ri < rows.length; ri++) {
+        var r = rows[ri];
+        var rowEl = document.createElement('div');
+        rowEl.className = 'trace-step';
+        var badge = document.createElement('span');
+        badge.className = 'trace-kind' + (r.kindCls ? ' ' + r.kindCls : '');
+        badge.textContent = r.badge;
+        rowEl.appendChild(badge);
+        var det = document.createElement('span');
+        det.className = 'trace-detail';
+        det.textContent = r.detail;
+        rowEl.appendChild(det);
+        if (r.locText) {
+          var locEl = document.createElement('span');
+          locEl.className = 'row-loc';
+          locEl.textContent = r.locText;
+          rowEl.appendChild(locEl);
+        }
+        if (r.onClick) rowEl.addEventListener('click', r.onClick);
+        box.appendChild(rowEl);
+      }
+      var btn = document.createElement('button');
+      btn.className = 'show-reproducer';
+      btn.textContent = openLabel;
+      btn.title = titleText;
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        btn.textContent = box.classList.toggle('visible') ? closeLabel : openLabel;
+      });
+      return { button: btn, box: box };
+    },
     scheduleLayout: scheduleLayout,
     registerLayoutHandler: function (fn) {
       if (typeof fn === 'function') layoutHandlers.push(fn);

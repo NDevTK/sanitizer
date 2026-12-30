@@ -1851,7 +1851,7 @@ function createInterproc(deps) {
       args: [],
       spreadAt: null,
     };
-    maybeEmitSinkFlowForCall(ctx, syntheticInstr, effThis, effArgs, loc, effCallee, false);
+    maybeEmitSinkFlowForCall(ctx, syntheticInstr, effThis, effArgs, loc, effCallee, false, state);
 
     if (effCallee && effCallee.kind === D.V.CLOSURE && effCallee.functionId) {
       const fn = getFunctionById(ctx.module, effCallee.functionId);

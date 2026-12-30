@@ -26,6 +26,7 @@ const D = require('../domain.js');
 const { overlayEntries } = D;
 const {
   walkRegisteredCallback, hasStaleAwaitReads, promiseBoxRoots, registerEntryPoints,
+  flushEscapedDetachedAnchors,
 } = require('../transfer.js');
 const { extractStaticModuleDeps } = require('./prepare.js');
 const {
@@ -1056,6 +1057,15 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
     }
     if (ctx.budget && ctx.budget.exceeded) break;
     if (!hasStaleAwaitReads(ctx)) break;
+  }
+
+  // Flush any detached `HTMLAnchorElement` / `HTMLAreaElement` (`cel:`) flows
+  // that escaped into surviving top-level bindings, globals, exports, or
+  // registered callbacks (so later scripts or event handlers can still attach
+  // or activate them), while suppressing unreachable function-local URL-parser
+  // temporaries.
+  if (result && result.exitState) {
+    flushEscapedDetachedAnchors(ctx, module, result.exitState);
   }
 
   // Opt-in uncalled-function TypeDB pass (used by dom-convert so even

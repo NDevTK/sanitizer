@@ -108,7 +108,8 @@ const tests = [
   {
     name: 'defaultSinkSeverity: all sink kinds mapped',
     fn: () => {
-      assertEqual(T.defaultSinkSeverity('code'), 'critical');
+      assertEqual(T.defaultSinkSeverity('command'), 'critical');
+      assertEqual(T.defaultSinkSeverity('code'), 'high');
       assertEqual(T.defaultSinkSeverity('html'), 'high');
       assertEqual(T.defaultSinkSeverity('url'), 'high');
       assertEqual(T.defaultSinkSeverity('navigation'), 'high');

@@ -742,7 +742,7 @@ function createSetProp(deps, hooks) {
           }
           let registeredOnHandler = false;
           for (const variant of variants) {
-            maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
+            maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc, curSt);
             maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
             recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
             recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
@@ -848,7 +848,7 @@ function createSetProp(deps, hooks) {
     }
     let registeredOnHandler = false;
     for (const variant of variants) {
-      maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc);
+      maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc, state);
       maybeRecordInnerHtmlAssignment(ctx, variant, propName, val, loc);
       recordDomMutationForWrite(ctx, variant, propName, val, loc);
       recordStringLiteralSetProp(ctx, variant, propName, val, loc);
