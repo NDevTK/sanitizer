@@ -129,6 +129,53 @@ const tests = [
         'taint-differing branches sharing a prefix must never merge and cause false positives');
     },
   },
+  {
+    name: 'Sliced async callees resume incrementally and sibling callbacks yield instead of duplicating cold walks',
+    async fn() {
+      const branches = [];
+      for (let i = 0; i < 120; i++) {
+        branches.push('if (n > ' + i + ') acc += ' + (i + 1) + ';');
+      }
+      const code = `
+        var src = location.hash;
+        async function heavyAsync(n, payload) {
+          var acc = 0;
+          ${branches.join('\n          ')}
+          var v = await Promise.resolve(payload);
+          return acc > 0 ? v : '';
+        }
+        document.getElementById('b1').addEventListener('click', async function () {
+          document.getElementById('out').innerHTML = await heavyAsync(80, src);
+        });
+        document.getElementById('b2').addEventListener('click', async function () {
+          document.getElementById('out').innerHTML = await heavyAsync(80, src);
+        });
+        document.getElementById('b3').addEventListener('click', async function () {
+          document.getElementById('out').innerHTML = await heavyAsync(80, src);
+        });
+        document.getElementById('b4').addEventListener('click', async function () {
+          document.getElementById('out').innerHTML = await heavyAsync(80, src);
+        });
+      `;
+      const trace = await api.analyze({ 'app.js': code }, {
+        z3: false,
+        profile: true,
+        budget: { worklistSteps: 450 },
+      });
+      assertEqual(trace.partial, false, 'shared sliced async callee across 4 callbacks must converge FULL within 450 steps');
+      assertEqual(trace.warnings.length, 0, 'must produce zero engine warnings');
+      assertEqual(trace.taintFlows.length, 4, 'must preserve all 4 DOM-XSS taint flows through resumed async callee');
+      const heavy = (trace.stats.hotspots || []).find(h => h.name === 'heavyAsync');
+      assert(heavy, 'profiler must record heavyAsync stats');
+      assert((heavy.storeSkips && heavy.storeSkips.sliced >= 1),
+        'test must exercise actual mid-walk slicing on heavyAsync; storeSkips=' + JSON.stringify(heavy.storeSkips));
+      assertEqual(heavy.calls, 1, 'incremental async resume + cold-callee yield must walk heavyAsync exactly once');
+      assertEqual((heavy.missReasons && heavy.missReasons.cold) || 0, 1,
+        'cooperative cold-callee dedup must avoid N cold misses');
+      assert(heavy.summaryHits >= 3, 'sibling callbacks must reuse heavyAsync summary; got hits=' + heavy.summaryHits);
+    },
+  },
 ];
 
 module.exports = { tests };
+

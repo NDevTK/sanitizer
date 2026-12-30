@@ -602,20 +602,22 @@ function getOrCreateBlockStat(fnStat, blockId) {
   return bs;
 }
 
-function profilerEnterFn(profiler, fn, depth, initialState) {
-  profiler.totalCalls++;
+function profilerEnterFn(profiler, fn, depth, initialState, isResume) {
+  if (!isResume) profiler.totalCalls++;
   if (depth > profiler.maxCallDepth) profiler.maxCallDepth = depth;
   const st = getOrCreateFnStat(profiler, fn);
-  st.calls++;
+  if (!isResume) st.calls++;
   st.activeCount++;
   if (depth > st.maxDepth) st.maxDepth = depth;
   let edge = null;
   if (profiler.timeStack.length > 0) {
     const parentSt = profiler.timeStack[profiler.timeStack.length - 1].st;
     edge = getOrCreateCallEdge(profiler, parentSt, st);
-    edge.calls++;
-    const ck = parentSt.fnId + ':' + parentSt.name;
-    st.callers.set(ck, (st.callers.get(ck) || 0) + 1);
+    if (!isResume) {
+      edge.calls++;
+      const ck = parentSt.fnId + ':' + parentSt.name;
+      st.callers.set(ck, (st.callers.get(ck) || 0) + 1);
+    }
   }
   let recPass = null;
   let recFp = null;
@@ -1379,6 +1381,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     activeSlice: null,
     resumeCallIn: null,
     resumeCallOut: null,
+    activeScheduleItem: null,
+    pausedColdCalleeFns: null,
+    yieldedForColdCallee: null,
     callbackProgress: null,
     taintSites: new Map(),
     ctrlTaintedFns: new Map(),

@@ -1217,8 +1217,26 @@ function createInterproc(deps) {
     effectiveArgs = effArgsForCall;
 
     // --- C3 (D7): state-correlated function summary cache ---
-    let summaryMeta;
+    const incResume = ctx.walk.resumeCallIn;
+    const isPendingResume = !!(
+      incResume && incResume.sessionBox && incResume.sessionBox.session &&
+      incResume.fnId === calleeFn.id &&
+      incResume.instrId === (instr && instr._id)
+    );
+    const isSummaryCacheEmpty = !calleeFn._summaryCache || calleeFn._summaryCache.size === 0;
     const isTrueRecursive = !!(existingRecRoot || enclosingSccHead);
+    if (!isPendingResume && !isRecursive && !isTrueRecursive &&
+        ctx.walk.activeScheduleItem && ctx.walk.pausedColdCalleeFns &&
+        isSummaryCacheEmpty) {
+      const pausedOwner = ctx.walk.pausedColdCalleeFns.get(calleeFn.id);
+      if (pausedOwner && pausedOwner !== ctx.walk.activeScheduleItem &&
+          pausedOwner.schedOrder < ctx.walk.activeScheduleItem.schedOrder) {
+        ctx.walk.yieldedForColdCallee = calleeFn.id;
+        ctx.step.instrSliced = true;
+        return { state, value: D.bottom(), sliced: true };
+      }
+    }
+    let summaryMeta;
     ({ calleeInit, meta: summaryMeta } = buildCallSummaryMeta({
       activeForInKey, callOpts, calleeFn, calleeInit, callerPath, closureCaptures, ctx,
       effectiveArgs, instr, isArgDeadForRec, isRecursive, isTrueRecursive, normalParamCount,
@@ -1229,11 +1247,16 @@ function createInterproc(deps) {
       directArgRegs, paramToCallerDyn, parentBranchTestSyms, parentReadLog,
       rawPreCallHeap, thisObjIdForDyn,
     } = summaryMeta;
-    let { cacheHit, calleeResult, isFpHit } = lookupCallSummary(summaryMeta, {
-      activeForInKey, allocChildSym, calleeFn, callerPath, callerShadowsLiveSlot, ctx,
-      enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, replayCachedTaintFlows, state, thisValue,
-    });
+    let cacheHit = false;
+    let calleeResult = null;
+    let isFpHit = false;
+    if (!isPendingResume || !isSummaryCacheEmpty) {
+      ({ cacheHit, calleeResult, isFpHit } = lookupCallSummary(summaryMeta, {
+        activeForInKey, allocChildSym, calleeFn, callerPath, callerShadowsLiveSlot, ctx,
+        enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
+        loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, replayCachedTaintFlows, state, thisValue,
+      }));
+    }
     if (cacheHit && !recMemberKey && parentCalledUnknownMemberFns) {
       parentCalledUnknownMemberFns.add(calleeFn.id);
     }

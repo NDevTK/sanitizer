@@ -530,8 +530,10 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         }
       }
       const passSet = new Set(passList);
+      let nextSchedOrder = 1;
       let roundQueue = passList.map((cb) => ({
         cb,
+        schedOrder: nextSchedOrder++,
         started: false,
         sessionBox: null,
         readLog: null,
@@ -542,6 +544,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         sliceCount: 0,
         baseSliceSteps: 0,
         baseSliceMs: 0,
+        ownedColdCalleeFns: null,
       }));
       const enqueueNewCallbacks = (targetQueue) => {
         for (let ni = 0; ni < callbacks.length; ni++) {
@@ -550,6 +553,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             passSet.add(nc);
             targetQueue.push({
               cb: nc,
+              schedOrder: nextSchedOrder++,
               started: false,
               sessionBox: null,
               readLog: null,
@@ -560,6 +564,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               sliceCount: 0,
               baseSliceSteps: 0,
               baseSliceMs: 0,
+              ownedColdCalleeFns: null,
             });
           }
         }
@@ -567,6 +572,40 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
       let budgetBroken = false;
       const pausedFnIds = new Set();
+      const pausedColdCalleeFns = new Map();
+      const releaseOwnedColdCallees = (it) => {
+        if (!it || !it.ownedColdCalleeFns || it.ownedColdCalleeFns.size === 0) return;
+        for (const fnId of it.ownedColdCalleeFns) {
+          if (pausedColdCalleeFns.get(fnId) === it) pausedColdCalleeFns.delete(fnId);
+        }
+        it.ownedColdCalleeFns.clear();
+      };
+      const recordOwnedColdCallees = (it) => {
+        const rootSess = it && it.sessionBox && it.sessionBox.session;
+        if (!rootSess || !rootSess.suspendedBlocks || rootSess.suspendedBlocks.size === 0) return;
+        const stack = [rootSess];
+        while (stack.length > 0) {
+          const curSess = stack.pop();
+          if (!curSess || !curSess.suspendedBlocks || curSess.suspendedBlocks.size === 0) continue;
+          for (const entry of curSess.suspendedBlocks.values()) {
+            const nr = entry && entry.nestedResume;
+            if (!nr) continue;
+            const subSess = nr.sessionBox && nr.sessionBox.session;
+            const fnObj = subSess && subSess.fn;
+            if (nr.fnId && fnObj && (!fnObj._summaryCache || fnObj._summaryCache.size === 0)) {
+              const prevOwner = pausedColdCalleeFns.get(nr.fnId);
+              if (!prevOwner || it.schedOrder < prevOwner.schedOrder) {
+                pausedColdCalleeFns.set(nr.fnId, it);
+                if (!it.ownedColdCalleeFns) it.ownedColdCalleeFns = new Set();
+                it.ownedColdCalleeFns.add(nr.fnId);
+              }
+            }
+            if (subSess) stack.push(subSess);
+          }
+        }
+      };
+      ctx.walk.pausedColdCalleeFns = pausedColdCalleeFns;
+      try {
       while (roundQueue.length > 0) {
         const batch = roundQueue;
         roundQueue = [];
@@ -705,14 +744,25 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               curOpaqueFlags() !== item.pausedOpaqueFlags) {
             item.siblingOpaqueShift = true;
           }
-          const walkOpts = sliceSpec
+          const walkOpts = item.sessionBox
             ? { sessionBox: item.sessionBox, slice: sliceSpec }
-            : (item.sessionBox && item.sessionBox.session ? { sessionBox: item.sessionBox, slice: null } : undefined);
-          const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
+            : (sliceSpec ? { slice: sliceSpec } : undefined);
+          ctx.walk.activeScheduleItem = item;
+          ctx.walk.yieldedForColdCallee = null;
+          let cbResult;
+          try {
+            cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
+          } finally {
+            ctx.walk.activeScheduleItem = null;
+          }
+          const yieldedCold = ctx.walk.yieldedForColdCallee;
+          ctx.walk.yieldedForColdCallee = null;
+          releaseOwnedColdCallees(item);
           if (cbResult && cbResult.sliced) {
-            item.sliceCount++;
+            if (!yieldedCold) item.sliceCount++;
             item.pausedOpaqueFlags = curOpaqueFlags();
             if (cbFnId) pausedFnIds.add(cbFnId);
+            recordOwnedColdCallees(item);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
@@ -839,6 +889,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           enqueueNewCallbacks(batch);
         }
         if (budgetBroken) break;
+      }
+      } finally {
+        ctx.walk.activeScheduleItem = null;
+        ctx.walk.pausedColdCalleeFns = null;
+        ctx.walk.yieldedForColdCallee = null;
       }
       if (budgetBroken || (ctx.budget && ctx.budget.exceeded)) break;
       if ((ctx.epochs.promise || 0) !== promiseEpochAtStart) {

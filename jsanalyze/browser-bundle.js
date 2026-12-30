@@ -29970,7 +29970,7 @@ const SYNC_CALL_DEPTH_STRIDE = 64;
 
 function analyseFunctionCore(module, fn, initialState, ctx, opts) {
   if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
-  if (ctx && ctx.walk && ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) {
+  if (ctx && ctx.walk && ((ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) || ctx.walk.yieldedForColdCallee)) {
     return {
       exitState: initialState,
       exitVariants: [],
@@ -32726,7 +32726,7 @@ class WorklistSession {
     ctx.walk.fnActStack.push(this.actId);
     const prof = (ctx && ctx.profiler) || null;
     const budget = (ctx && ctx.budget) || null;
-    if (prof) profilerEnterFn(prof, fn, depth + 1, this.initialState);
+    if (prof) profilerEnterFn(prof, fn, depth + 1, this.initialState, !!this.sessEnqueued);
     const savedJobKey = ctx.gens.jobKey;
     const savedInvalidated = ctx.gens.jobInvalidated;
     if (depth === 0) {
@@ -32955,7 +32955,7 @@ class WorklistSession {
         }
       }
     }
-    const outerHit = isSliceHit(outerSliceNow);
+    const outerHit = isSliceHit(outerSliceNow) || !!(ctx.walk && ctx.walk.yieldedForColdCallee);
     const bumpedWave = !!(childSlice && childSlice.hit && !outerHit);
     if (bumpedWave) {
       if (childSlice.remaining != null) {
@@ -33196,7 +33196,7 @@ class WorklistSession {
             return { kind: 'abort', promise: yieldForAbort(ctx) };
           }
         }
-        if (ownSlice && isSliceHit(ownSlice)) {
+        if ((ownSlice && isSliceHit(ownSlice)) || (ctx && ctx.walk && ctx.walk.yieldedForColdCallee)) {
           stepCtx.sliceHit = true;
           break;
         }
@@ -79108,20 +79108,22 @@ function getOrCreateBlockStat(fnStat, blockId) {
   return bs;
 }
 
-function profilerEnterFn(profiler, fn, depth, initialState) {
-  profiler.totalCalls++;
+function profilerEnterFn(profiler, fn, depth, initialState, isResume) {
+  if (!isResume) profiler.totalCalls++;
   if (depth > profiler.maxCallDepth) profiler.maxCallDepth = depth;
   const st = getOrCreateFnStat(profiler, fn);
-  st.calls++;
+  if (!isResume) st.calls++;
   st.activeCount++;
   if (depth > st.maxDepth) st.maxDepth = depth;
   let edge = null;
   if (profiler.timeStack.length > 0) {
     const parentSt = profiler.timeStack[profiler.timeStack.length - 1].st;
     edge = getOrCreateCallEdge(profiler, parentSt, st);
-    edge.calls++;
-    const ck = parentSt.fnId + ':' + parentSt.name;
-    st.callers.set(ck, (st.callers.get(ck) || 0) + 1);
+    if (!isResume) {
+      edge.calls++;
+      const ck = parentSt.fnId + ':' + parentSt.name;
+      st.callers.set(ck, (st.callers.get(ck) || 0) + 1);
+    }
   }
   let recPass = null;
   let recFp = null;
@@ -79885,6 +79887,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     activeSlice: null,
     resumeCallIn: null,
     resumeCallOut: null,
+    activeScheduleItem: null,
+    pausedColdCalleeFns: null,
+    yieldedForColdCallee: null,
     callbackProgress: null,
     taintSites: new Map(),
     ctrlTaintedFns: new Map(),
@@ -84310,8 +84315,10 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         }
       }
       const passSet = new Set(passList);
+      let nextSchedOrder = 1;
       let roundQueue = passList.map((cb) => ({
         cb,
+        schedOrder: nextSchedOrder++,
         started: false,
         sessionBox: null,
         readLog: null,
@@ -84322,6 +84329,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         sliceCount: 0,
         baseSliceSteps: 0,
         baseSliceMs: 0,
+        ownedColdCalleeFns: null,
       }));
       const enqueueNewCallbacks = (targetQueue) => {
         for (let ni = 0; ni < callbacks.length; ni++) {
@@ -84330,6 +84338,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             passSet.add(nc);
             targetQueue.push({
               cb: nc,
+              schedOrder: nextSchedOrder++,
               started: false,
               sessionBox: null,
               readLog: null,
@@ -84340,6 +84349,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               sliceCount: 0,
               baseSliceSteps: 0,
               baseSliceMs: 0,
+              ownedColdCalleeFns: null,
             });
           }
         }
@@ -84347,6 +84357,40 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
       let budgetBroken = false;
       const pausedFnIds = new Set();
+      const pausedColdCalleeFns = new Map();
+      const releaseOwnedColdCallees = (it) => {
+        if (!it || !it.ownedColdCalleeFns || it.ownedColdCalleeFns.size === 0) return;
+        for (const fnId of it.ownedColdCalleeFns) {
+          if (pausedColdCalleeFns.get(fnId) === it) pausedColdCalleeFns.delete(fnId);
+        }
+        it.ownedColdCalleeFns.clear();
+      };
+      const recordOwnedColdCallees = (it) => {
+        const rootSess = it && it.sessionBox && it.sessionBox.session;
+        if (!rootSess || !rootSess.suspendedBlocks || rootSess.suspendedBlocks.size === 0) return;
+        const stack = [rootSess];
+        while (stack.length > 0) {
+          const curSess = stack.pop();
+          if (!curSess || !curSess.suspendedBlocks || curSess.suspendedBlocks.size === 0) continue;
+          for (const entry of curSess.suspendedBlocks.values()) {
+            const nr = entry && entry.nestedResume;
+            if (!nr) continue;
+            const subSess = nr.sessionBox && nr.sessionBox.session;
+            const fnObj = subSess && subSess.fn;
+            if (nr.fnId && fnObj && (!fnObj._summaryCache || fnObj._summaryCache.size === 0)) {
+              const prevOwner = pausedColdCalleeFns.get(nr.fnId);
+              if (!prevOwner || it.schedOrder < prevOwner.schedOrder) {
+                pausedColdCalleeFns.set(nr.fnId, it);
+                if (!it.ownedColdCalleeFns) it.ownedColdCalleeFns = new Set();
+                it.ownedColdCalleeFns.add(nr.fnId);
+              }
+            }
+            if (subSess) stack.push(subSess);
+          }
+        }
+      };
+      ctx.walk.pausedColdCalleeFns = pausedColdCalleeFns;
+      try {
       while (roundQueue.length > 0) {
         const batch = roundQueue;
         roundQueue = [];
@@ -84485,14 +84529,25 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               curOpaqueFlags() !== item.pausedOpaqueFlags) {
             item.siblingOpaqueShift = true;
           }
-          const walkOpts = sliceSpec
+          const walkOpts = item.sessionBox
             ? { sessionBox: item.sessionBox, slice: sliceSpec }
-            : (item.sessionBox && item.sessionBox.session ? { sessionBox: item.sessionBox, slice: null } : undefined);
-          const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
+            : (sliceSpec ? { slice: sliceSpec } : undefined);
+          ctx.walk.activeScheduleItem = item;
+          ctx.walk.yieldedForColdCallee = null;
+          let cbResult;
+          try {
+            cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
+          } finally {
+            ctx.walk.activeScheduleItem = null;
+          }
+          const yieldedCold = ctx.walk.yieldedForColdCallee;
+          ctx.walk.yieldedForColdCallee = null;
+          releaseOwnedColdCallees(item);
           if (cbResult && cbResult.sliced) {
-            item.sliceCount++;
+            if (!yieldedCold) item.sliceCount++;
             item.pausedOpaqueFlags = curOpaqueFlags();
             if (cbFnId) pausedFnIds.add(cbFnId);
+            recordOwnedColdCallees(item);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
@@ -84619,6 +84674,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           enqueueNewCallbacks(batch);
         }
         if (budgetBroken) break;
+      }
+      } finally {
+        ctx.walk.activeScheduleItem = null;
+        ctx.walk.pausedColdCalleeFns = null;
+        ctx.walk.yieldedForColdCallee = null;
       }
       if (budgetBroken || (ctx.budget && ctx.budget.exceeded)) break;
       if ((ctx.epochs.promise || 0) !== promiseEpochAtStart) {
@@ -94041,6 +94101,10 @@ function createCast(deps) {
             const tbox = promiseBoxFor(ctx, siteObjId(ctx, state, instr, 'thenable'));
             const fns = promiseResolverValues(tbox, loc);
             const tr = await invokeCalleeValue(ctx, state, instr, thenFn, v, [fns.resolveFn, fns.rejectFn], loc);
+            if ((tr && tr.sliced) || ctx.step.instrSliced) {
+              ctx.step.instrSliced = true;
+              return state;
+            }
             state = tr.state;
             pendingBox = tbox;
           }
@@ -106283,8 +106347,26 @@ function createInterproc(deps) {
     effectiveArgs = effArgsForCall;
 
     // --- C3 (D7): state-correlated function summary cache ---
-    let summaryMeta;
+    const incResume = ctx.walk.resumeCallIn;
+    const isPendingResume = !!(
+      incResume && incResume.sessionBox && incResume.sessionBox.session &&
+      incResume.fnId === calleeFn.id &&
+      incResume.instrId === (instr && instr._id)
+    );
+    const isSummaryCacheEmpty = !calleeFn._summaryCache || calleeFn._summaryCache.size === 0;
     const isTrueRecursive = !!(existingRecRoot || enclosingSccHead);
+    if (!isPendingResume && !isRecursive && !isTrueRecursive &&
+        ctx.walk.activeScheduleItem && ctx.walk.pausedColdCalleeFns &&
+        isSummaryCacheEmpty) {
+      const pausedOwner = ctx.walk.pausedColdCalleeFns.get(calleeFn.id);
+      if (pausedOwner && pausedOwner !== ctx.walk.activeScheduleItem &&
+          pausedOwner.schedOrder < ctx.walk.activeScheduleItem.schedOrder) {
+        ctx.walk.yieldedForColdCallee = calleeFn.id;
+        ctx.step.instrSliced = true;
+        return { state, value: D.bottom(), sliced: true };
+      }
+    }
+    let summaryMeta;
     ({ calleeInit, meta: summaryMeta } = buildCallSummaryMeta({
       activeForInKey, callOpts, calleeFn, calleeInit, callerPath, closureCaptures, ctx,
       effectiveArgs, instr, isArgDeadForRec, isRecursive, isTrueRecursive, normalParamCount,
@@ -106295,11 +106377,16 @@ function createInterproc(deps) {
       directArgRegs, paramToCallerDyn, parentBranchTestSyms, parentReadLog,
       rawPreCallHeap, thisObjIdForDyn,
     } = summaryMeta;
-    let { cacheHit, calleeResult, isFpHit } = lookupCallSummary(summaryMeta, {
-      activeForInKey, allocChildSym, calleeFn, callerPath, callerShadowsLiveSlot, ctx,
-      enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, replayCachedTaintFlows, state, thisValue,
-    });
+    let cacheHit = false;
+    let calleeResult = null;
+    let isFpHit = false;
+    if (!isPendingResume || !isSummaryCacheEmpty) {
+      ({ cacheHit, calleeResult, isFpHit } = lookupCallSummary(summaryMeta, {
+        activeForInKey, allocChildSym, calleeFn, callerPath, callerShadowsLiveSlot, ctx,
+        enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
+        loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, replayCachedTaintFlows, state, thisValue,
+      }));
+    }
     if (cacheHit && !recMemberKey && parentCalledUnknownMemberFns) {
       parentCalledUnknownMemberFns.add(calleeFn.id);
     }
@@ -155204,7 +155291,7 @@ const {
   remapValKeyOwners,
   shouldMintParamValId,
 } = require('./param-remap.js');
-const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/context.js');
+const { checkBudget, profilerRecordRecFixpoint, profilerRecordSummaryStoreSkip } = require('../../pipeline/context.js');
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
@@ -155277,7 +155364,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   const rfIdle = (rf) => !rf || (!rf.cutoffHit && !rf.delegatedTo && rf.pass === 1 && (rf.obsCount || 0) === 0);
   const canResumeNested = !!(
     !existingRecRoot && !enclosingSccHead &&
-    !calleeFn.isGenerator && !calleeFn.isAsync &&
+    !calleeFn.isGenerator &&
     rfIdle(ownRecFixpoint)
   );
   const protoWriteTotal = () => {
@@ -156248,6 +156335,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   };
   const slicedReturn = () => {
     propagateAllocGuardsToParent();
+    if (ctx && ctx.profiler) profilerRecordSummaryStoreSkip(ctx.profiler, calleeFn, 'sliced');
     ctx.step.instrSliced = true;
     return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
   };

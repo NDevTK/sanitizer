@@ -440,7 +440,7 @@ const SYNC_CALL_DEPTH_STRIDE = 64;
 
 function analyseFunctionCore(module, fn, initialState, ctx, opts) {
   if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
-  if (ctx && ctx.walk && ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) {
+  if (ctx && ctx.walk && ((ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) || ctx.walk.yieldedForColdCallee)) {
     return {
       exitState: initialState,
       exitVariants: [],
@@ -3196,7 +3196,7 @@ class WorklistSession {
     ctx.walk.fnActStack.push(this.actId);
     const prof = (ctx && ctx.profiler) || null;
     const budget = (ctx && ctx.budget) || null;
-    if (prof) profilerEnterFn(prof, fn, depth + 1, this.initialState);
+    if (prof) profilerEnterFn(prof, fn, depth + 1, this.initialState, !!this.sessEnqueued);
     const savedJobKey = ctx.gens.jobKey;
     const savedInvalidated = ctx.gens.jobInvalidated;
     if (depth === 0) {
@@ -3425,7 +3425,7 @@ class WorklistSession {
         }
       }
     }
-    const outerHit = isSliceHit(outerSliceNow);
+    const outerHit = isSliceHit(outerSliceNow) || !!(ctx.walk && ctx.walk.yieldedForColdCallee);
     const bumpedWave = !!(childSlice && childSlice.hit && !outerHit);
     if (bumpedWave) {
       if (childSlice.remaining != null) {
@@ -3666,7 +3666,7 @@ class WorklistSession {
             return { kind: 'abort', promise: yieldForAbort(ctx) };
           }
         }
-        if (ownSlice && isSliceHit(ownSlice)) {
+        if ((ownSlice && isSliceHit(ownSlice)) || (ctx && ctx.walk && ctx.walk.yieldedForColdCallee)) {
           stepCtx.sliceHit = true;
           break;
         }

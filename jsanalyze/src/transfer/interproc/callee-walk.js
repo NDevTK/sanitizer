@@ -35,7 +35,7 @@ const {
   remapValKeyOwners,
   shouldMintParamValId,
 } = require('./param-remap.js');
-const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/context.js');
+const { checkBudget, profilerRecordRecFixpoint, profilerRecordSummaryStoreSkip } = require('../../pipeline/context.js');
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
@@ -108,7 +108,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   const rfIdle = (rf) => !rf || (!rf.cutoffHit && !rf.delegatedTo && rf.pass === 1 && (rf.obsCount || 0) === 0);
   const canResumeNested = !!(
     !existingRecRoot && !enclosingSccHead &&
-    !calleeFn.isGenerator && !calleeFn.isAsync &&
+    !calleeFn.isGenerator &&
     rfIdle(ownRecFixpoint)
   );
   const protoWriteTotal = () => {
@@ -1079,6 +1079,7 @@ function runCalleeWalkAndFixpoint(summaryMeta, callArgs) {
   };
   const slicedReturn = () => {
     propagateAllocGuardsToParent();
+    if (ctx && ctx.profiler) profilerRecordSummaryStoreSkip(ctx.profiler, calleeFn, 'sliced');
     ctx.step.instrSliced = true;
     return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
   };

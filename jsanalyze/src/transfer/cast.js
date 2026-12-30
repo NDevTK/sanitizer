@@ -95,6 +95,10 @@ function createCast(deps) {
             const tbox = promiseBoxFor(ctx, siteObjId(ctx, state, instr, 'thenable'));
             const fns = promiseResolverValues(tbox, loc);
             const tr = await invokeCalleeValue(ctx, state, instr, thenFn, v, [fns.resolveFn, fns.rejectFn], loc);
+            if ((tr && tr.sliced) || ctx.step.instrSliced) {
+              ctx.step.instrSliced = true;
+              return state;
+            }
             state = tr.state;
             pendingBox = tbox;
           }
