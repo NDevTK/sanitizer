@@ -495,10 +495,13 @@ function summarizeMergeVal(v) {
   if (v.kind === V.BOTTOM) return 'bot';
   if (v.kind === V.TOP) return 'top';
   if (v.kind === V.CONCRETE) {
-    if (typeof v.value === 'string') return 'c:' + JSON.stringify(v.value.length > 24 ? v.value.slice(0, 24) + '...' : v.value);
-    if (v.value === undefined) return 'c:undefined';
-    if (v.value === null) return 'c:null';
-    return 'c:' + String(v.value);
+    const flags = (v.labels && v.labels.size > 0 ? ':T' : '') +
+      (v.sanitizedFor && v.sanitizedFor.size > 0 ? ':S' : '') +
+      (v.formula && formulaHasSym(v.formula) ? ':F' : '');
+    if (typeof v.value === 'string') return 'c:' + JSON.stringify(v.value.length > 24 ? v.value.slice(0, 24) + '...' : v.value) + flags;
+    if (v.value === undefined) return 'c:undefined' + flags;
+    if (v.value === null) return 'c:null' + flags;
+    return 'c:' + String(v.value) + flags;
   }
   if (v.kind === V.INTERVAL) return 'Int[' + v.lo + ',' + v.hi + ']';
   if (v.kind === V.STR_PATTERN) return 'Pat(' + (v.prefix || '') + '*' + (v.suffix || '') + ')';
@@ -1073,6 +1076,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     ctrlRegs = null,
     ctrlProps = null,
     singleUseReadRegs = null,
+    branchOnlyRegs = null,
     entryHeap = null,
     ctrlLengthRegs = null,
     ctrlPropScope = null,
@@ -1663,6 +1667,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
       const checkLiveRegDiff = (k, va, vb) => {
         if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
+          // A register whose only downstream uses are truthiness-based (`OP.BRANCH`,
+          // `OP.PHI`, `OP.COPY`, `OP.UN_OP('!')`) cannot observe taint/formula/sanitizer
+          // metadata when both sides hold the exact same concrete value (e.g. `c:true`
+          // vs `c:true:T` from `!entry || typeof entry.path !== 'string'`).
+          if (branchOnlyRegs && branchOnlyRegs.has(k) &&
+              va && vb && va.kind === V.CONCRETE && vb.kind === V.CONCRETE &&
+              Object.is(va.value, vb.value)) {
+            if (!extraDiffRegs) extraDiffRegs = [];
+            extraDiffRegs.push({ key: k, va, vb });
+            return true;
+          }
           if (regBlocksMerge(k, va, vb)) {
             noteRegWitness(k, null);
             return rejectBool('noMergeReg', k, va, vb);

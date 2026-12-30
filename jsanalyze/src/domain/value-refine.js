@@ -36,7 +36,7 @@ const {
 
 function preserveValueMeta(orig, narrowed) {
   let out = narrowed;
-  if (orig.formula && !(out.kind === V.CONCRETE && (out.value === null || out.value === undefined))) {
+  if (orig.formula && !(out.kind === V.CONCRETE && (out.value === null || out.value === undefined || typeof out.value === 'boolean'))) {
     out = withFormula(out, orig.formula);
   }
   if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);

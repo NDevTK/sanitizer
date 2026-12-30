@@ -13,8 +13,8 @@ const {
   buildDefs,
   computeBlockLiveIn,
   computeControlRelevant,
+  computeRegUseProfiles,
   computeReversePostorder,
-  computeSingleUseReadRegs,
 } = require('./liveness.js');
 
 // Detect structurally-finite indexed loops over materialized concrete
@@ -1773,7 +1773,7 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
-  const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
+  const { singleUseReadRegs, branchOnlyRegs } = computeRegUseProfiles(cfg, fn);
   // Forward-DAG topological depth (`topoLevel`) ignoring back-edges.
   // Computed in ascending RPO order so every forward edge `p -> b` satisfies
   // `topoLevel(p) < topoLevel(b)`: sibling branches advance breadth-first in
@@ -1867,6 +1867,7 @@ function getFnCfgAnalysis(fn, cfg) {
     pureBackEdgeLatches,
     straightLineLatchTails,
     singleUseReadRegs,
+    branchOnlyRegs,
     allLoopBlocks,
     loopBlocksOfHeader,
     enclosingLoopHeaders,

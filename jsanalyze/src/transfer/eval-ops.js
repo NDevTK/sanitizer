@@ -604,7 +604,7 @@ function createEvalOps(deps) {
     const opIds = (operand && operand.assumptionIds) ? operand.assumptionIds.slice() : [];
     const opSan = (op === '~' && opLabels.size > 0)
       ? TF.NUM_ATOM
-      : ((operand && operand.sanitizedFor) || null);
+      : (op === '!' ? null : ((operand && operand.sanitizedFor) || null));
     const preserveTaint = (op !== 'void' && op !== 'typeof');
 
     const attachUnOpMeta = (val) => {

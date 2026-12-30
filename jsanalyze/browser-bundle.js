@@ -30984,6 +30984,7 @@ class WorklistSession {
       ctrlRegs: null,
       ctrlProps: cfgInfo.ctrlProps,
       singleUseReadRegs: cfgInfo.singleUseReadRegs,
+      branchOnlyRegs: cfgInfo.branchOnlyRegs,
       latchJoin: false,
       exitJoin: false,
       exactShrinkSpec: null,
@@ -51334,10 +51335,13 @@ function summarizeMergeVal(v) {
   if (v.kind === V.BOTTOM) return 'bot';
   if (v.kind === V.TOP) return 'top';
   if (v.kind === V.CONCRETE) {
-    if (typeof v.value === 'string') return 'c:' + JSON.stringify(v.value.length > 24 ? v.value.slice(0, 24) + '...' : v.value);
-    if (v.value === undefined) return 'c:undefined';
-    if (v.value === null) return 'c:null';
-    return 'c:' + String(v.value);
+    const flags = (v.labels && v.labels.size > 0 ? ':T' : '') +
+      (v.sanitizedFor && v.sanitizedFor.size > 0 ? ':S' : '') +
+      (v.formula && formulaHasSym(v.formula) ? ':F' : '');
+    if (typeof v.value === 'string') return 'c:' + JSON.stringify(v.value.length > 24 ? v.value.slice(0, 24) + '...' : v.value) + flags;
+    if (v.value === undefined) return 'c:undefined' + flags;
+    if (v.value === null) return 'c:null' + flags;
+    return 'c:' + String(v.value) + flags;
   }
   if (v.kind === V.INTERVAL) return 'Int[' + v.lo + ',' + v.hi + ']';
   if (v.kind === V.STR_PATTERN) return 'Pat(' + (v.prefix || '') + '*' + (v.suffix || '') + ')';
@@ -51912,6 +51916,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     ctrlRegs = null,
     ctrlProps = null,
     singleUseReadRegs = null,
+    branchOnlyRegs = null,
     entryHeap = null,
     ctrlLengthRegs = null,
     ctrlPropScope = null,
@@ -52502,6 +52507,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
       const checkLiveRegDiff = (k, va, vb) => {
         if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
+          // A register whose only downstream uses are truthiness-based (`OP.BRANCH`,
+          // `OP.PHI`, `OP.COPY`, `OP.UN_OP('!')`) cannot observe taint/formula/sanitizer
+          // metadata when both sides hold the exact same concrete value (e.g. `c:true`
+          // vs `c:true:T` from `!entry || typeof entry.path !== 'string'`).
+          if (branchOnlyRegs && branchOnlyRegs.has(k) &&
+              va && vb && va.kind === V.CONCRETE && vb.kind === V.CONCRETE &&
+              Object.is(va.value, vb.value)) {
+            if (!extraDiffRegs) extraDiffRegs = [];
+            extraDiffRegs.push({ key: k, va, vb });
+            return true;
+          }
           if (regBlocksMerge(k, va, vb)) {
             noteRegWitness(k, null);
             return rejectBool('noMergeReg', k, va, vb);
@@ -58737,7 +58753,7 @@ const {
 
 function preserveValueMeta(orig, narrowed) {
   let out = narrowed;
-  if (orig.formula && !(out.kind === V.CONCRETE && (out.value === null || out.value === undefined))) {
+  if (orig.formula && !(out.kind === V.CONCRETE && (out.value === null || out.value === undefined || typeof out.value === 'boolean'))) {
     out = withFormula(out, orig.formula);
   }
   if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);
@@ -104536,7 +104552,7 @@ function createEvalOps(deps) {
     const opIds = (operand && operand.assumptionIds) ? operand.assumptionIds.slice() : [];
     const opSan = (op === '~' && opLabels.size > 0)
       ? TF.NUM_ATOM
-      : ((operand && operand.sanitizedFor) || null);
+      : (op === '!' ? null : ((operand && operand.sanitizedFor) || null));
     const preserveTaint = (op !== 'void' && op !== 'typeof');
 
     const attachUnOpMeta = (val) => {
@@ -199206,8 +199222,8 @@ const {
   buildDefs,
   computeBlockLiveIn,
   computeControlRelevant,
+  computeRegUseProfiles,
   computeReversePostorder,
-  computeSingleUseReadRegs,
 } = require('./liveness.js');
 
 // Detect structurally-finite indexed loops over materialized concrete
@@ -200966,7 +200982,7 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
-  const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
+  const { singleUseReadRegs, branchOnlyRegs } = computeRegUseProfiles(cfg, fn);
   // Forward-DAG topological depth (`topoLevel`) ignoring back-edges.
   // Computed in ascending RPO order so every forward edge `p -> b` satisfies
   // `topoLevel(p) < topoLevel(b)`: sibling branches advance breadth-first in
@@ -201060,6 +201076,7 @@ function getFnCfgAnalysis(fn, cfg) {
     pureBackEdgeLatches,
     straightLineLatchTails,
     singleUseReadRegs,
+    branchOnlyRegs,
     allLoopBlocks,
     loopBlocksOfHeader,
     enclosingLoopHeaders,
@@ -203844,16 +203861,27 @@ function bakePhis(targetBlock, predState, fromBlock, phiByPred) {
 // into a Disjunct preserves 100% of precision (zero correlation with any other
 // register or second read, and zero strong-vs-weak mutation risk) while
 // preventing 2^k exponential variant blowup across fallback chains.
-function computeSingleUseReadRegs(cfg, fn) {
+function computeRegUseProfiles(cfg, fn) {
   const useCount = new Map();
   const singleReadOk = new Set();
-  const noteUse = (r, isPureObjRead) => {
+  const nonBranchUsed = new Set();
+  const branchUsed = new Set();
+  const revBranchEdges = new Map(); // destReg -> Array<srcReg> for PHI / UN_OP('!') / COPY
+  const trackBranchOnly = !(fn && fn.hasDirectEval);
+  const addRevEdge = (dest, src) => {
+    if (!trackBranchOnly || typeof dest !== 'string' || typeof src !== 'string') return;
+    let list = revBranchEdges.get(dest);
+    if (!list) { list = []; revBranchEdges.set(dest, list); }
+    list.push(src);
+  };
+  const noteUse = (r, isPureObjRead, isBranchSafe) => {
     if (typeof r !== 'string') return;
     const prev = useCount.get(r) || 0;
     const next = prev + 1;
     useCount.set(r, next);
     if (next === 1 && isPureObjRead) singleReadOk.add(r);
     else if (next > 1) singleReadOk.delete(r);
+    if (trackBranchOnly && !isBranchSafe) nonBranchUsed.add(r);
   };
   const seenLb = new Set();
   const noteLiveBindings = (lb) => {
@@ -203862,26 +203890,26 @@ function computeSingleUseReadRegs(cfg, fn) {
     if (proto && seenLb.has(proto)) {
       seenLb.add(lb);
       const ks = Object.keys(lb);
-      for (let ki = 0; ki < ks.length; ki++) noteUse(lb[ks[ki]], false);
+      for (let ki = 0; ki < ks.length; ki++) noteUse(lb[ks[ki]], false, false);
       return;
     }
     seenLb.add(lb);
-    for (const k in lb) noteUse(lb[k], false);
+    for (const k in lb) noteUse(lb[k], false, false);
   };
   if (fn) {
     if (fn._finalScope) {
-      for (const k in fn._finalScope) noteUse(fn._finalScope[k], false);
+      for (const k in fn._finalScope) noteUse(fn._finalScope[k], false, false);
     }
     if (fn._finalSlotRegs) {
-      for (const k in fn._finalSlotRegs) noteUse(fn._finalSlotRegs[k], false);
+      for (const k in fn._finalSlotRegs) noteUse(fn._finalSlotRegs[k], false, false);
     }
     if (fn._exitSlotFallbackCopies) {
       for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
-        noteUse(fn._exitSlotFallbackCopies[ci][1], false);
+        noteUse(fn._exitSlotFallbackCopies[ci][1], false, false);
       }
     }
     if (Array.isArray(fn.returns)) {
-      for (let i = 0; i < fn.returns.length; i++) noteUse(fn.returns[i], false);
+      for (let i = 0; i < fn.returns.length; i++) noteUse(fn.returns[i], false, false);
     }
   }
   for (const [, block] of cfg.blocks) {
@@ -203891,122 +203919,133 @@ function computeSingleUseReadRegs(cfg, fn) {
         case OP.PHI:
           if (instr.incoming) {
             for (let i = 0; i < instr.incoming.length; i++) {
-              noteUse(instr.incoming[i] && instr.incoming[i].value, false);
+              const v = instr.incoming[i] && instr.incoming[i].value;
+              noteUse(v, false, true);
+              addRevEdge(instr.dest, v);
             }
           }
           break;
+        case OP.COPY:
+          noteUse(instr.src, false, true);
+          addRevEdge(instr.dest, instr.src);
+          break;
         case OP.YIELD:
-          noteUse(instr.value, false);
+          noteUse(instr.value, false, false);
           break;
         case OP.GET_PROP:
-          noteUse(instr.object, true);
-          noteUse(instr.superFallbackThis, false);
+          noteUse(instr.object, true, false);
+          noteUse(instr.superFallbackThis, false, false);
           break;
         case OP.GET_INDEX:
-          noteUse(instr.object, true);
-          noteUse(instr.key, false);
-          noteUse(instr.superFallbackThis, false);
+          noteUse(instr.object, true, false);
+          noteUse(instr.key, false, false);
+          noteUse(instr.superFallbackThis, false, false);
           break;
         case OP.SET_PROP:
         case OP.DELETE_PROP:
-          noteUse(instr.object, false);
-          noteUse(instr.value, false);
+          noteUse(instr.object, false, false);
+          noteUse(instr.value, false, false);
           break;
         case OP.SET_INDEX:
         case OP.DELETE_INDEX:
-          noteUse(instr.object, false);
-          noteUse(instr.key, false);
-          noteUse(instr.value, false);
+          noteUse(instr.object, false, false);
+          noteUse(instr.key, false, false);
+          noteUse(instr.value, false, false);
           break;
         case OP.SET_GLOBAL:
-          noteUse(instr.value, false);
+          noteUse(instr.value, false, false);
           break;
         case OP.BIN_OP:
-          noteUse(instr.left, false);
-          noteUse(instr.right, false);
+          noteUse(instr.left, false, false);
+          noteUse(instr.right, false, false);
           break;
         case OP.UN_OP:
-          noteUse(instr.operand, false);
+          if (instr.operator === '!') {
+            noteUse(instr.operand, false, true);
+            addRevEdge(instr.dest, instr.operand);
+          } else {
+            noteUse(instr.operand, false, false);
+          }
           break;
         case OP.ALLOC:
           if (instr.entries) {
             for (let i = 0; i < instr.entries.length; i++) {
               const e = instr.entries[i];
-              if (e) { noteUse(e.valReg, false); noteUse(e.keyReg, false); noteUse(e.reg, false); }
+              if (e) { noteUse(e.valReg, false, false); noteUse(e.keyReg, false, false); noteUse(e.reg, false, false); }
             }
           }
           if (instr.fields) {
             for (const pair of instr.fields) {
-              if (Array.isArray(pair)) noteUse(pair[1], false);
+              if (Array.isArray(pair)) noteUse(pair[1], false, false);
             }
           }
           if (instr.getters) {
             for (const pair of instr.getters) {
-              if (Array.isArray(pair)) noteUse(pair[1], false);
+              if (Array.isArray(pair)) noteUse(pair[1], false, false);
             }
           }
           if (instr.setters) {
             for (const pair of instr.setters) {
-              if (Array.isArray(pair)) noteUse(pair[1], false);
+              if (Array.isArray(pair)) noteUse(pair[1], false, false);
             }
           }
           if (instr.meta) {
             for (const pair of instr.meta) {
-              if (Array.isArray(pair)) noteUse(pair[1], false);
+              if (Array.isArray(pair)) noteUse(pair[1], false, false);
             }
           }
           if (instr.spreads) {
             for (let i = 0; i < instr.spreads.length; i++) {
               const sp = instr.spreads[i];
-              if (typeof sp === 'string') noteUse(sp, false);
-              else if (sp && sp.reg) noteUse(sp.reg, false);
+              if (typeof sp === 'string') noteUse(sp, false, false);
+              else if (sp && sp.reg) noteUse(sp.reg, false, false);
             }
           }
           if (instr.elements) {
-            for (let i = 0; i < instr.elements.length; i++) noteUse(instr.elements[i], false);
+            for (let i = 0; i < instr.elements.length; i++) noteUse(instr.elements[i], false, false);
           }
           if (instr.properties) {
-            for (const k in instr.properties) noteUse(instr.properties[k], false);
+            for (const k in instr.properties) noteUse(instr.properties[k], false, false);
           }
           if (instr.computed) {
             for (let i = 0; i < instr.computed.length; i++) {
-              noteUse(instr.computed[i].keyReg, false);
-              noteUse(instr.computed[i].valReg, false);
+              noteUse(instr.computed[i].keyReg, false, false);
+              noteUse(instr.computed[i].valReg, false, false);
             }
           }
-          noteUse(instr.restSource, false);
+          noteUse(instr.restSource, false, false);
           break;
         case OP.FUNC:
           if (instr.captures) {
             for (let i = 0; i < instr.captures.length; i++) {
               const c = instr.captures[i];
-              if (c) { noteUse(c.outerReg, false); noteUse(c.finalOuterReg, false); }
+              if (c) { noteUse(c.outerReg, false, false); noteUse(c.finalOuterReg, false, false); }
             }
           }
           break;
         case OP.CALL:
-          noteUse(instr.callee, false);
-          noteUse(instr.thisArg, false);
+          noteUse(instr.callee, false, false);
+          noteUse(instr.thisArg, false, false);
           if (instr.args) {
-            for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false);
+            for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false, false);
           }
           if (instr.liveBindings) noteLiveBindings(instr.liveBindings);
           break;
         case OP.NEW:
-          noteUse(instr.ctor, false);
+          noteUse(instr.ctor, false, false);
           if (instr.args) {
-            for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false);
+            for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false, false);
           }
           if (instr.liveBindings) noteLiveBindings(instr.liveBindings);
           break;
         case OP.CAST:
-          noteUse(instr.source, false);
-          noteUse(instr.catchFallbackReg, false);
+          noteUse(instr.source, false, false);
+          noteUse(instr.catchFallbackReg, false, false);
           break;
         case OP.OPAQUE:
-          noteUse(instr.catchFallbackReg, false);
-          noteUse(instr.savedThrowReg, false);
-          noteUse(instr.savedDefReg, false);
+          noteUse(instr.catchFallbackReg, false, false);
+          noteUse(instr.savedThrowReg, false, false);
+          noteUse(instr.savedDefReg, false, false);
           break;
         default:
           break;
@@ -204015,23 +204054,60 @@ function computeSingleUseReadRegs(cfg, fn) {
     const term = block.terminator;
     if (term) {
       if (term.op === OP.RETURN || term.op === OP.THROW) {
-        noteUse(term.value, false);
+        noteUse(term.value, false, false);
         if (term.op === OP.RETURN && term.exitSlotCopies) {
           for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
-            noteUse(term.exitSlotCopies[ci][1], false);
+            noteUse(term.exitSlotCopies[ci][1], false, false);
           }
         }
-      }
-      else if (term.op === OP.BRANCH) noteUse(term.cond, false);
-      else if (term.op === OP.SWITCH) {
-        noteUse(term.discriminant, false);
+      } else if (term.op === OP.BRANCH) {
+        noteUse(term.cond, false, true);
+        if (trackBranchOnly && typeof term.cond === 'string') branchUsed.add(term.cond);
+      } else if (term.op === OP.SWITCH) {
+        noteUse(term.discriminant, false, false);
         if (term.cases) {
-          for (let i = 0; i < term.cases.length; i++) noteUse(term.cases[i].test, false);
+          for (let i = 0; i < term.cases.length; i++) noteUse(term.cases[i].test, false, false);
         }
       }
     }
   }
-  return singleReadOk;
+  const branchOnlyRegs = new Set();
+  if (trackBranchOnly && branchUsed.size > 0) {
+    // Propagate non-branch uses backward along PHI / COPY / UN_OP('!') edges.
+    const badQueue = Array.from(nonBranchUsed);
+    for (let bi = 0; bi < badQueue.length; bi++) {
+      const srcs = revBranchEdges.get(badQueue[bi]);
+      if (!srcs) continue;
+      for (let si = 0; si < srcs.length; si++) {
+        const s = srcs[si];
+        if (!nonBranchUsed.has(s)) {
+          nonBranchUsed.add(s);
+          badQueue.push(s);
+        }
+      }
+    }
+    // Collect registers reachable backward from OP.BRANCH conditions without
+    // touching any non-branch use.
+    const okQueue = [];
+    for (const r of branchUsed) {
+      if (!nonBranchUsed.has(r)) {
+        branchOnlyRegs.add(r);
+        okQueue.push(r);
+      }
+    }
+    for (let oi = 0; oi < okQueue.length; oi++) {
+      const srcs = revBranchEdges.get(okQueue[oi]);
+      if (!srcs) continue;
+      for (let si = 0; si < srcs.length; si++) {
+        const s = srcs[si];
+        if (!nonBranchUsed.has(s) && !branchOnlyRegs.has(s)) {
+          branchOnlyRegs.add(s);
+          okQueue.push(s);
+        }
+      }
+    }
+  }
+  return { singleUseReadRegs: singleReadOk, branchOnlyRegs };
 }
 
 // Compute per-block future-use `state.dynIdx` relevance (`Map<BlockId, Rel>`).
@@ -204594,8 +204670,8 @@ module.exports = {
   computeBlockLiveIn,
   computeBlockDynIdxRelevance,
   computeControlRelevant,
+  computeRegUseProfiles,
   computeReversePostorder,
-  computeSingleUseReadRegs,
   bakePhis,
 };
 
@@ -206233,6 +206309,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     ctrlRegs = null,
     ctrlProps = null,
     singleUseReadRegs = null,
+    branchOnlyRegs = null,
     latchJoin = false,
     latchTailKey = null,
     exitJoin = false,
@@ -207172,7 +207249,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (!mergeOpts) {
       mergeOpts = {
         liveRegs: null, liveRegsHashed: null, keepDeadRegs: null, deadOnlyKeepHashed: null,
-        noMergeRegs: null, ctrlRegs: null, ctrlProps: null, singleUseReadRegs: null,
+        noMergeRegs: null, ctrlRegs: null, ctrlProps: null, singleUseReadRegs: null, branchOnlyRegs: null,
         entryHeap: null, ctrlLengthRegs: null, ctrlPropScope: null, diagOut: null, typeDB: null,
         inLoopBlock: false, reachCache: null, heapReachCache: null, mergeWitness: null,
       };
@@ -207186,6 +207263,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     mergeOpts.ctrlRegs = ctrlRegs;
     mergeOpts.ctrlProps = ctrlProps;
     mergeOpts.singleUseReadRegs = singleUseReadRegs;
+    mergeOpts.branchOnlyRegs = branchOnlyRegs;
     mergeOpts.entryHeap = entryHeap;
     mergeOpts.ctrlLengthRegs = ctrlLengthRegs;
     mergeOpts.ctrlPropScope = ctrlPropScope;

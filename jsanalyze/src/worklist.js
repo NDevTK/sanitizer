@@ -1454,6 +1454,7 @@ class WorklistSession {
       ctrlRegs: null,
       ctrlProps: cfgInfo.ctrlProps,
       singleUseReadRegs: cfgInfo.singleUseReadRegs,
+      branchOnlyRegs: cfgInfo.branchOnlyRegs,
       latchJoin: false,
       exitJoin: false,
       exactShrinkSpec: null,

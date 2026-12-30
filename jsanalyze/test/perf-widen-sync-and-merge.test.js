@@ -229,6 +229,41 @@ const tests = [
       assertEqual(trace.taintFlows.length, 0);
     },
   },
+  {
+    name: 'branch-only concrete booleans merge cleanly across tainted and untainted short-circuit paths without losing data taint',
+    fn: async () => {
+      const code = [
+        'async function scanEntries(list) {',
+        '  var kept = [];',
+        '  for (var i = 0; i < list.length; i++) {',
+        '    var entry = list[i];',
+        '    if (!entry || entry.type !== "blob" || typeof entry.path !== "string") continue;',
+        '    kept.push(entry.path);',
+        '  }',
+        '  return kept;',
+        '}',
+        'var items = [{ type: "blob", path: "ok.js" }, JSON.parse(location.hash.slice(1))];',
+        '(async function () {',
+        '  var kept = await scanEntries(items);',
+        '  document.getElementById("out").innerHTML = kept.join(",");',
+        '})();',
+      ].join('\n');
+      const trace = await api.analyze(code, { inputType: 'js', z3: false, profile: true });
+      assertEqual(trace.partial, false);
+      assertEqual(trace.warnings.length, 0);
+      assertEqual(trace.taintFlows.length, 1);
+      const hotBlocks = (trace.stats && trace.stats.hotBlocks) || [];
+      for (let i = 0; i < hotBlocks.length; i++) {
+        const rej = hotBlocks[i].mergeRejections || {};
+        if (rej.multiRegDiff && Array.isArray(rej.multiRegDiff.samplePair)) {
+          const p = rej.multiRegDiff.samplePair;
+          assert(!(p[0] === 'c:true' && p[1] === 'c:true'),
+            'concrete true diagnostics must expose metadata and branch-only PHIs must merge');
+        }
+      }
+    },
+  },
 ];
 
 module.exports = { tests };
+

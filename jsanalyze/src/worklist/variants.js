@@ -314,6 +314,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     ctrlRegs = null,
     ctrlProps = null,
     singleUseReadRegs = null,
+    branchOnlyRegs = null,
     latchJoin = false,
     latchTailKey = null,
     exitJoin = false,
@@ -1253,7 +1254,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (!mergeOpts) {
       mergeOpts = {
         liveRegs: null, liveRegsHashed: null, keepDeadRegs: null, deadOnlyKeepHashed: null,
-        noMergeRegs: null, ctrlRegs: null, ctrlProps: null, singleUseReadRegs: null,
+        noMergeRegs: null, ctrlRegs: null, ctrlProps: null, singleUseReadRegs: null, branchOnlyRegs: null,
         entryHeap: null, ctrlLengthRegs: null, ctrlPropScope: null, diagOut: null, typeDB: null,
         inLoopBlock: false, reachCache: null, heapReachCache: null, mergeWitness: null,
       };
@@ -1267,6 +1268,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     mergeOpts.ctrlRegs = ctrlRegs;
     mergeOpts.ctrlProps = ctrlProps;
     mergeOpts.singleUseReadRegs = singleUseReadRegs;
+    mergeOpts.branchOnlyRegs = branchOnlyRegs;
     mergeOpts.entryHeap = entryHeap;
     mergeOpts.ctrlLengthRegs = ctrlLengthRegs;
     mergeOpts.ctrlPropScope = ctrlPropScope;
