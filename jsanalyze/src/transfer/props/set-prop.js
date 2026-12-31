@@ -57,7 +57,7 @@ const BUILTIN_PROTO_NATIVE_OBJS = Object.freeze({
 
 function createSetProp(deps, hooks) {
   const {
-    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domExactClearChildren, domExactSetChildren, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
+    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domExactClearChildren, domExactSetChildren, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invalidateParsedDocCell, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
     builtinInstanceTypeOfCtor, closureDefaultProtoId, isIntrinsicGetterOnlyProp
@@ -1718,6 +1718,9 @@ function createSetProp(deps, hooks) {
                 continue;
               }
             }
+          }
+          if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:celdoc:parsed-html:')) {
+            newState = invalidateParsedDocCell(newState, writeDomCell, loc);
           }
           const oldVal = (useWeak && cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;

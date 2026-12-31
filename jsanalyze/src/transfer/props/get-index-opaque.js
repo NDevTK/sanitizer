@@ -238,6 +238,14 @@ function createGetIndexOpaque(deps, hooks) {
       if (elemType && /^\d+$/.test(keyStr) &&
           !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
         let elemVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+        if ((obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection') &&
+            typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:')) {
+          elemVal = D.withDomCell(elemVal, obj.domCell);
+          if (obj.domHtml) elemVal = Object.freeze(Object.assign({}, elemVal, { domHtml: obj.domHtml }));
+        } else if (obj.typeName === 'NamedNodeMap' && typeof obj.domCell === 'string' &&
+            obj.domCell.startsWith('celchild:celdoc:parsed-html:') && obj.domCell.endsWith('.attributes')) {
+          elemVal = D.withDomCell(elemVal, obj.domCell + '[*]');
+        }
         const inExactDomBounds = typeof obj.domExactLen === 'number' &&
           /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
         if (isWebIdlCollection && !inExactDomBounds && !isWebIdlKeyInBounds(key)) {
@@ -417,6 +425,88 @@ function createGetIndexOpaque(deps, hooks) {
           pushProtoChainIndexMatches(ctx, state, ctorGlobalProtoStart(gc, out, loc), key, null, out, loc);
         }
         return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+      }
+    }
+    // WHATWG HTML §4.10.3 (`HTMLFormElement`) & §4.10.7 (`HTMLSelectElement`):
+    // non-concrete numeric indexing (`el[i]`) on an `HTMLElement` (when no
+    // custom elements, labels, or unknown own/prototype writes exist) can only
+    // produce a form control `HTMLElement` / `HTMLOptionElement`, `undefined`,
+    // or an explicitly written own/untracked numeric property — never untyped `O:?`.
+    if (obj.typeName && !(obj.labels && obj.labels.size > 0) &&
+        isDefinitelyNumberVal(key) &&
+        ctx && ctx.closedWorld !== false &&
+        (obj.typeName === 'HTMLElement' || obj.typeName === 'HTMLFormElement' ||
+         obj.typeName === 'HTMLSelectElement' ||
+         D.typeChainIncludes(ctx.typeDB, obj.typeName, 'HTMLElement')) &&
+        !(typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:customElement(')) &&
+        !builtinProtoHasUnknown(state, obj.typeName, ctx.typeDB)) {
+      const domIdxNum = ctx.htmlDomIndex;
+      const hasUnloadedExtNum = !!(ctx.externalScripts &&
+        ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+      const hasCustomElNum = !!(ctx.events && Array.isArray(ctx.events.registeredCallbacks) &&
+        ctx.events.registeredCallbacks.some(cb =>
+          cb && cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
+          cb.handlerContext.event.startsWith('customElement:')
+        ));
+      let subProtoTouchedNum = false;
+      if (obj.typeName === 'HTMLElement' && ctx.tamper && ctx.tamper.builtinProtoTouched && state && state.heap) {
+        subProtoTouchedNum = true;
+      }
+      if (!hasUnloadedExtNum && !(domIdxNum && domIdxNum.hasUnloadedExternalScripts) &&
+          !hasCustomElNum && !subProtoTouchedNum) {
+        const ownC = obj.domCell && state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+        const ownBad = !!(ownC && (D.cellMeta(ownC, 'hasAccessor') || D.cellMeta(ownC, 'any') ||
+          D.cellMeta(ownC, 'widened') || D.cellMeta(ownC, 'opaqueSource') ||
+          (ownC.getters && Object.keys(ownC.getters).length > 0)));
+        if (!ownBad) {
+          const out = [D.concrete(undefined, undefined, loc)];
+          let mayBeForm = false;
+          let mayBeSelect = false;
+          if (obj.typeName === 'HTMLFormElement') {
+            mayBeForm = true;
+          } else if (obj.typeName === 'HTMLSelectElement') {
+            mayBeSelect = true;
+          } else if (obj.typeName === 'HTMLElement') {
+            if (typeof obj.domSelfTag === 'string') {
+              mayBeForm = obj.domSelfTag === 'form';
+              mayBeSelect = obj.domSelfTag === 'select';
+            } else if (obj.domHtml && obj.domHtml.tags) {
+              mayBeForm = obj.domHtml.tags.has('form');
+              mayBeSelect = obj.domHtml.tags.has('select');
+            } else {
+              mayBeForm = true;
+              mayBeSelect = true;
+            }
+          }
+          const chainIdsNum = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+          if (mayBeForm) out.push(D.opaque(chainIdsNum, 'HTMLElement', loc));
+          else if (mayBeSelect) out.push(D.opaque(chainIdsNum, 'HTMLOptionElement', loc));
+          if (ownC && ownC.fields) {
+            for (const pk in ownC.fields) {
+              if (!numericKeyCouldMatchProp(key, pk)) continue;
+              const fv = ownC.fields[pk];
+              if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
+            }
+          }
+          if (ownC) {
+            const oCw = D.cellMeta(ownC, 'computedWrite');
+            if (oCw && oCw.kind !== D.V.BOTTOM) {
+              const oCwKey = D.cellMeta(ownC, 'computedWriteKey');
+              if (cwKeyCouldMatchProp(oCwKey, '0')) out.push(oCw);
+            }
+          }
+          const uwNum = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, null);
+          if (uwNum && uwNum.kind !== D.V.BOTTOM) out.push(uwNum);
+          if (obj.typeName !== 'HTMLElement') {
+            const uwHtml = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', 'HTMLElement', key, null);
+            if (uwHtml && uwHtml.kind !== D.V.BOTTOM) out.push(uwHtml);
+          }
+          const uwEl = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', 'Element', key, null);
+          if (uwEl && uwEl.kind !== D.V.BOTTOM) out.push(uwEl);
+          const uwNode = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', 'Node', key, null);
+          if (uwNode && uwNode.kind !== D.V.BOTTOM) out.push(uwNode);
+          return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+        }
       }
     }
     // Opaque receiver with non-concrete key: preserve its label set,

@@ -261,6 +261,125 @@ const KNOWN_NON_NAMED_COLLECTION_IDL_MEMBERS = Object.freeze({
   StyleSheetList: new Set([...D.OBJECT_PROTO_KEYS, '__proto__', 'length', 'item']),
 });
 
+// WHATWG HTML Living Standard: union of WebIDL members across all standard
+// `HTMLElement` subclasses (forms, controls, media, links, tables, canvas,
+// iframe, script, style, dialog, template, etc.). A non-numeric, non-`on*`,
+// non-vendor property outside this set has no built-in HTML element IDL
+// definition and can only resolve via own expandos, prototype mutations,
+// custom elements, or HTML §4.10.3 `HTMLFormElement` named properties.
+const ALL_HTML_ELEMENT_IDL_MEMBERS = new Set([
+  ...KNOWN_HTMLELEMENT_BASE_IDL_MEMBERS,
+  // HTMLAnchorElement / HTMLAreaElement / HTMLBaseElement / HTMLLinkElement / HTMLMetaElement
+  'href', 'target', 'download', 'ping', 'rel', 'relList', 'hreflang', 'type', 'text',
+  'referrerPolicy', 'attributionSourceId', 'origin', 'protocol', 'username', 'password',
+  'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'coords', 'charset', 'name',
+  'rev', 'shape', 'alt', 'noHref', 'crossOrigin', 'media', 'integrity', 'as', 'blocking',
+  'disabled', 'imageSrcset', 'imageSizes', 'fetchPriority', 'sheet', 'sizes', 'httpEquiv',
+  'content', 'scheme',
+  // HTMLFormElement / HTMLInputElement / HTMLTextAreaElement / HTMLSelectElement /
+  // HTMLOptionElement / HTMLOptGroupElement / HTMLButtonElement / HTMLFieldSetElement /
+  // HTMLLabelElement / HTMLOutputElement / HTMLProgressElement / HTMLMeterElement / HTMLDataListElement / HTMLLegendElement
+  'acceptCharset', 'action', 'autocomplete', 'enctype', 'encoding', 'method', 'noValidate',
+  'elements', 'length', 'submit', 'requestSubmit', 'reset', 'checkValidity', 'reportValidity',
+  'accept', 'align', 'alpha', 'checked', 'colorSpace', 'defaultChecked', 'defaultValue',
+  'dirName', 'files', 'form', 'formAction', 'formEnctype', 'formMethod', 'formNoValidate',
+  'formTarget', 'height', 'indeterminate', 'list', 'max', 'maxLength', 'min', 'minLength',
+  'multiple', 'pattern', 'placeholder', 'readOnly', 'required', 'size', 'src', 'step',
+  'useMap', 'value', 'valueAsDate', 'valueAsNumber', 'width', 'willValidate', 'validity',
+  'validationMessage', 'labels', 'select', 'selectionStart', 'selectionEnd',
+  'selectionDirection', 'setRangeText', 'setSelectionRange', 'stepUp', 'stepDown',
+  'showPicker', 'webkitdirectory', 'webkitEntries', 'capture', 'cols', 'rows', 'wrap',
+  'textLength', 'options', 'selectedOptions', 'selectedIndex', 'item', 'namedItem', 'add',
+  'defaultSelected', 'index', 'label', 'selected', 'htmlFor', 'control', 'position',
+  'high', 'low', 'optimum', 'popoverTargetAction', 'popoverTargetElement', 'command',
+  'commandForElement',
+  // HTMLIFrameElement / HTMLFrameElement / HTMLFrameSetElement / HTMLObjectElement / HTMLEmbedElement / HTMLParamElement
+  'srcdoc', 'sandbox', 'allow', 'allowFullscreen', 'allowPaymentRequest', 'contentDocument',
+  'contentWindow', 'getSVGDocument', 'frameBorder', 'longDesc', 'marginHeight', 'marginWidth',
+  'scrolling', 'noResize', 'loading', 'credentialless', 'browsingTopics', 'csp', 'data',
+  'archive', 'border', 'code', 'codeBase', 'codeType', 'declare', 'hspace', 'standby',
+  'vspace', 'valueType',
+  // HTMLImageElement / HTMLPictureElement / HTMLMapElement / HTMLSourceElement / HTMLTrackElement
+  'srcset', 'currentSrc', 'isMap', 'naturalWidth', 'naturalHeight', 'complete', 'decoding',
+  'x', 'y', 'decode', 'lowsrc', 'areas', 'kind', 'srclang', 'default', 'readyState', 'track',
+  // HTMLMediaElement / HTMLVideoElement / HTMLAudioElement
+  'error', 'networkState', 'preload', 'buffered', 'load', 'canPlayType', 'seeking',
+  'currentTime', 'fastSeek', 'duration', 'getStartDate', 'paused', 'defaultPlaybackRate',
+  'playbackRate', 'played', 'seekable', 'ended', 'autoplay', 'loop', 'play', 'pause',
+  'controls', 'controlsList', 'volume', 'muted', 'defaultMuted', 'audioTracks', 'videoTracks',
+  'textTracks', 'addTextTrack', 'mediaKeys', 'setMediaKeys', 'sinkId', 'setSinkId',
+  'disableRemotePlayback', 'remote', 'preservesPitch', 'captureStream', 'videoWidth',
+  'videoHeight', 'poster', 'playsInline', 'disablePictureInPicture',
+  'requestPictureInPicture', 'requestVideoFrameCallback', 'cancelVideoFrameCallback',
+  'getVideoPlaybackQuality',
+  // HTMLCanvasElement
+  'toDataURL', 'toBlob', 'getContext', 'transferControlToOffscreen',
+  // HTMLScriptElement / HTMLStyleElement / HTMLTemplateElement / HTMLSlotElement
+  'noModule', 'async', 'defer', 'event', 'htmlFor', 'shadowRootMode',
+  'shadowRootDelegatesFocus', 'shadowRootClonable', 'shadowRootSerializable',
+  'assignedNodes', 'assignedElements', 'assign',
+  // HTMLTableElement / Section / Row / Cell / Col / Caption
+  'caption', 'createCaption', 'deleteCaption', 'tHead', 'createTHead', 'deleteTHead',
+  'tFoot', 'createTFoot', 'deleteTFoot', 'tBodies', 'createTBody', 'insertRow', 'deleteRow',
+  'bgColor', 'cellPadding', 'cellSpacing', 'frame', 'rules', 'summary', 'rowIndex',
+  'sectionRowIndex', 'cells', 'insertCell', 'deleteCell', 'ch', 'chOff', 'vAlign',
+  'colSpan', 'rowSpan', 'headers', 'cellIndex', 'abbr', 'axis', 'noWrap', 'scope', 'span',
+  // HTMLDialogElement / HTMLDetailsElement / HTMLDataElement / HTMLTimeElement / HTMLQuoteElement / HTMLModElement
+  'open', 'returnValue', 'show', 'showModal', 'close', 'requestClose', 'closedBy',
+  'dateTime', 'cite',
+  // HTMLOListElement / HTMLUListElement / HTMLLIElement / HTMLPreElement / HTMLHRElement / HTMLBRElement /
+  // HTMLBodyElement / HTMLHtmlElement / HTMLTitleElement / HTMLFontElement / HTMLMarqueeElement / HTMLDirectoryElement
+  'reversed', 'start', 'compact', 'color', 'noShade', 'clear', 'link', 'vLink', 'aLink',
+  'background', 'version', 'face', 'behavior', 'direction', 'loop', 'scrollAmount',
+  'scrollDelay', 'trueSpeed', 'stop', 'xlink:href',
+]);
+
+// WHATWG HTML Living Standard §8.1.7.2 (`GlobalEventHandlers`), §8.1.7.3
+// (`WindowEventHandlers`), `Document`, and legacy HTML/SVG element event
+// handler content attributes. Non-IDL `on*` property names (such as custom
+// framework events `oninserted`, `onshown`, `onshow`, `onhide`, `onhidden`)
+// do NOT reflect inline HTML content attributes onto DOM nodes.
+const KNOWN_HTML_EVENT_HANDLER_ATTRS = new Set([
+  // GlobalEventHandlers + CSS Animations/Transitions + Pointer/Touch/Clipboard/CSP/Selection
+  'onabort', 'onauxclick', 'onbeforeinput', 'onbeforematch', 'onbeforetoggle',
+  'onblur', 'oncancel', 'oncanplay', 'oncanplaythrough', 'onchange', 'onclick',
+  'onclose', 'oncommand', 'oncontentvisibilityautostatechange', 'oncontextlost',
+  'oncontextmenu', 'oncontextrestored', 'oncopy', 'oncuechange', 'oncut',
+  'ondblclick', 'ondrag', 'ondragend', 'ondragenter', 'ondragexit', 'ondragleave',
+  'ondragover', 'ondragstart', 'ondrop', 'ondurationchange', 'onemptied',
+  'onended', 'onerror', 'onfocus', 'onfocusin', 'onfocusout', 'onformdata',
+  'ongotpointercapture', 'oninput', 'oninvalid', 'onkeydown', 'onkeypress',
+  'onkeyup', 'onload', 'onloadeddata', 'onloadedmetadata', 'onloadstart',
+  'onlostpointercapture', 'onmousedown', 'onmouseenter', 'onmouseleave',
+  'onmousemove', 'onmouseout', 'onmouseover', 'onmouseup', 'onmousewheel',
+  'onpaste', 'onpause', 'onplay', 'onplaying', 'onpointercancel', 'onpointerdown',
+  'onpointerenter', 'onpointerleave', 'onpointermove', 'onpointerout',
+  'onpointerover', 'onpointerrawupdate', 'onpointerup', 'onprogress',
+  'onratechange', 'onreset', 'onresize', 'onscroll', 'onscrollend',
+  'onscrollsnapchange', 'onscrollsnapchanging', 'onsearch',
+  'onsecuritypolicyviolation', 'onseeked', 'onseeking', 'onselect',
+  'onselectionchange', 'onselectstart', 'onslotchange', 'onstalled',
+  'onsubmit', 'onsuspend', 'ontimeupdate', 'ontoggle', 'ontouchcancel',
+  'ontouchend', 'ontouchmove', 'ontouchstart', 'ontransitioncancel',
+  'ontransitionend', 'ontransitionrun', 'ontransitionstart', 'onvolumechange',
+  'onwaiting', 'onwebkitanimationend', 'onwebkitanimationiteration',
+  'onwebkitanimationstart', 'onwebkittransitionend', 'onwheel',
+  'onanimationcancel', 'onanimationend', 'onanimationiteration', 'onanimationstart',
+  'oncompositionend', 'oncompositionstart', 'oncompositionupdate',
+  // WindowEventHandlers & Document & legacy HTML/SVG element event handler attributes
+  'onafterprint', 'onappinstalled', 'onbeforeinstallprompt', 'onbeforeprint',
+  'onbeforeunload', 'ondevicemotion', 'ondeviceorientation',
+  'ondeviceorientationabsolute', 'onfullscreenchange', 'onfullscreenerror',
+  'ongamepadconnected', 'ongamepaddisconnected', 'onhashchange',
+  'onlanguagechange', 'onmessage', 'onmessageerror', 'onoffline', 'ononline',
+  'onpagehide', 'onpagereveal', 'onpageshow', 'onpageswap', 'onpopstate',
+  'onpointerlockchange', 'onpointerlockerror', 'onprerenderingchange',
+  'onfreeze', 'onresume', 'onreadystatechange', 'onrejectionhandled',
+  'onstorage', 'onunhandledrejection', 'onunload', 'onvisibilitychange',
+  'onbegin', 'onrepeat', 'onend', 'onbounce', 'onfinish', 'onstart',
+  'onbeforecopy', 'onbeforecut', 'onbeforepaste',
+]);
+
 function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
@@ -685,11 +804,35 @@ function createGetPropOpaque(deps, hooks) {
           const staticAttrs = staticDomAttrsForDomCell(ctx, state, am[1]);
           const idx = Number(am[2]);
           if (staticAttrs && idx < staticAttrs.length) {
-            if (instr.propName === 'name' || instr.propName === 'localName') {
+            if (instr.propName === 'name' || instr.propName === 'nodeName' || instr.propName === 'localName') {
               return D.concrete(staticAttrs[idx].name, 'string', loc);
             }
-            if (instr.propName === 'value') {
+            if (instr.propName === 'value' || instr.propName === 'nodeValue') {
               return D.concrete(staticAttrs[idx].value, 'string', loc);
+            }
+            if (instr.propName === 'specified') {
+              return D.concrete(true, 'boolean', loc);
+            }
+          }
+        } else if (obj.domCell.startsWith('celchild:celdoc:parsed-html:') &&
+            obj.domCell.endsWith('.attributes[*]') && state && state.heap) {
+          const baseCid = obj.domCell.slice(0, -'.attributes[*]'.length);
+          D.noteAuxMetaRead(state.heap, baseCid, D.AUX_META_DOM_SUBTREE);
+          const pc = D.overlayGetStruct(state.heap, baseCid);
+          if (pc && pc.meta) {
+            if (instr.propName === 'name' || instr.propName === 'nodeName' || instr.propName === 'localName') {
+              const nv = pc.meta.domParsedAttrNames;
+              if (nv && ((nv.kind === D.V.CONCRETE && typeof nv.value === 'string' && nv.value !== '') ||
+                         (nv.kind === D.V.ONE_OF && nv.typeName === 'string' && nv.values.length > 0))) {
+                return nv;
+              }
+            }
+            if (instr.propName === 'value' || instr.propName === 'nodeValue') {
+              const vv = pc.meta.domParsedAttrVals;
+              if (vv && ((vv.kind === D.V.CONCRETE && typeof vv.value === 'string') ||
+                         (vv.kind === D.V.ONE_OF && vv.typeName === 'string' && vv.values.length > 0))) {
+                return vv;
+              }
             }
             if (instr.propName === 'specified') {
               return D.concrete(true, 'boolean', loc);
@@ -779,6 +922,20 @@ function createGetPropOpaque(deps, hooks) {
           if (uniqueTag) {
             const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
             return D.concrete(s, 'string', loc);
+          }
+          if (typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:celdoc:parsed-html:') &&
+              state && state.heap) {
+            D.noteAuxMetaRead(state.heap, obj.domCell, D.AUX_META_DOM_SUBTREE);
+            const pc = D.overlayGetStruct(state.heap, obj.domCell);
+            const pTags = pc && pc.meta ? pc.meta.domParsedTags : null;
+            if (pTags && pTags.kind === D.V.CONCRETE && typeof pTags.value === 'string' && pTags.value !== '') {
+              const s = instr.propName === 'localName' ? pTags.value : pTags.value.toUpperCase();
+              return D.concrete(s, 'string', loc);
+            }
+            if (pTags && pTags.kind === D.V.ONE_OF && pTags.typeName === 'string' && pTags.values.length > 0) {
+              const mapped = pTags.values.map(t => instr.propName === 'localName' ? t : t.toUpperCase());
+              return D.oneOf(mapped, 'string', loc);
+            }
           }
           if (obj.domHtml) {
             return Object.freeze(Object.assign({},
@@ -918,7 +1075,7 @@ function createGetPropOpaque(deps, hooks) {
         if (isDocSingleton && typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:')) {
           let dv = D.withDomCell(
             D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels),
-            'celchild:ext:detached'
+            'celchild:' + obj.domCell + ':' + instr.propName
           );
           const isExtHtmlDoc = obj.domCell.startsWith('celdoc:html:');
           const isExtParsedHtmlDoc = obj.domCell.startsWith('celdoc:parsed-html:');
@@ -1165,7 +1322,8 @@ function createGetPropOpaque(deps, hooks) {
           }
         }
         if (instr.propName === 'attributes' && resultType === 'NamedNodeMap' && obj.domCell &&
-            /^dom:getElementById\([^()]+\)$/.test(obj.domCell)) {
+            (/^dom:getElementById\([^()]+\)$/.test(obj.domCell) ||
+             obj.domCell.startsWith('celchild:celdoc:parsed-html:'))) {
           return D.withDomCell(v, obj.domCell + '.attributes');
         }
         if ((instr.propName === 'style' && resultType === 'CSSStyleDeclaration') ||
@@ -1227,13 +1385,20 @@ function createGetPropOpaque(deps, hooks) {
           if (typeof obj.domCell === 'string' &&
               (obj.domCell.startsWith('cel:ext:html:') ||
                obj.domCell.startsWith('celchild:cel:ext:html:') ||
+               obj.domCell.startsWith('celchild:celdoc:') ||
                obj.domCell === 'celchild:ext:detached' ||
                obj.domCell === 'celchild:ext:clone')) {
             const extRootCid = obj.domCell.startsWith('celchild:cel:')
               ? obj.domCell.slice('celchild:'.length) : obj.domCell;
             const extRc = state && state.heap ? D.overlayGet(state.heap, extRootCid) : null;
             if (!(extRc && extRc.meta && extRc.meta.attachedToDoc)) {
-              return D.withDomCell(v, 'celdoc:html:ext');
+              let extOwnerDoc = 'celdoc:html:ext';
+              if (obj.domCell.startsWith('celchild:celdoc:')) {
+                const rest = obj.domCell.slice('celchild:'.length);
+                const lastColon = rest.lastIndexOf(':');
+                if (lastColon > 0) extOwnerDoc = rest.slice(0, lastColon);
+              }
+              return D.withDomCell(v, extOwnerDoc);
             }
           }
         }
@@ -1501,6 +1666,101 @@ function createGetPropOpaque(deps, hooks) {
             return D.concrete(undefined, undefined, loc);
           }
         }
+        // WHATWG HTML Living Standard §4.10.3 (`HTMLFormElement`) & §4.10.7
+        // (`HTMLSelectElement`): on any `HTMLElement` (or subtype not already
+        // closed above), canonical numeric indexing can only resolve via
+        // `HTMLFormElement[n]` (`HTMLElement | undefined`) or
+        // `HTMLSelectElement[n]` (`HTMLOptionElement | undefined`), and a
+        // non-numeric property outside `ALL_HTML_ELEMENT_IDL_MEMBERS` can only
+        // resolve via `HTMLFormElement` named properties
+        // (`HTMLElement | HTMLCollection | NodeList | undefined`) — never
+        // untyped `O:?` or `String` when no own expando, custom element, or
+        // prototype mutation exists.
+        const isHtmlDomNodeOrElem = !!(
+          obj.typeName === 'HTMLElement' ||
+          (obj.typeName && D.typeChainIncludes(db, obj.typeName, 'HTMLElement')) ||
+          ((obj.typeName === 'Node' || obj.typeName === 'Element') &&
+           obj.domHtml && obj.domHtml.tags &&
+           !obj.domHtml.tags.has('svg') && !obj.domHtml.tags.has('math'))
+        );
+        if (!ownCellUnknown && !htmlSubtypeMembers && isClosedNonVendorProp &&
+            !(obj.labels && obj.labels.size > 0) &&
+            !(typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:customElement(')) &&
+            isHtmlDomNodeOrElem &&
+            !((obj.typeName === 'HTMLElement' || obj.typeName === 'Element' || obj.typeName === 'Node') &&
+              ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+          const isCanonIdx = /^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) < 4294967295;
+          const isNonIdlHtmlProp = !/^\d+$/.test(instr.propName) && !ALL_HTML_ELEMENT_IDL_MEMBERS.has(instr.propName);
+          if (isCanonIdx || isNonIdlHtmlProp) {
+            const hasCustomElDef = !!(ctx && ctx.events && Array.isArray(ctx.events.registeredCallbacks) &&
+              ctx.events.registeredCallbacks.some(cb =>
+                cb && cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
+                cb.handlerContext.event.startsWith('customElement:')
+              ));
+            if (!hasCustomElDef && !hasUntrackedDomWrite()) {
+              let mayBeForm = false;
+              let mayBeSelect = false;
+              if (obj.typeName === 'HTMLFormElement') {
+                mayBeForm = true;
+              } else if (obj.typeName === 'HTMLSelectElement') {
+                mayBeSelect = true;
+              } else if (obj.typeName === 'HTMLElement' || obj.typeName === 'Element' || obj.typeName === 'Node') {
+                if (typeof obj.domSelfTag === 'string') {
+                  mayBeForm = obj.domSelfTag === 'form';
+                  mayBeSelect = obj.domSelfTag === 'select';
+                } else if (obj.domHtml && obj.domHtml.tags) {
+                  mayBeForm = obj.domHtml.tags.has('form');
+                  mayBeSelect = obj.domHtml.tags.has('select');
+                } else {
+                  mayBeForm = true;
+                  mayBeSelect = true;
+                }
+              }
+              const chainIdsHtml = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+              if (isCanonIdx) {
+                if (!mayBeForm && !mayBeSelect) {
+                  return D.concrete(undefined, undefined, loc);
+                }
+                return D.disjunct([
+                  D.opaque(chainIdsHtml, mayBeForm ? 'HTMLElement' : 'HTMLOptionElement', loc),
+                  D.concrete(undefined, undefined, loc),
+                ], loc, db);
+              }
+              // Non-IDL named property on HTMLElement.
+              if (!mayBeForm) {
+                return D.concrete(undefined, undefined, loc);
+              }
+              const isDetachedOrExtCell = typeof obj.domCell === 'string' && (
+                obj.domCell.startsWith('cel:') || obj.domCell.startsWith('celchild:') ||
+                obj.domCell.startsWith('celdoc:')
+              );
+              if (!isDetachedOrExtCell && domIdxClosed && domIdxClosed.isHtmlDocument) {
+                const dirtyStarC = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
+                let formClobbered = !!(dirtyStarC && dirtyStarC.fields && dirtyStarC.fields['*']);
+                if (!formClobbered && state && state.heap) {
+                  const dirtyNamedC = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+                  if (dirtyNamedC && dirtyNamedC.fields && dirtyNamedC.fields['named:*']) formClobbered = true;
+                }
+                if (!formClobbered && state && state.heap) {
+                  const dirtyStructC = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+                  const namedKeyC = dirtyStructC ? D.cellMeta(dirtyStructC, 'namedKey') : null;
+                  if (namedKeyC && cwKeyCouldMatchProp(namedKeyC, instr.propName)) formClobbered = true;
+                }
+                if (!formClobbered && domIdxClosed.byName && domIdxClosed.byName.has(instr.propName)) formClobbered = true;
+                if (!formClobbered && domIdxClosed.byId && domIdxClosed.byId.has(instr.propName)) formClobbered = true;
+                if (!formClobbered) {
+                  return D.concrete(undefined, undefined, loc);
+                }
+              }
+              return D.disjunct([
+                D.opaque(chainIdsHtml, 'HTMLElement', loc),
+                D.opaque(chainIdsHtml, 'HTMLCollection', loc),
+                D.opaque(chainIdsHtml, 'NodeList', loc),
+                D.concrete(undefined, undefined, loc),
+              ], loc, db);
+            }
+          }
+        }
         // WHATWG DOM §4.9 / CSSOM View §7: subtype-only WebIDL geometry and
         // traversal properties read on a general `Node` (or `Element`) resolve
         // to the subtype's WebIDL return type or `undefined` when the node is
@@ -1611,17 +1871,18 @@ function createGetPropOpaque(deps, hooks) {
           }
         }
         // WHATWG HTML §8.1.7.2 (`GlobalEventHandlers` / `WindowEventHandlers`):
-        // Event handler IDL attributes (`on*`) on `Node`, `Document`, and `Window`
-        // default to `null` (when declared on the WebIDL interface) or `undefined`
-        // (for non-IDL/custom event names like `onshow`/`onbsTransitionEnd`) unless
-        // assigned via JS (`domCellRead` / prototype / untracked write), backed by
-        // an inline `on*` HTML content attribute, or clobbered by a named element
-        // on a named-property interface (`Window` / `Document` / `HTMLFormElement`).
+        // Only standard WebIDL event handler attributes (`KNOWN_HTML_EVENT_HANDLER_ATTRS`)
+        // reflect inline HTML `on*` content attributes, returning WebIDL `EventHandler`
+        // (`Function | null`, never untyped `O:?`). Non-IDL/custom `on*` names
+        // (`oninserted`, `onshown`, `onshow`, `onbsTransitionEnd`) default to
+        // `undefined` unless assigned via JS (`domCellRead` / prototype / untracked
+        // write) or clobbered by a named element on a named-property interface.
         if (!ownCellUnknown &&
             typeof instr.propName === 'string' && /^on[a-zA-Z][a-zA-Z0-9_-]*$/.test(instr.propName) &&
             !(obj.labels && obj.labels.size > 0) &&
             ctx && ctx.closedWorld !== false &&
-            !builtinProtoHasUnknown(state, 'Object')) {
+            !builtinProtoHasUnknown(state, 'Object') &&
+            !(obj.typeName === 'HTMLElement' && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
           const isOnTarget = obj.typeName === 'Window' || obj.typeName === 'Document' ||
             obj.typeName === 'Node' ||
             D.typeChainIncludes(db, obj.typeName, 'Node') ||
@@ -1634,10 +1895,22 @@ function createGetPropOpaque(deps, hooks) {
               !(winGlobalVarNames && winGlobalVarNames.has(instr.propName))) {
             const propLower = instr.propName.toLowerCase();
             const isLowerOn = instr.propName === propLower;
-            const mayHaveNamedProp = obj.typeName === 'Window' || obj.typeName === 'Document' ||
+            const isHtmlEventHandlerAttr = isLowerOn && (
+              KNOWN_HTML_EVENT_HANDLER_ATTRS.has(propLower) ||
+              !!(db && db.attrSinks && db.attrSinks[propLower] === 'code')
+            );
+            let mayHaveNamedProp = obj.typeName === 'Window' || obj.typeName === 'Document' ||
               obj.typeName === 'HTMLFormElement' || obj.typeName === 'HTMLEmbedElement' ||
-              obj.typeName === 'HTMLObjectElement' || obj.typeName === 'Node' ||
-              obj.typeName === 'Element' || obj.typeName === 'HTMLElement';
+              obj.typeName === 'HTMLObjectElement';
+            if (!mayHaveNamedProp && (obj.typeName === 'Node' || obj.typeName === 'Element' || obj.typeName === 'HTMLElement')) {
+              if (typeof obj.domSelfTag === 'string') {
+                mayHaveNamedProp = obj.domSelfTag === 'form' || obj.domSelfTag === 'embed' || obj.domSelfTag === 'object';
+              } else if (obj.domHtml && obj.domHtml.tags) {
+                mayHaveNamedProp = obj.domHtml.tags.has('form') || obj.domHtml.tags.has('embed') || obj.domHtml.tags.has('object');
+              } else {
+                mayHaveNamedProp = true;
+              }
+            }
             let clobbered = false;
             if (mayHaveNamedProp) {
               const dirtyNamed = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*') : null;
@@ -1667,7 +1940,7 @@ function createGetPropOpaque(deps, hooks) {
               }
             }
             let hasInlineOn = false;
-            if (isLowerOn) {
+            if (isHtmlEventHandlerAttr) {
               const staticAttrs = obj.domCell ? staticDomAttrsForDomCell(ctx, state, obj.domCell) : null;
               if (staticAttrs) {
                 for (let ai = 0; ai < staticAttrs.length; ai++) {
@@ -1688,25 +1961,44 @@ function createGetPropOpaque(deps, hooks) {
                 }
               }
             }
-            if (!hasInlineOn && !hasUntrackedDomWrite()) {
-              if (!clobbered) {
-                return isLowerOn
-                  ? D.disjunct([D.concrete(null, 'null', loc), D.concrete(undefined, undefined, loc)], loc)
-                  : D.concrete(undefined, undefined, loc);
+            if (!hasUntrackedDomWrite()) {
+              const chainIdsOn = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+              if (!hasInlineOn) {
+                if (!clobbered) {
+                  return isHtmlEventHandlerAttr
+                    ? D.disjunct([D.concrete(null, 'null', loc), D.concrete(undefined, undefined, loc)], loc)
+                    : D.concrete(undefined, undefined, loc);
+                }
+                const parts = [
+                  D.opaque(chainIdsOn, 'HTMLElement', loc),
+                  D.opaque(chainIdsOn, 'HTMLCollection', loc),
+                  D.concrete(undefined, undefined, loc),
+                ];
+                if (obj.typeName === 'Window' || obj.typeName === 'Document') {
+                  parts.push(D.opaque(chainIdsOn, 'Window', loc));
+                } else {
+                  parts.push(D.opaque(chainIdsOn, 'NodeList', loc));
+                }
+                if (isHtmlEventHandlerAttr) parts.push(D.concrete(null, 'null', loc));
+                return D.disjunct(parts, loc, db);
               }
-              const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
-              const parts = [
-                D.opaque(chainIds, 'HTMLElement', loc),
-                D.opaque(chainIds, 'HTMLCollection', loc),
-                D.concrete(undefined, undefined, loc),
+              const partsOn = [
+                D.opaque(chainIdsOn, 'Function', loc),
+                D.concrete(null, 'null', loc),
               ];
-              if (obj.typeName === 'Window' || obj.typeName === 'Document') {
-                parts.push(D.opaque(chainIds, 'Window', loc));
-              } else {
-                parts.push(D.opaque(chainIds, 'NodeList', loc));
+              if (obj.typeName === 'Node' || clobbered) {
+                partsOn.push(D.concrete(undefined, undefined, loc));
               }
-              if (isLowerOn) parts.push(D.concrete(null, 'null', loc));
-              return D.disjunct(parts, loc, db);
+              if (clobbered) {
+                partsOn.push(D.opaque(chainIdsOn, 'HTMLElement', loc));
+                partsOn.push(D.opaque(chainIdsOn, 'HTMLCollection', loc));
+                if (obj.typeName === 'Window' || obj.typeName === 'Document') {
+                  partsOn.push(D.opaque(chainIdsOn, 'Window', loc));
+                } else {
+                  partsOn.push(D.opaque(chainIdsOn, 'NodeList', loc));
+                }
+              }
+              return D.disjunct(partsOn, loc, db);
             }
           }
         }

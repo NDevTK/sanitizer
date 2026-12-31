@@ -61,6 +61,8 @@ function createTypedbCalls(deps) {
     domSubtreeLinkChild,
     domExactClearChildren,
     domExactSetChildren,
+    domParsedDocSeedBody,
+    invalidateParsedDocCell,
     readTrackedDomSubtreeHtml,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
@@ -1415,6 +1417,14 @@ function createTypedbCalls(deps) {
       if (desc.jsonDecoded) extra.jsonDecoded = true;
       result = Object.freeze(Object.assign({}, result, extra));
     }
+    if ((callName === 'querySelector' || callName === 'closest') &&
+        result && result.kind === D.V.OPAQUE && !result.domSelfTag &&
+        typeof argStrings[0] === 'string') {
+      const tm = /^\s*([a-zA-Z][a-zA-Z0-9-]*)\s*$/.exec(argStrings[0]);
+      if (tm) {
+        result = Object.freeze(Object.assign({}, result, { domSelfTag: tm[1].toLowerCase() }));
+      }
+    }
 
     const docRecvVars = thisValue ? D.disjunctVariants(thisValue).filter(v =>
       v && v.kind === D.V.OPAQUE && (
@@ -1563,6 +1573,7 @@ function createTypedbCalls(deps) {
         thisValue.domCell.startsWith('celdoc:') ||
         thisValue.domCell.startsWith('cel:ext:') ||
         thisValue.domCell.startsWith('celchild:cel:ext:') ||
+        thisValue.domCell.startsWith('celchild:celdoc:') ||
         thisValue.domCell === 'celchild:ext:detached' ||
         thisValue.domCell === 'celchild:ext:clone'
       );
@@ -1654,8 +1665,12 @@ function createTypedbCalls(deps) {
           if (!dc) { commonDetached = null; break; }
           if (commonDetached === null) commonDetached = dc;
           else if (commonDetached !== dc) {
-            const anyExt = commonDetached.startsWith('celchild:cel:ext:') || commonDetached === 'celchild:ext:detached' ||
-              dc.startsWith('celchild:cel:ext:') || dc === 'celchild:ext:detached';
+            const anyExt = commonDetached.startsWith('celchild:cel:ext:') ||
+              commonDetached.startsWith('celchild:celdoc:') ||
+              commonDetached === 'celchild:ext:detached' ||
+              dc.startsWith('celchild:cel:ext:') ||
+              dc.startsWith('celchild:celdoc:') ||
+              dc === 'celchild:ext:detached';
             commonDetached = anyExt ? 'celchild:ext:detached' : 'celchild:detached';
           }
           if (querySubDh) {
@@ -1904,6 +1919,17 @@ function createTypedbCalls(deps) {
         }
       }
     }
+    if (resultVal && (callName === 'parseFromString' || callName === 'parseHTMLUnsafe') &&
+        argValues && argValues.length >= 1) {
+      const prvs = D.disjunctVariants(resultVal);
+      for (let ri = 0; ri < prvs.length; ri++) {
+        const rv = prvs[ri];
+        if (rv && rv.kind === D.V.OPAQUE && typeof rv.domCell === 'string' &&
+            rv.domCell.startsWith('celdoc:parsed-html:')) {
+          state = domParsedDocSeedBody(state, 'celchild:' + rv.domCell + ':body', argValues[0], loc);
+        }
+      }
+    }
     if (resultVal && callName === 'cloneNode' && thisValue && thisValue.kind === D.V.OPAQUE &&
         typeof thisValue.domCell === 'string' && isTrackedDomSubtreeCell(thisValue.domCell) &&
         resultVal.kind === D.V.OPAQUE && typeof resultVal.domCell === 'string' &&
@@ -2019,7 +2045,9 @@ function createTypedbCalls(deps) {
         if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean') return true;
         if (typeof v.domCell === 'string' && (
             v.domCell.startsWith('celdoc:') || v.domCell.startsWith('cel:ext:') ||
-            v.domCell.startsWith('celchild:cel:ext:') || v.domCell === 'celchild:ext:detached' ||
+            v.domCell.startsWith('celchild:cel:ext:') ||
+            v.domCell.startsWith('celchild:celdoc:') ||
+            v.domCell === 'celchild:ext:detached' ||
             v.domCell === 'celchild:ext:clone')) {
           return true;
         }
@@ -2526,6 +2554,35 @@ function createTypedbCalls(deps) {
           callName === 'insertAdjacentHTML' ? 'insertAdjacentHTML' : 'innerHTML',
           true, dirtyHtmlVal, ctx
         );
+      }
+    }
+    if (callName === 'appendChild' || callName === 'insertBefore' || callName === 'replaceChild' ||
+        callName === 'removeChild' || callName === 'append' || callName === 'prepend' ||
+        callName === 'before' || callName === 'after' || callName === 'replaceChildren' ||
+        callName === 'replaceWith' || callName === 'remove' || callName === 'insertAdjacentHTML' ||
+        callName === 'insertAdjacentElement' || callName === 'insertAdjacentText' ||
+        callName === 'setHTMLUnsafe' || callName === 'setAttribute' || callName === 'setAttributeNS' ||
+        callName === 'removeAttribute' || callName === 'removeAttributeNS' ||
+        callName === 'toggleAttribute' || callName === 'setAttributeNode' ||
+        callName === 'setAttributeNodeNS' || callName === 'removeAttributeNode' ||
+        callName === 'setNamedItem' || callName === 'setNamedItemNS' ||
+        callName === 'removeNamedItem' || callName === 'removeNamedItemNS' ||
+        callName === 'setProperty' || callName === 'removeProperty' ||
+        callName === 'add' || callName === 'toggle' || callName === 'replace') {
+      const invalidateParsedVal = (val) => {
+        if (!val || val.kind === D.V.BOTTOM) return;
+        const vs = D.disjunctVariants(val);
+        for (let i = 0; i < vs.length; i++) {
+          const v = vs[i];
+          if (v && v.kind === D.V.OPAQUE && typeof v.domCell === 'string' &&
+              v.domCell.startsWith('celchild:celdoc:parsed-html:')) {
+            state = invalidateParsedDocCell(state, v.domCell, loc);
+          }
+        }
+      };
+      invalidateParsedVal(thisValue);
+      if (argValues) {
+        for (let ai = 0; ai < argValues.length; ai++) invalidateParsedVal(argValues[ai]);
       }
     }
     if (!desc.writes || desc.writes.length === 0) return state;

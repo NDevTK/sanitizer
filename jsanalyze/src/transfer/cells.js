@@ -11,8 +11,11 @@
 'use strict';
 
 const D = require('../domain.js');
+const BOUNDS = require('../bounds.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
+const { parse: parseHtmlDocument } = require('../html/tree-builder.js');
+const { serialize: serializeHtmlNode } = require('../html/serialize.js');
 const PRIM = require('./primitives.js');
 const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
@@ -1526,6 +1529,159 @@ function createCells(deps) {
     return state;
   }
 
+  function domParsedDocSeedBody(state, bodyCellId, htmlArg, loc) {
+    if (typeof bodyCellId !== 'string' || !bodyCellId.startsWith('celchild:celdoc:parsed-html:')) return state;
+    const existing = D.overlayGet(state.heap, bodyCellId);
+    if (!existing && htmlArg && htmlArg.kind === D.V.CONCRETE && typeof htmlArg.value === 'string' &&
+        (!htmlArg.labels || htmlArg.labels.size === 0)) {
+      const parsedDoc = parseHtmlDocument(htmlArg.value, { context: '#document' });
+      let htmlEl = null;
+      if (parsedDoc && Array.isArray(parsedDoc.children)) {
+        for (let i = 0; i < parsedDoc.children.length; i++) {
+          const ch = parsedDoc.children[i];
+          if (ch && ch.type === 'element' && ch.tag === 'html') { htmlEl = ch; break; }
+        }
+      }
+      let bodyEl = null;
+      if (htmlEl && Array.isArray(htmlEl.children)) {
+        for (let i = 0; i < htmlEl.children.length; i++) {
+          const ch = htmlEl.children[i];
+          if (ch && ch.type === 'element' && ch.tag === 'body') { bodyEl = ch; break; }
+        }
+      }
+      if (bodyEl && Array.isArray(bodyEl.children)) {
+        let bodyInner = '';
+        for (let i = 0; i < bodyEl.children.length; i++) {
+          bodyInner += serializeHtmlNode(bodyEl.children[i]);
+        }
+        const elemTags = new Set();
+        const attrNames = new Set();
+        const attrVals = new Set();
+        let tagsOverflow = false;
+        let attrNamesOverflow = false;
+        let attrValsOverflow = false;
+        const stack = [];
+        for (let i = bodyEl.children.length - 1; i >= 0; i--) stack.push(bodyEl.children[i]);
+        while (stack.length > 0) {
+          const node = stack.pop();
+          if (!node || node.type !== 'element') continue;
+          if (typeof node.tag === 'string' && node.tag) {
+            elemTags.add(node.tag);
+            if (elemTags.size > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) tagsOverflow = true;
+          }
+          if (Array.isArray(node.attrList)) {
+            for (let ai = 0; ai < node.attrList.length; ai++) {
+              const a = node.attrList[ai];
+              if (!a || typeof a.name !== 'string') continue;
+              attrNames.add(a.name);
+              if (attrNames.size > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) attrNamesOverflow = true;
+              const av = a.value != null ? String(a.value) : '';
+              attrVals.add(av);
+              if (attrVals.size > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) attrValsOverflow = true;
+            }
+          }
+          if (Array.isArray(node.children)) {
+            for (let ci = node.children.length - 1; ci >= 0; ci--) stack.push(node.children[ci]);
+          }
+        }
+        const innerConcrete = D.concrete(bodyInner, 'string', loc);
+        state = writeHeapField(state, bodyCellId, 'innerHTML', innerConcrete, false);
+        if (!tagsOverflow) {
+          const tv = elemTags.size === 0
+            ? D.concrete('', 'string', loc)
+            : (elemTags.size === 1
+                ? D.concrete(elemTags.values().next().value, 'string', loc)
+                : D.oneOf(Array.from(elemTags), 'string', loc));
+          state = writeHeapMeta(state, bodyCellId, 'domParsedTags', tv);
+        }
+        if (!attrNamesOverflow) {
+          const nv = attrNames.size === 0
+            ? D.concrete('', 'string', loc)
+            : (attrNames.size === 1
+                ? D.concrete(attrNames.values().next().value, 'string', loc)
+                : D.oneOf(Array.from(attrNames), 'string', loc));
+          state = writeHeapMeta(state, bodyCellId, 'domParsedAttrNames', nv);
+        }
+        if (!attrValsOverflow) {
+          const vv = attrVals.size === 0
+            ? D.concrete('', 'string', loc)
+            : (attrVals.size === 1
+                ? D.concrete(attrVals.values().next().value, 'string', loc)
+                : D.oneOf(Array.from(attrVals), 'string', loc));
+          state = writeHeapMeta(state, bodyCellId, 'domParsedAttrVals', vv);
+        }
+        const dh = D.domHtmlFromValue(innerConcrete);
+        if (dh) {
+          state = writeHeapMeta(state, bodyCellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(dh, loc));
+        }
+        return state;
+      }
+    }
+    const argLabels = (htmlArg && htmlArg.labels && htmlArg.labels.size > 0) ? htmlArg.labels : D.EMPTY_LABELS;
+    const argIds = (htmlArg && htmlArg.assumptionIds) ? htmlArg.assumptionIds : [];
+    const opaqInner = D.opaque(argIds, 'String', loc, argLabels);
+    if (existing) {
+      let nextCell = existing;
+      if (!nextCell.isSummary) {
+        nextCell = Object.freeze(Object.assign({}, nextCell, { isSummary: true }));
+      }
+      if (nextCell.meta) {
+        if (hasOwn(nextCell.meta, 'domParsedTags')) nextCell = D.cellDeleteMeta(nextCell, 'domParsedTags');
+        if (hasOwn(nextCell.meta, 'domParsedAttrNames')) nextCell = D.cellDeleteMeta(nextCell, 'domParsedAttrNames');
+        if (hasOwn(nextCell.meta, 'domParsedAttrVals')) nextCell = D.cellDeleteMeta(nextCell, 'domParsedAttrVals');
+        if (hasOwn(nextCell.meta, 'domSubtreeHtml')) nextCell = D.cellDeleteMeta(nextCell, 'domSubtreeHtml');
+      }
+      state = replaceHeapCell(state, bodyCellId, nextCell, false);
+      const prevIh = nextCell.fields && hasOwn(nextCell.fields, 'innerHTML') ? nextCell.fields.innerHTML : null;
+      if (prevIh || argLabels.size > 0) {
+        state = writeHeapField(state, bodyCellId, 'innerHTML', prevIh ? D.join(prevIh, opaqInner) : opaqInner, true);
+      }
+      return state;
+    }
+    if (argLabels.size > 0) {
+      state = writeHeapField(state, bodyCellId, 'innerHTML', opaqInner, false);
+    }
+    if (htmlArg) {
+      const dh = D.domHtmlFromValue(htmlArg);
+      if (dh) state = writeHeapMeta(state, bodyCellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(dh, loc));
+    }
+    return state;
+  }
+
+  function invalidateParsedDocCell(state, domCell, loc) {
+    if (typeof domCell !== 'string' || !domCell.startsWith('celchild:celdoc:parsed-html:') || !state || !state.heap) {
+      return state;
+    }
+    const baseCell = domCell.replace(/\.(?:dataset|style|classList|attributes)(?:\[\*\])?$/, '');
+    const c = D.overlayGet(state.heap, baseCell);
+    if (!c) return state;
+    let nextCell = c;
+    let changed = false;
+    if (nextCell.meta) {
+      if (hasOwn(nextCell.meta, 'domParsedTags')) { nextCell = D.cellDeleteMeta(nextCell, 'domParsedTags'); changed = true; }
+      if (hasOwn(nextCell.meta, 'domParsedAttrNames')) { nextCell = D.cellDeleteMeta(nextCell, 'domParsedAttrNames'); changed = true; }
+      if (hasOwn(nextCell.meta, 'domParsedAttrVals')) { nextCell = D.cellDeleteMeta(nextCell, 'domParsedAttrVals'); changed = true; }
+      if (hasOwn(nextCell.meta, 'domSubtreeHtml')) { nextCell = D.cellDeleteMeta(nextCell, 'domSubtreeHtml'); changed = true; }
+    }
+    if (nextCell.fields && hasOwn(nextCell.fields, 'innerHTML')) {
+      const prevIh = nextCell.fields.innerHTML;
+      if (prevIh && prevIh.labels && prevIh.labels.size > 0) {
+        if (prevIh.kind !== D.V.OPAQUE) {
+          nextCell = D.cellDeleteMap(nextCell, 'fields', 'innerHTML');
+          changed = true;
+          state = replaceHeapCell(state, baseCell, nextCell, false);
+          return writeHeapField(state, baseCell, 'innerHTML',
+            D.opaque(prevIh.assumptionIds || [], 'String', loc, prevIh.labels), false);
+        }
+      } else {
+        nextCell = D.cellDeleteMap(nextCell, 'fields', 'innerHTML');
+        changed = true;
+      }
+    }
+    if (changed) state = replaceHeapCell(state, baseCell, nextCell, false);
+    return state;
+  }
+
   function readTrackedDomSubtreeHtml(state, tv) {
     if (!tv || tv.kind !== D.V.OPAQUE) return null;
     if (tv.domCell) {
@@ -1545,6 +1701,12 @@ function createCells(deps) {
         const rsub = rtc && rtc.meta ? rtc.meta.domSubtreeHtml : null;
         if (!rsub || !rsub.domHtml) return null;
         return D.mergeDomHtml(tv.domHtml, rsub.domHtml);
+      }
+      if (tv.domCell.startsWith('celchild:celdoc:parsed-html:')) {
+        const pc = D.overlayGetStruct(state.heap, tv.domCell);
+        D.noteAuxMetaRead(state.heap, tv.domCell, D.AUX_META_DOM_SUBTREE);
+        const psub = pc && pc.meta ? pc.meta.domSubtreeHtml : null;
+        return (psub && psub.domHtml) ? psub.domHtml : null;
       }
       return null;
     }
@@ -1621,7 +1783,8 @@ function createCells(deps) {
       return !(rc && rc.meta && rc.meta.attachedToDoc);
     }
     if (baseCell === 'celchild:detached' || baseCell === 'celchild:clone' ||
-        baseCell.startsWith('celchild:ext:') || baseCell.startsWith('celdoc:')) {
+        baseCell.startsWith('celchild:ext:') || baseCell.startsWith('celchild:celdoc:') ||
+        baseCell.startsWith('celdoc:')) {
       const c = state && state.heap ? D.overlayGetStruct(state.heap, baseCell) : null;
       return !(c && c.meta && c.meta.attachedToDoc);
     }
@@ -2782,6 +2945,8 @@ function createCells(deps) {
     domSubtreeLinkChild,
     domExactClearChildren,
     domExactSetChildren,
+    domParsedDocSeedBody,
+    invalidateParsedDocCell,
     readTrackedDomSubtreeHtml,
     isLiveEmptyDomCollection,
     domHtmlOfNodeValue,

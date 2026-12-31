@@ -58,6 +58,27 @@ function createSpreadArgs(deps) {
     if (isLiveEmptyDomCollection(state, v)) {
       return { kind: 'exact', items: [] };
     }
+    if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') &&
+        typeof v.domCell === 'string' && v.domCell.startsWith('celchild:celdoc:parsed-html:') &&
+        state && state.heap) {
+      D.noteAuxMetaRead(state.heap, v.domCell, D.AUX_META_DOM_SUBTREE);
+      const pc = D.overlayGetStruct(state.heap, v.domCell);
+      const pTags = pc && pc.meta ? pc.meta.domParsedTags : null;
+      if (pTags && pTags.kind === D.V.CONCRETE && pTags.value === '') {
+        return { kind: 'exact', items: [] };
+      }
+    }
+    if (v.typeName === 'NamedNodeMap' && typeof v.domCell === 'string' &&
+        v.domCell.startsWith('celchild:celdoc:parsed-html:') && v.domCell.endsWith('.attributes') &&
+        state && state.heap) {
+      const baseCid = v.domCell.slice(0, -'.attributes'.length);
+      D.noteAuxMetaRead(state.heap, baseCid, D.AUX_META_DOM_SUBTREE);
+      const pc = D.overlayGetStruct(state.heap, baseCid);
+      const pNames = pc && pc.meta ? pc.meta.domParsedAttrNames : null;
+      if (pNames && pNames.kind === D.V.CONCRETE && pNames.value === '') {
+        return { kind: 'exact', items: [] };
+      }
+    }
     let elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
     if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') &&
         typeof v.domCell === 'string' && v.domCell.startsWith('celchild:')) {
@@ -65,6 +86,9 @@ function createSpreadArgs(deps) {
       if (v.domHtml) {
         elem = Object.freeze(Object.assign({}, elem, { domHtml: v.domHtml }));
       }
+    } else if (v.typeName === 'NamedNodeMap' && typeof v.domCell === 'string' &&
+        v.domCell.startsWith('celchild:celdoc:parsed-html:') && v.domCell.endsWith('.attributes')) {
+      elem = D.withDomCell(elem, v.domCell + '[*]');
     } else if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') && v.domMainDoc === true) {
       elem = Object.freeze(Object.assign({}, elem, { domMainDoc: true }));
     }
