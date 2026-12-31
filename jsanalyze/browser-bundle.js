@@ -80167,6 +80167,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const caches = Object.seal({
     domType: new Map(),
     domNodeType: new Map(),
+    domNodeOrStyleType: new Map(),
     nodeWebIdlNames: null,
     dynamicFn: null,
     filterMeta: null,
@@ -199443,45 +199444,99 @@ function createDomObservations(deps) {
   // to the root; any ancestor in the set below qualifies. The
   // check is cached per-type on the TypeDB object to avoid
   // walking the chain every time.
-  const DOM_ROOT_TYPES = new Set([
+  // Pure DOM node / style / collection types (excluding generic `EventTarget`
+  // hosts like `Window`, `XMLHttpRequest`, `Worker`, `WebSocket`, `AbortSignal`
+  // whose arbitrary property writes and non-listener methods are not DOM mutations).
+  const DOM_NODE_OR_STYLE_ROOT_TYPES = new Set([
     'Element', 'Node', 'HTMLElement',
     'CSSStyleDeclaration', 'DOMTokenList', 'NamedNodeMap',
     'HTMLCollection', 'NodeList',
+  ]);
+  // Full DOM + EventTarget chain (still returned by `isDomMutationType` so
+  // `set-prop.js` accepts `on*` event handler registrations on `Window`/`XHR`/etc.).
+  const DOM_ROOT_TYPES = new Set([
+    ...DOM_NODE_OR_STYLE_ROOT_TYPES,
     'EventTarget',       // addEventListener / removeEventListener
   ]);
+  const EVENT_TARGET_LISTENER_METHODS = new Set([
+    'addEventListener', 'removeEventListener', 'dispatchEvent',
+  ]);
+  // WHATWG DOM / CSSOM-View / HTML pure read-only query methods: they never
+  // mutate the DOM tree, attributes, styles, or event listeners and never
+  // contribute CSP directives or DOM-conversion targets.
+  const READONLY_DOM_QUERY_METHODS = new Set([
+    'contains', 'compareDocumentPosition', 'isSameNode', 'isEqualNode',
+    'hasChildNodes', 'getRootNode', 'lookupPrefix', 'lookupNamespaceURI',
+    'isDefaultNamespace', 'cloneNode',
+    'matches', 'webkitMatchesSelector', 'msMatchesSelector', 'closest',
+    'querySelector', 'querySelectorAll', 'getElementById',
+    'getElementsByTagName', 'getElementsByTagNameNS',
+    'getElementsByClassName', 'getElementsByName',
+    'hasAttributes', 'hasAttribute', 'hasAttributeNS',
+    'getAttribute', 'getAttributeNS', 'getAttributeNames',
+    'getAttributeNode', 'getAttributeNodeNS', 'getHTML',
+    'hasFocus', 'getSelection',
+    'getBoundingClientRect', 'getClientRects', 'checkVisibility',
+    'getComputedStyle', 'getPropertyValue', 'getPropertyPriority',
+    'computedStyleMap', 'elementFromPoint', 'elementsFromPoint',
+    'getAnimations',
+    'item', 'namedItem', 'getNamedItem', 'getNamedItemNS', 'supports',
+    // Object / Function / String / Array / RegExp pure non-DOM methods (when a
+    // receiver is a disjunction containing a DOM type alongside another type).
+    'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf',
+    'propertyIsEnumerable', 'toLocaleString',
+    'call', 'apply', 'bind',
+    'split', 'slice', 'indexOf', 'lastIndexOf', 'includes', 'startsWith',
+    'endsWith', 'trim', 'toLowerCase', 'toUpperCase', 'match', 'test', 'exec',
+    'charAt', 'charCodeAt', 'substring', 'substr',
+  ]);
+
+  function isDomNodeOrStyleType(ctx, typeName) {
+    if (!typeName) return false;
+    if (!ctx.typeDB || !ctx.typeDB.types) return false;
+    if (!ctx.caches.domNodeOrStyleType) ctx.caches.domNodeOrStyleType = new Map();
+    const cached = ctx.caches.domNodeOrStyleType.get(typeName);
+    if (cached !== undefined) return cached;
+    let t = typeName;
+    const visited = new Set();
+    while (t && !visited.has(t)) {
+      visited.add(t);
+      if (DOM_NODE_OR_STYLE_ROOT_TYPES.has(t)) {
+        ctx.caches.domNodeOrStyleType.set(typeName, true);
+        return true;
+      }
+      const desc = dbType(ctx.typeDB, t);
+      if (!desc) break;
+      t = desc.extends || null;
+    }
+    ctx.caches.domNodeOrStyleType.set(typeName, false);
+    return false;
+  }
 
   // recordDomMutation — push one DomMutation record for every
   // call that mutates a DOM-typed receiver. The TypeDB's type
   // chain is the authority: if `thisValue.typeName` is in the
   // Element / Node / HTMLCollection / NodeList / CSSStyleDeclaration
-  // / DOMTokenList / NamedNodeMap chain, the call is a DOM
-  // mutation observation and goes into trace.domMutations.
-  //
-  // Shape (DomMutation):
-  //
-  //   {
-  //     kind: string,           -- method name (e.g. 'setAttribute')
-  //     category: 'method',
-  //     targetType: string,     -- receiver's typeName
-  //     target: Value,          -- receiver value
-  //     args: Value[],          -- arguments
-  //     site: Location,
-  //     pathFormula: Formula | null,
-  //   }
-  //
-  // SetProp observations (property assignments like `el.innerHTML = s`)
-  // use the parallel `recordDomMutationForWrite` helper called
-  // from applySetProp.
+  // / DOMTokenList / NamedNodeMap chain (or EventTarget for listener
+  // operations), the call is a DOM mutation observation and goes
+  // into trace.domMutations. Pure read-only DOM/CSSOM queries are
+  // skipped so they do not pollute trace.domMutations or mark pure
+  // geometry/selector helpers as having side outputs.
   function recordDomMutation(ctx, instr, thisValue, argValues, loc) {
     if (!ctx.domMutations) return;
     if (!thisValue || !instr.methodName) return;
+    if (READONLY_DOM_QUERY_METHODS.has(instr.methodName)) return;
     const typeNames = (thisValue.typeNames && thisValue.typeNames.size > 0)
       ? D.allTypeNames(thisValue)
       : (thisValue.typeName ? [thisValue.typeName] : null);
     if (!typeNames) return;
+    const isListenerMethod = EVENT_TARGET_LISTENER_METHODS.has(instr.methodName);
     let domType = null;
     for (const tn of typeNames) {
-      if (isDomMutationType(ctx, tn)) { domType = tn; break; }
+      if (isListenerMethod ? isDomMutationType(ctx, tn) : isDomNodeOrStyleType(ctx, tn)) {
+        domType = tn;
+        break;
+      }
     }
     if (!domType) return;
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
@@ -199545,7 +199600,7 @@ function createDomObservations(deps) {
     if (!typeNames) return;
     let domType = null;
     for (const tn of typeNames) {
-      if (isDomMutationType(ctx, tn)) { domType = tn; break; }
+      if (isDomNodeOrStyleType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
