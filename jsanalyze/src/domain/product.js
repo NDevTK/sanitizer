@@ -22,6 +22,9 @@ const {
   mergeDomHtml,
   domHtmlLeq,
   domHtmlCannotContainTag,
+  domTokensFromString,
+  mergeDomTokens,
+  domTokensLeq,
 } = require('./dom-html.js');
 
 // --- Shared empty frozen sentinels ----------------------------------------
@@ -2947,6 +2950,60 @@ const SEMANTIC_FACETS = Object.freeze({
       return false;
     },
   }),
+  domTokens: Object.freeze({
+    name: 'domTokens',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const domTokensOfSide = (v, other) => {
+        if (!v) return null;
+        if (v.domTokens) return v.domTokens;
+        if (other && other.typeName === 'String') {
+          if (v.kind === V.CONCRETE && typeof v.value === 'string') {
+            return domTokensFromString(v.value);
+          }
+          if (v.kind === V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values) && v.values.length > 0) {
+            let acc = null;
+            for (let i = 0; i < v.values.length; i++) {
+              if (typeof v.values[i] !== 'string') return null;
+              const dt = domTokensFromString(v.values[i]);
+              acc = acc ? mergeDomTokens(acc, dt) : dt;
+            }
+            return acc;
+          }
+        }
+        return null;
+      };
+      return mergeDomTokens(domTokensOfSide(a, b), domTokensOfSide(b, a));
+    },
+    leq(a, b) {
+      const tb = b && b.domTokens;
+      if (!tb) return true;
+      if (a && a.kind === V.OPAQUE) return domTokensLeq(a.domTokens, tb);
+      if (b.typeName === 'String' && a && a.kind === V.CONCRETE && typeof a.value === 'string') {
+        return domTokensLeq(domTokensFromString(a.value), tb);
+      }
+      if (b.typeName === 'String' && a && a.kind === V.ONE_OF && a.typeName === 'string' && Array.isArray(a.values)) {
+        for (let i = 0; i < a.values.length; i++) {
+          if (typeof a.values[i] !== 'string' || !domTokensLeq(domTokensFromString(a.values[i]), tb)) return false;
+        }
+        return true;
+      }
+      return false;
+    },
+    attach(out, val) {
+      if (val && val.tokens) {
+        if (out.domTokens === val) return false;
+        out.domTokens = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'domTokens')) {
+        delete out.domTokens;
+        return true;
+      }
+      return false;
+    },
+  }),
   domEmpty: makeMustFlagFacet('domEmpty'),
   domExactLen: makeIdentityFacet('domExactLen', 'opaque', true),
   domMainDoc: makeMustFlagFacet('domMainDoc'),
@@ -3389,6 +3446,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
       if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
       if (b.noStringProto && !SEMANTIC_FACETS.noStringProto.leq(a, b)) return false;
       if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
+      if (b.domTokens && !SEMANTIC_FACETS.domTokens.leq(a, b)) return false;
       if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
       if (b.domExactLen && !SEMANTIC_FACETS.domExactLen.leq(a, b)) return false;
       if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;

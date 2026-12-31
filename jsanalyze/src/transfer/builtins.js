@@ -5,6 +5,8 @@
 'use strict';
 
 const D = require('../domain.js');
+const BOUNDS = require('../bounds.js');
+const { REASONS } = require('../assumptions.js');
 const SMT = require('../smt.js');
 const TDB = require('../typedb.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
@@ -76,7 +78,8 @@ function createBuiltins(deps) {
     DEFAULT_ITERATOR_METHOD, PROMISE_METHODS,
     hasOwn, resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
     propLookupForVariant, isDefinitelyNotCallable, isArrayCell, inspectArrayCell,
-    replaceHeapCell, isMapCell, isSetCell, isWeakSetCell, isGeneratorCell,
+    allocArrayFromValues, replaceHeapCell, isMapCell, isSetCell, isWeakSetCell,
+    isGeneratorCell, getSpreadTail,
   } = deps;
   const baseDeps = Object.assign(Object.create(deps), {
     decodeBase64Strict,
@@ -155,7 +158,7 @@ function createBuiltins(deps) {
     return finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell);
   }
 
-  function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m, callee) {
     if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
     let cell;
     if (m === 'push' && tv.objId !== 'builtin:Array.prototype' && effectiveArgs.length >= 1 &&
@@ -199,6 +202,17 @@ function createBuiltins(deps) {
       if (binRes !== null) return binRes;
     }
     if (tv.objId !== 'builtin:Array.prototype' && !isArrayCell(tv, cell)) {
+      if ((m === 'push' || m === 'unshift' || m === 'slice') && cell && !cell.isDomCell &&
+          (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Arguments') &&
+          callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType === 'Array' && callee.methodName === m) {
+        const gr = m === 'slice'
+          ? applyGenericArraySlice(ctx, state, instr, tv, cell, effectiveArgs, loc, weak)
+          : applyGenericArrayPushUnshift(ctx, state, tv, cell, m, effectiveArgs, loc, weak);
+        if (gr) {
+          const nextSt = gr.cellMayThrow ? D.setMayThrow(gr.state, true) : gr.state;
+          return { state: nextSt, value: gr.value, mayThrow: !!gr.cellMayThrow };
+        }
+      }
       return null;
     }
     return finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell);
@@ -335,7 +349,7 @@ function createBuiltins(deps) {
         }
         return null;
       case 1:
-        return handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        return handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m, callee);
       case 2:
         if (tvBuiltin === 'Object' || tvBuiltin === 'Reflect' ||
             (tvBuiltin === 'util' && m === 'inherits') ||
@@ -621,12 +635,16 @@ function createBuiltins(deps) {
 
   function applyGenericArrayPushUnshift(ctx, state, tv, tvCell, methodName, effectiveArgs, loc, weak) {
     const kArgs = effectiveArgs.length;
+    const stPush = getSpreadTail ? getSpreadTail(effectiveArgs) : null;
     const isPlainWritable = !tvCell.frozen && !tvCell.sealed && !tvCell.nonExtensible &&
       !tvCell.getters && !tvCell.setters && !D.cellMeta(tvCell, 'hasAccessor') &&
       !(tvCell.nonWritable && tvCell.nonWritable.size > 0);
     let exactLen = null;
+    let protoClean = false;
+    let oldLo = 0;
+    let oldHi = Infinity;
     if (isPlainWritable && (methodName === 'push' || methodName === 'unshift')) {
-      let protoClean = !tvCell.protoUnknown;
+      protoClean = !tvCell.protoUnknown;
       if (protoClean) {
         const seenP = new Set([tv.objId]);
         const pQueue = D.cellProtos(tvCell).slice();
@@ -672,10 +690,34 @@ function createBuiltins(deps) {
               ? 0
               : (n === Infinity ? 9007199254740991 : Math.min(Math.trunc(n), 9007199254740991));
           }
+          if (exactLen !== null) {
+            oldLo = exactLen;
+            oldHi = exactLen;
+          }
+        } else if (lenVal && lenVal.kind === D.V.INTERVAL) {
+          oldLo = (typeof lenVal.lo === 'number' && Number.isFinite(lenVal.lo) && lenVal.lo > 0)
+            ? Math.min(Math.trunc(lenVal.lo), 9007199254740991) : 0;
+          oldHi = (typeof lenVal.hi === 'number' && lenVal.hi >= 0)
+            ? (lenVal.hi === Infinity ? Infinity : Math.min(Math.trunc(lenVal.hi), 9007199254740991))
+            : Infinity;
+        } else if (lenVal && lenVal.kind === D.V.ONE_OF && Array.isArray(lenVal.values) && lenVal.values.length > 0) {
+          let lo = Infinity;
+          let hi = 0;
+          let allNum = true;
+          for (let vi = 0; vi < lenVal.values.length; vi++) {
+            const lv = lenVal.values[vi];
+            if (typeof lv !== 'number' || Number.isNaN(lv)) { allNum = false; break; }
+            const clamped = lv <= 0 ? 0 : Math.min(Math.trunc(lv), 9007199254740991);
+            if (clamped < lo) lo = clamped;
+            if (clamped > hi) hi = clamped;
+          }
+          if (allNum && lo <= hi) { oldLo = lo; oldHi = hi; }
         }
       }
     }
-    if (exactLen !== null && exactLen + kArgs <= 9007199254740991 &&
+    const maxExactPush = stPush ? stPush.exactMaxLen : kArgs;
+    const minExactPush = stPush ? stPush.minLen : kArgs;
+    if (exactLen !== null && maxExactPush != null && exactLen + maxExactPush <= 9007199254740991 &&
         (methodName === 'push' || (methodName === 'unshift' && exactLen === 0))) {
       const oldFields = tvCell.fields || Object.create(null);
       const isWeakWrite = !!(weak || tvCell.isSummary);
@@ -684,28 +726,33 @@ function createBuiltins(deps) {
       let nextAo = tvCell.absentOwn ? new Set(tvCell.absentOwn) : null;
       let maChanged = false;
       let aoChanged = false;
-      const writeSlot = (k, v) => {
+      const writeSlot = (k, v, maybeAbsentSlot) => {
         const hadPrev = hasOwn(oldFields, k);
         fieldsPatch[k] = (isWeakWrite && hadPrev) ? D.join(oldFields[k], v, ctx.typeDB) : v;
-        if (!isWeakWrite) {
+        if (!isWeakWrite && !maybeAbsentSlot) {
           if (nextMa && nextMa.delete(k)) maChanged = true;
           if (nextAo && nextAo.delete(k)) aoChanged = true;
-        } else if (!hadPrev) {
+        } else if (!hadPrev || maybeAbsentSlot) {
           if (!nextMa) nextMa = new Set();
           if (!nextMa.has(k)) { nextMa.add(k); maChanged = true; }
           if (nextAo && nextAo.delete(k)) aoChanged = true;
         }
       };
-      for (let i = 0; i < kArgs; i++) {
-        writeSlot(String(exactLen + i), effectiveArgs[i]);
+      for (let i = 0; i < maxExactPush && i < kArgs; i++) {
+        writeSlot(String(exactLen + i), effectiveArgs[i], i >= minExactPush);
       }
-      const retLen = D.concrete(exactLen + kArgs, 'number', loc);
-      writeSlot('length', retLen);
+      const retLen = minExactPush < maxExactPush
+        ? D.interval(exactLen + minExactPush, exactLen + maxExactPush, loc, undefined, true)
+        : D.concrete(exactLen + maxExactPush, 'number', loc);
+      writeSlot('length', retLen, false);
+      const canStampDense = !isWeakWrite && !D.cellMeta(tvCell, 'hasHoles') &&
+        (exactLen === 0 || tvCell.denseUpToLength === true);
       let extraProps = null;
-      if (maChanged || aoChanged) {
+      if (maChanged || aoChanged || (canStampDense && !tvCell.denseUpToLength)) {
         extraProps = {};
         if (maChanged) extraProps.maybeAbsentFields = nextMa && nextMa.size > 0 ? D.freezeSet(nextMa) : undefined;
         if (aoChanged) extraProps.absentOwn = nextAo && nextAo.size > 0 ? D.freezeSet(nextAo) : undefined;
+        if (canStampDense) extraProps.denseUpToLength = true;
       }
       const updatedCell = D.cellPatchMaps(tvCell, { fields: fieldsPatch }, extraProps);
       return {
@@ -714,39 +761,355 @@ function createBuiltins(deps) {
         cellMayThrow: false,
       };
     }
-    const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
+    const minK = stPush ? stPush.minLen : kArgs;
+    const maxK = stPush ? (stPush.exactMaxLen != null ? stPush.exactMaxLen : Infinity) : kArgs;
+    const retLen = D.interval(oldLo + minK, oldHi + maxK, loc, undefined, true);
     let nextStateObj = state;
     if (!tvCell.frozen) {
+      const isWeakWrite = !!(weak || tvCell.isSummary);
       const nf = Object.assign(Object.create(null), tvCell.fields);
-      if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
-        nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
+      const lenWritable = !tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'));
+      if (lenWritable) {
+        nf.length = (!isWeakWrite && isPlainWritable && protoClean)
+          ? retLen
+          : (nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen);
       }
       const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
-      if (kArgs > 0) {
-        const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
-        if (argAcc && argAcc.kind !== D.V.BOTTOM) {
-          nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
-          nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
-          delete nextMeta.computedWriteKey;
-          delete nextMeta.cwSpecialTracked;
-          delete nextMeta.cwCallableTracked;
-          delete nextMeta.cwCallableKey;
-          delete nextMeta.cwCopiedFrom;
-        }
+      let argAcc = null;
+      for (let i = 0; i < kArgs; i++) {
+        const av = effectiveArgs[i];
+        if (av && av.kind !== D.V.BOTTOM) argAcc = argAcc ? D.join(argAcc, av, ctx.typeDB) : av;
       }
-      const updatedCell = Object.freeze(Object.assign({}, tvCell, {
+      if (stPush && stPush.exactMaxLen == null && stPush.tail && stPush.tail.kind !== D.V.BOTTOM) {
+        argAcc = argAcc ? D.join(argAcc, stPush.tail, ctx.typeDB) : stPush.tail;
+      }
+      if (argAcc && argAcc.kind !== D.V.BOTTOM) {
+        // ECMA-262 §23.1.3.23 / §23.1.3.32: `push` / `unshift` only write
+        // canonical non-negative integer index properties (`0 .. length - 1`),
+        // never arbitrary string keys — keep `computedWriteKey` bounded to
+        // non-negative integers instead of setting `meta.any`.
+        const maxWritten = oldHi + maxK - 1;
+        for (const fk in nf) {
+          if (fk === 'length') continue;
+          if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+            const idx = Number(fk);
+            if ((methodName === 'unshift' || (idx >= oldLo && idx <= maxWritten)) && idx < 0xffffffff) {
+              nf[fk] = D.join(nf[fk], argAcc, ctx.typeDB);
+            }
+          }
+        }
+        const hadUnboundedCw = !!(tvCell.meta && tvCell.meta.computedWrite && !tvCell.meta.computedWriteKey);
+        nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
+        if (!hadUnboundedCw) {
+          const idxKey = D.interval(0, Infinity, loc, undefined, true);
+          nextMeta.computedWriteKey = nextMeta.computedWriteKey
+            ? D.join(nextMeta.computedWriteKey, idxKey, ctx.typeDB)
+            : idxKey;
+        }
+        delete nextMeta.cwCallableTracked;
+        delete nextMeta.cwCallableKey;
+        delete nextMeta.cwCopiedFrom;
+      }
+      const nextPatch = {
         fields: Object.freeze(nf),
         meta: Object.freeze(nextMeta),
-      }));
+      };
+      if (!isWeakWrite && lenWritable && isPlainWritable && protoClean) {
+        if (tvCell.maybeAbsentFields && tvCell.maybeAbsentFields.has('length')) {
+          const nextMa = new Set(tvCell.maybeAbsentFields);
+          nextMa.delete('length');
+          nextPatch.maybeAbsentFields = nextMa.size > 0 ? D.freezeSet(nextMa) : undefined;
+        }
+        if (tvCell.absentOwn && tvCell.absentOwn.has('length')) {
+          const nextAo = new Set(tvCell.absentOwn);
+          nextAo.delete('length');
+          nextPatch.absentOwn = nextAo.size > 0 ? D.freezeSet(nextAo) : undefined;
+        }
+        if (methodName === 'push' && !D.cellMeta(tvCell, 'hasHoles') &&
+            (exactLen === 0 || tvCell.denseUpToLength === true)) {
+          nextPatch.denseUpToLength = true;
+        }
+      }
+      const updatedCell = Object.freeze(Object.assign({}, tvCell, nextPatch));
       nextStateObj = replaceHeapCell(state, tv.objId, updatedCell, !!weak);
     }
     const cellMayThrow = !!(tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable);
     return { state: nextStateObj, value: retLen, cellMayThrow };
   }
 
+  function applyGenericArraySlice(ctx, state, instr, tv, tvCell, effectiveArgs, loc, weak) {
+    // ECMA-262 §23.1.3.26 (`Array.prototype.slice`) + §10.4.2.3 (`ArraySpeciesCreate`):
+    // `slice` is intentionally generic over array-like Objects (`Arguments`,
+    // custom array-like instances `{ 0: x, length: 1 }`). Because `IsArray(O)`
+    // is false for non-Array cells, `ArraySpeciesCreate` always allocates a
+    // plain `%Array%` without consulting `O.constructor` or `Symbol.species`.
+    if (tvCell.getters || D.cellMeta(tvCell, 'hasAccessor') || tvCell.protoUnknown) {
+      return null;
+    }
+    const isCanonIdxStr = (s) => typeof s === 'string' && /^(?:0|[1-9]\d*)$/.test(s) && Number(s) < 4294967295;
+    const keyMayMatchCanonIdx = (kVal) => {
+      if (!kVal || kVal.kind === D.V.BOTTOM) return false;
+      const kvs = D.disjunctVariants(kVal);
+      for (let ki = 0; ki < kvs.length; ki++) {
+        const kv = kvs[ki];
+        if (!kv || kv.kind === D.V.BOTTOM) continue;
+        if (kv.kind === D.V.CONCRETE) {
+          if (typeof kv.value === 'symbol') continue;
+          if (isCanonIdxStr(String(kv.value))) return true;
+          continue;
+        }
+        if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+          for (let oi = 0; oi < kv.values.length; oi++) {
+            const ov = kv.values[oi];
+            if (typeof ov === 'symbol') continue;
+            if (isCanonIdxStr(String(ov))) return true;
+          }
+          continue;
+        }
+        if (kv.kind === D.V.STR_PATTERN || (kv.kind === D.V.OPAQUE && kv.strPattern)) {
+          const pat = kv.kind === D.V.STR_PATTERN ? (kv.pattern || kv) : kv.strPattern;
+          const pfx = typeof pat.prefix === 'string' ? pat.prefix : '';
+          const sfx = typeof pat.suffix === 'string' ? pat.suffix : '';
+          if (pfx.length > 0 && !/^\d+$/.test(pfx)) continue;
+          if (sfx.length > 0 && !/^\d+$/.test(sfx)) continue;
+          return true;
+        }
+        if (kv.kind === D.V.INTERVAL) {
+          if (typeof kv.hi === 'number' && kv.hi < 0) continue;
+          return true;
+        }
+        if (kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol') continue;
+        return true;
+      }
+      return false;
+    };
+    const seenP = new Set([tv.objId]);
+    const pQueue = D.cellProtos(tvCell).slice();
+    if (!tvCell.nullProto && pQueue.length === 0) pQueue.push('builtin:Object.prototype');
+    let protoHasNumKeys = false;
+    let protoElems = null;
+    const addProtoElem = (fv) => {
+      if (!fv || fv.kind === D.V.BOTTOM) return;
+      protoHasNumKeys = true;
+      if (!protoElems) protoElems = [];
+      protoElems.push(fv);
+    };
+    for (let qi = 0; qi < pQueue.length; qi++) {
+      const pid = pQueue[qi];
+      if (pid === null || seenP.has(pid)) continue;
+      seenP.add(pid);
+      const pc = D.overlayGet(state.heap, pid);
+      if (!pc) {
+        if (typeof pid === 'string' && pid.startsWith('builtin:')) continue;
+        return null;
+      }
+      if (pc.kind === 'Proxy' || pc.protoUnknown || pc.getters || D.cellMeta(pc, 'hasAccessor')) {
+        return null;
+      }
+      const pcAny = D.cellMeta(pc, 'any');
+      if (pcAny && pcAny.kind !== D.V.BOTTOM) addProtoElem(pcAny);
+      const pcCw = D.cellMeta(pc, 'computedWrite');
+      if (pcCw && pcCw.kind !== D.V.BOTTOM) {
+        const pcCwKey = D.cellMeta(pc, 'computedWriteKey');
+        if (!pcCwKey || keyMayMatchCanonIdx(pcCwKey)) addProtoElem(pcCw);
+      }
+      const pcOs = D.cellMeta(pc, 'opaqueSource');
+      if (pcOs && pcOs.kind !== D.V.BOTTOM) addProtoElem(pcOs);
+      if (D.cellMeta(pc, 'widened') && !(pcAny && pcAny.kind !== D.V.BOTTOM) && !(pcCw && pcCw.kind !== D.V.BOTTOM)) {
+        addProtoElem(D.opaque([], null, loc));
+      }
+      if (pc.fields) {
+        for (const fk in pc.fields) {
+          if (isCanonIdxStr(fk)) {
+            addProtoElem(pc.fields[fk]);
+          }
+        }
+      }
+      const nextPs = D.cellProtos(pc);
+      if (nextPs.length > 0) {
+        for (let npi = 0; npi < nextPs.length; npi++) pQueue.push(nextPs[npi]);
+      } else if (!pc.nullProto && pid !== 'builtin:Object.prototype') {
+        pQueue.push('builtin:Object.prototype');
+      }
+    }
+    const lenVal = propLookupForVariant(ctx, state, tv, { propName: 'length' }, loc);
+    let exactLen = null;
+    let oneOfLens = null;
+    let maxLen = null;
+    let lenMayThrow = false;
+    const toLenClamp = (lv) => {
+      if (lv === undefined || lv === null || lv === false || lv === '') return 0;
+      if (lv === true) return 1;
+      if (typeof lv === 'number' || typeof lv === 'string') {
+        const n = Number(lv);
+        if (Number.isNaN(n) || n <= 0) return 0;
+        return n === Infinity ? 9007199254740991 : Math.min(Math.trunc(n), 9007199254740991);
+      }
+      return null;
+    };
+    if (lenVal && lenVal.kind === D.V.CONCRETE) {
+      const cl = toLenClamp(lenVal.value);
+      if (cl !== null) {
+        exactLen = cl;
+        maxLen = cl;
+      } else {
+        lenMayThrow = true;
+      }
+    } else if (lenVal && lenVal.kind === D.V.ONE_OF && Array.isArray(lenVal.values) && lenVal.values.length > 0) {
+      const clamped = [];
+      let allOk = true;
+      let hi = 0;
+      for (let li = 0; li < lenVal.values.length; li++) {
+        const cl = toLenClamp(lenVal.values[li]);
+        if (cl === null) { allOk = false; break; }
+        clamped.push(cl);
+        if (cl > hi) hi = cl;
+      }
+      if (allOk) {
+        oneOfLens = clamped;
+        maxLen = hi;
+      } else {
+        lenMayThrow = true;
+      }
+    } else if (lenVal && lenVal.kind === D.V.INTERVAL) {
+      if (typeof lenVal.hi === 'number' && Number.isFinite(lenVal.hi)) {
+        maxLen = lenVal.hi <= 0 ? 0 : Math.min(Math.trunc(lenVal.hi), 9007199254740991);
+      }
+    } else if (lenVal && lenVal.kind === D.V.OPAQUE) {
+      const tn = !(lenVal.typeNames && lenVal.typeNames.size > 1) ? lenVal.typeName : null;
+      if (tn !== 'Number' && tn !== 'String' && tn !== 'Boolean' && tn !== 'undefined' && tn !== 'null') {
+        lenMayThrow = true;
+      }
+    } else if (lenVal && lenVal.kind !== D.V.STR_PATTERN) {
+      lenMayThrow = true;
+    }
+
+    const sArg = effectiveArgs[0];
+    const eArg = effectiveArgs[1];
+    const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
+    const eOk = !eArg || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
+    const cellMayThrow = lenMayThrow || !sOk || !eOk;
+
+    const fields = tvCell.fields || Object.create(null);
+    const mAny = D.cellMeta(tvCell, 'any');
+    const mCw = D.cellMeta(tvCell, 'computedWrite');
+    const mOs = D.cellMeta(tvCell, 'opaqueSource');
+    const mWid = D.cellMeta(tvCell, 'widened');
+    const hasDynMeta = !!(
+      (mAny && mAny.kind !== D.V.BOTTOM) ||
+      (mCw && mCw.kind !== D.V.BOTTOM) ||
+      (mOs && mOs.kind !== D.V.BOTTOM) ||
+      mWid
+    );
+    const srcBaseM = (!weak && tv.objId && !(ctx && ctx.step && ctx.step.inLoopBlock))
+      ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+    const sliceTag = srcBaseM ? ('as_' + srcBaseM[1]) : 'as';
+
+    if (exactLen !== null && sOk && eOk && !hasDynMeta) {
+      const s = (!sArg || sArg.value === undefined) ? 0 : _arrayHelpers.normRelIndex(sArg.value, exactLen);
+      const e = (!eArg || eArg.value === undefined) ? exactLen : _arrayHelpers.normRelIndex(eArg.value, exactLen);
+      const count = Math.max(0, e - s);
+      if (count <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+        const outElems = [];
+        const outMA = new Set();
+        for (let i = s; i < e; i++) {
+          const sk = String(i);
+          if (hasOwn(fields, sk)) {
+            const isMa = !!(tvCell.maybeAbsentFields && tvCell.maybeAbsentFields.has(sk));
+            if (isMa && protoHasNumKeys) {
+              const pv = propLookupForVariant(ctx, state, tv, { propName: sk }, loc);
+              outElems.push(pv && pv.kind !== D.V.BOTTOM ? D.join(fields[sk], pv, ctx.typeDB) : fields[sk]);
+              outMA.add(String(i - s));
+            } else {
+              outElems.push(fields[sk]);
+              if (isMa) outMA.add(String(i - s));
+            }
+          } else if (protoHasNumKeys) {
+            const pv = propLookupForVariant(ctx, state, tv, { propName: sk }, loc);
+            outElems.push(pv && pv.kind !== D.V.BOTTOM ? pv : undefined);
+            outMA.add(String(i - s));
+          } else {
+            outElems.push(undefined);
+          }
+        }
+        const res = allocArrayFromValues(
+          ctx, state, instr, sliceTag, outElems, outElems.length, loc,
+          outMA.size > 0 ? { maybeAbsentFields: outMA } : undefined
+        );
+        return { state: res.state, value: res.ref, cellMayThrow };
+      }
+      BOUNDS.bounded(ctx, REASONS.LOOP_WIDENING, 'MAX_EXACT_LOOP_ITERATIONS',
+        'Array.prototype.slice on array-like object exceeded exact unroll length', loc);
+    }
+
+    if (oneOfLens && sOk && (!eArg || (eArg.kind === D.V.CONCRETE && eArg.value === undefined)) &&
+        !hasDynMeta && !protoHasNumKeys) {
+      const sRaw = (!sArg || sArg.value === undefined) ? 0 : _arrayHelpers.toIntOrZero(sArg.value);
+      if (sRaw >= 0 && maxLen <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+        let minL = Infinity;
+        for (let li = 0; li < oneOfLens.length; li++) if (oneOfLens[li] < minL) minL = oneOfLens[li];
+        const outElems = [];
+        const outMA = new Set();
+        for (let i = sRaw; i < maxLen; i++) {
+          const sk = String(i);
+          const di = i - sRaw;
+          if (hasOwn(fields, sk)) {
+            outElems.push(fields[sk]);
+            if ((tvCell.maybeAbsentFields && tvCell.maybeAbsentFields.has(sk)) || i >= minL) {
+              outMA.add(String(di));
+            }
+          } else {
+            outElems.push(undefined);
+          }
+        }
+        const outLenSet = new Set();
+        for (let li = 0; li < oneOfLens.length; li++) outLenSet.add(Math.max(0, oneOfLens[li] - sRaw));
+        const outLens = Array.from(outLenSet);
+        const lengthVal = outLens.length === 1
+          ? D.concrete(outLens[0], 'number', loc)
+          : D.oneOf(outLens, 'number', loc);
+        const res = allocArrayFromValues(
+          ctx, state, instr, sliceTag, outElems, null, loc,
+          { lengthVal, maybeAbsentFields: outMA.size > 0 ? outMA : null }
+        );
+        return { state: res.state, value: res.ref, cellMayThrow };
+      }
+    }
+
+    if (maxLen === 0) {
+      const res0 = allocArrayFromValues(ctx, state, instr, sliceTag, [], 0, loc);
+      return { state: res0.state, value: res0.ref, cellMayThrow };
+    }
+
+    const elemVals = [];
+    for (const fk in fields) {
+      if (/^(?:0|[1-9]\d*)$/.test(fk) && Number(fk) < 4294967295) {
+        const fv = fields[fk];
+        if (fv && fv.kind !== D.V.BOTTOM) elemVals.push(fv);
+      }
+    }
+    if (mAny && mAny.kind !== D.V.BOTTOM) elemVals.push(mAny);
+    if (mCw && mCw.kind !== D.V.BOTTOM) elemVals.push(mCw);
+    if (mOs && mOs.kind !== D.V.BOTTOM) elemVals.push(mOs);
+    if (mWid && !(mAny && mAny.kind !== D.V.BOTTOM) && !(mCw && mCw.kind !== D.V.BOTTOM)) {
+      elemVals.push(D.opaque([], null, loc));
+    }
+    if (protoElems) {
+      for (let pi = 0; pi < protoElems.length; pi++) elemVals.push(protoElems[pi]);
+    }
+    const sliceElem = elemVals.length > 0 ? D.joinMany(elemVals, ctx.typeDB) : null;
+    const sliceOpts = maxLen !== null
+      ? { lengthVal: D.interval(0, maxLen, loc, undefined, true) }
+      : undefined;
+    const res = allocArrayFromValues(
+      ctx, state, instr, sliceTag, sliceElem ? [sliceElem] : [], null, loc, sliceOpts
+    );
+    return { state: res.state, value: res.ref, cellMayThrow };
+  }
+
   function finishSingleVariantFallback(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke) {
     const v0 = variants[0];
-    if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
+    if ((instr.methodName === 'push' || instr.methodName === 'unshift' || instr.methodName === 'slice') &&
         v0 && v0.kind === D.V.OBJECT && v0.objId && callee && callee.kind !== D.V.BOTTOM) {
       const tvCell = D.overlayGet(state.heap, v0.objId);
       if (tvCell && !tvCell.isDomCell &&
@@ -768,11 +1131,15 @@ function createBuiltins(deps) {
           }
         }
         if (hasArrayBm && !hasOtherCallable) {
-          const gr = applyGenericArrayPushUnshift(ctx, state, v0, tvCell, instr.methodName, effectiveArgs, loc, false);
-          let nextStateObj = gr.state;
-          const mayThrow = hasNonCallable || gr.cellMayThrow;
-          if (mayThrow) nextStateObj = D.setMayThrow(nextStateObj, true);
-          return propagateBuiltinVia(ctx, { state: nextStateObj, value: gr.value, mayThrow }, thisValue, effectiveArgs, state, loc);
+          const gr = instr.methodName === 'slice'
+            ? applyGenericArraySlice(ctx, state, instr, v0, tvCell, effectiveArgs, loc, false)
+            : applyGenericArrayPushUnshift(ctx, state, v0, tvCell, instr.methodName, effectiveArgs, loc, false);
+          if (gr) {
+            let nextStateObj = gr.state;
+            const mayThrow = hasNonCallable || gr.cellMayThrow;
+            if (mayThrow) nextStateObj = D.setMayThrow(nextStateObj, true);
+            return propagateBuiltinVia(ctx, { state: nextStateObj, value: gr.value, mayThrow }, thisValue, effectiveArgs, state, loc);
+          }
         }
       }
     }
@@ -1080,11 +1447,11 @@ function createBuiltins(deps) {
               }
             }
           }
-          // ECMA-262 §23.1.3.20 / §23.1.3.32: `Array.prototype.push` and
-          // `Array.prototype.unshift` are generic and operate on any ordinary
-          // Object inheriting from `Array.prototype` (e.g. `Object.create(arr)`),
-          // writing elements by numeric index and updating `length` to a Number.
-          if (!isProxyTv && (instr.methodName === 'push' || instr.methodName === 'unshift') &&
+          // ECMA-262 §23.1.3.20 / §23.1.3.26 / §23.1.3.32: `Array.prototype.push`,
+          // `slice`, and `unshift` are generic and operate on any ordinary
+          // array-like Object (`Arguments`, custom array-like instances),
+          // reading/writing numeric indices and `length`.
+          if (!isProxyTv && (instr.methodName === 'push' || instr.methodName === 'unshift' || instr.methodName === 'slice') &&
               tv && tv.kind === D.V.OBJECT && tv.objId && tvCallee && tvCallee.kind !== D.V.BOTTOM) {
             const tvCell = D.overlayGet(tvState.heap, tv.objId);
             if (tvCell && !tvCell.isDomCell &&
@@ -1106,20 +1473,24 @@ function createBuiltins(deps) {
                 }
               }
               if (hasArrayBm && !hasOtherCallable) {
-                anyHandled = true;
-                if (hasNonCallable) {
-                  anyThrew = true;
-                  anyMayThrow = true;
-                  const te = D.opaque([], 'TypeError', loc);
-                  thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+                const gr = instr.methodName === 'slice'
+                  ? applyGenericArraySlice(ctx, tvState, instr, tv, tvCell, effectiveArgs, loc, true)
+                  : applyGenericArrayPushUnshift(ctx, tvState, tv, tvCell, instr.methodName, effectiveArgs, loc, true);
+                if (gr) {
+                  anyHandled = true;
+                  if (hasNonCallable) {
+                    anyThrew = true;
+                    anyMayThrow = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+                  }
+                  if (gr.cellMayThrow) anyMayThrow = true;
+                  survivingThis.push(tv);
+                  joinVariantState(gr.state);
+                  allThrew = false;
+                  outVal = outVal ? D.join(outVal, gr.value, ctx.typeDB) : gr.value;
+                  continue;
                 }
-                const gr = applyGenericArrayPushUnshift(ctx, tvState, tv, tvCell, instr.methodName, effectiveArgs, loc, true);
-                if (gr.cellMayThrow) anyMayThrow = true;
-                survivingThis.push(tv);
-                joinVariantState(gr.state);
-                allThrew = false;
-                outVal = outVal ? D.join(outVal, gr.value, ctx.typeDB) : gr.value;
-                continue;
               }
             }
           }

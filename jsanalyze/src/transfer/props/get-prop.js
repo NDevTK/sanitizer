@@ -774,7 +774,20 @@ function createGetProp(deps, hooks) {
     return outState;
   }
 
+  const DENSE_OPAQUE_INDEXED_TYPES = new Set([
+    'NodeList', 'HTMLCollection', 'NamedNodeMap', 'FileList', 'DOMTokenList', 'StyleSheetList',
+    'TypedArray', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+    'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+    'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+  ]);
+
   function attachLengthDenseRel(state, outState, obj, instr, result, ctx, loc) {
+    if (obj && obj.kind === D.V.OPAQUE && obj.typeName && !(obj.typeNames && obj.typeNames.size > 1) &&
+        DENSE_OPAQUE_INDEXED_TYPES.has(obj.typeName) && instr && instr.object != null &&
+        result && result.kind !== D.V.BOTTOM && D.isNonNegativeIntVal(result) &&
+        !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      return D.setDenseLenReg(outState, instr.dest, 'oreg:' + instr.object, 0);
+    }
     if (obj && obj.kind === D.V.OBJECT && obj.objId && state.heap &&
         result && result.kind !== D.V.BOTTOM) {
       const cell = D.overlayGetRaw(state.heap, obj.objId);
@@ -1517,12 +1530,15 @@ function createGetProp(deps, hooks) {
       return D.concrete(undefined, undefined, loc);
     }
     if (obj.kind === D.V.KEY_LIST) {
+      const dt = obj.dynTailKeys;
+      const dtLen = dt ? dt.length : 0;
       if (instr.propName === 'length') {
-        return D.concrete(obj.keys.length, 'number', loc);
+        return D.concrete(obj.keys.length + dtLen, 'number', loc);
       }
       const idx = Number(instr.propName);
-      if (Number.isInteger(idx) && idx >= 0 && idx < obj.keys.length && String(idx) === instr.propName) {
-        return D.concrete(obj.keys[idx], 'string', loc);
+      if (Number.isInteger(idx) && idx >= 0 && String(idx) === instr.propName) {
+        if (idx < obj.keys.length) return D.concrete(obj.keys[idx], 'string', loc);
+        if (idx < obj.keys.length + dtLen) return dt[idx - obj.keys.length];
       }
       return D.concrete(undefined, undefined, loc);
     }
@@ -2252,7 +2268,7 @@ function createGetProp(deps, hooks) {
           const lenV = cell.fields ? cell.fields.length : null;
           const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
           const isWidened = !!D.cellMeta(cell, 'widened');
-          if (cell.fields && (!exactLen || isWidened)) {
+          if (!skipAnyForProto && cell.fields && (!exactLen || isWidened)) {
             let any = (!skipOwnNumericSummary || isWidened) ? (anyVal || null) : null;
             if (!skipOwnNumericSummary || isWidened) {
               for (const k in cell.fields) {

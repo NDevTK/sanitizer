@@ -1176,6 +1176,45 @@ function createArrayMethods(deps, helpers) {
             }));
           }
         }
+        // HTML Infra §4.5 / ECMA-262 §23.1.3.15: joining elements whose
+        // ASCII-whitespace token sets are all bounded using a non-empty pure
+        // ASCII-whitespace separator (e.g. `arr.join(" ")`) cannot create new
+        // tokens, so the result's token set is bounded by the union of element
+        // token sets (`null`/`undefined`/holes stringify to `""`).
+        if (sepConcInfo && /^[ \t\n\f\r]+$/.test(sepConcInfo.str)) {
+          const widenedNoAny = !!(D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any'));
+          const mayHaveHoles = !!(D.cellMeta(cell, 'hasHoles') ||
+            (info.exactLen !== null && info.numKeys.length < info.exactLen) ||
+            (info.exactLen === null && !D.cellMeta(cell, 'any')));
+          const arrayProtoTampered = !!(ctx.tamper && ctx.tamper.protoNames && ctx.tamper.protoNames.has('Array'));
+          if (!widenedNoAny && !(mayHaveHoles && arrayProtoTampered)) {
+            let joinedDt = D.EMPTY_DOM_TOKENS;
+            let allBounded = true;
+            if (info.exactLen !== null) {
+              for (let i = 0; i < info.exactLen; i++) {
+                const ev = info.fields[String(i)];
+                if (ev === undefined) continue;
+                const dt = D.domTokensFromValue(ev, true);
+                if (!dt) { allBounded = false; break; }
+                joinedDt = D.mergeDomTokens(joinedDt, dt);
+              }
+            } else {
+              for (let i = 0; i < info.elemVals.length; i++) {
+                const dt = D.domTokensFromValue(info.elemVals[i], true);
+                if (!dt) { allBounded = false; break; }
+                joinedDt = D.mergeDomTokens(joinedDt, dt);
+              }
+              if (allBounded && widenedCoerced) {
+                const dt = D.domTokensFromValue(widenedCoerced, true);
+                if (!dt) allBounded = false;
+                else joinedDt = D.mergeDomTokens(joinedDt, dt);
+              }
+            }
+            if (allBounded && joinedDt) {
+              out = Object.freeze(Object.assign({}, out, { domTokens: joinedDt }));
+            }
+          }
+        }
         if (finalSan) out = D.withSanitizedFor(out, finalSan);
         return { state, value: out };
         })();

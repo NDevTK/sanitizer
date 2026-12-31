@@ -1215,25 +1215,42 @@ function createGetIndex(deps, hooks) {
           const idx = Number(key.value);
           if (Number.isInteger(idx) && idx >= 0) {
             const ks = [];
+            const dynParts = [];
             for (let vi = 0; vi < obj.variants.length; vi++) {
-              const kl = obj.variants[vi].keys;
-              if (idx < kl.length && ks.indexOf(kl[idx]) < 0) ks.push(kl[idx]);
+              const kv = obj.variants[vi];
+              const kl = kv.keys;
+              if (idx < kl.length) {
+                if (ks.indexOf(kl[idx]) < 0) ks.push(kl[idx]);
+              } else if (kv.dynTailKeys && idx < kl.length + kv.dynTailKeys.length) {
+                dynParts.push(kv.dynTailKeys[idx - kl.length]);
+              }
             }
-            if (ks.length === 1) return D.setReg(state, instr.dest, D.concrete(ks[0], 'string', loc));
-            if (ks.length > 1) return D.setReg(state, instr.dest, D.oneOf(ks, 'string', loc));
-            return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+            const parts = [];
+            if (ks.length === 1) parts.push(D.concrete(ks[0], 'string', loc));
+            else if (ks.length > 1) parts.push(D.oneOf(ks, 'string', loc));
+            for (let di = 0; di < dynParts.length; di++) parts.push(dynParts[di]);
+            if (parts.length === 0) return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+            return D.setReg(state, instr.dest, parts.length === 1 ? parts[0] : D.joinMany(parts, ctx.typeDB));
           }
         }
         const allKs = [];
+        const allDyn = [];
         for (let vi = 0; vi < obj.variants.length; vi++) {
-          const kl = obj.variants[vi].keys;
+          const kv = obj.variants[vi];
+          const kl = kv.keys;
           for (let ki = 0; ki < kl.length; ki++) {
             if (allKs.indexOf(kl[ki]) < 0) allKs.push(kl[ki]);
           }
+          if (kv.dynTailKeys) {
+            for (let di = 0; di < kv.dynTailKeys.length; di++) allDyn.push(kv.dynTailKeys[di]);
+          }
         }
-        if (allKs.length === 0) return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
-        if (allKs.length === 1) return D.setReg(state, instr.dest, D.concrete(allKs[0], 'string', loc));
-        return D.setReg(state, instr.dest, D.oneOf(allKs, 'string', loc));
+        const parts = [];
+        if (allKs.length === 1) parts.push(D.concrete(allKs[0], 'string', loc));
+        else if (allKs.length > 1) parts.push(D.oneOf(allKs, 'string', loc));
+        for (let di = 0; di < allDyn.length; di++) parts.push(allDyn[di]);
+        if (parts.length === 0) return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+        return D.setReg(state, instr.dest, parts.length === 1 ? parts[0] : D.joinMany(parts, ctx.typeDB));
       }
       const nonNullish = obj.variants.filter(v => !isDefinitelyNullishVariant(v));
       const iterVariants = nonNullish.length > 0 ? nonNullish : obj.variants;
@@ -1949,20 +1966,24 @@ function createGetIndex(deps, hooks) {
     // First-class immutable for-in key list (`CAST('forInKeys', obj)`).
     if (obj && obj.kind === D.V.KEY_LIST) {
       const kl = obj.keys;
+      const dt = obj.dynTailKeys;
+      const dtLen = dt ? dt.length : 0;
       if (key && key.kind === D.V.CONCRETE) {
         const idx = Number(key.value);
-        if (Number.isInteger(idx) && idx >= 0 && idx < kl.length) {
-          return D.setReg(state, instr.dest, D.concrete(kl[idx], 'string', loc));
+        if (Number.isInteger(idx) && idx >= 0) {
+          if (idx < kl.length) return D.setReg(state, instr.dest, D.concrete(kl[idx], 'string', loc));
+          if (idx < kl.length + dtLen) return D.setReg(state, instr.dest, dt[idx - kl.length]);
         }
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
-      if (kl.length === 0) {
-        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      const parts = [];
+      if (kl.length === 1) parts.push(D.concrete(kl[0], 'string', loc));
+      else if (kl.length > 1) parts.push(D.oneOf(kl, 'string', loc));
+      if (dtLen > 0) {
+        for (let di = 0; di < dtLen; di++) parts.push(dt[di]);
       }
-      if (kl.length === 1) {
-        return D.setReg(state, instr.dest, D.concrete(kl[0], 'string', loc));
-      }
-      return D.setReg(state, instr.dest, D.oneOf(kl, 'string', loc));
+      if (parts.length === 0) return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      return D.setReg(state, instr.dest, parts.length === 1 ? parts[0] : D.joinMany(parts, ctx.typeDB));
     }
 
     // Proxy computed index access (`proxy[k]`): invoke `handler.get` trap if

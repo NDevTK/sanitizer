@@ -42,6 +42,7 @@ const {
   valueMayBeCallable,
 } = require('./json-closure.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
+const { liveDomCollectionInfo } = require('../detached-dom.js');
 
 // WHATWG DOM §4.9: members defined exclusively on `Element` / `HTMLElement`
 // and absent from non-Element `Node` interfaces (`Document`, `DocumentFragment`,
@@ -332,6 +333,100 @@ const ALL_HTML_ELEMENT_IDL_MEMBERS = new Set([
   'reversed', 'start', 'compact', 'color', 'noShade', 'clear', 'link', 'vLink', 'aLink',
   'background', 'version', 'face', 'behavior', 'direction', 'loop', 'scrollAmount',
   'scrollDelay', 'trueSpeed', 'stop', 'xlink:href',
+]);
+
+// Union of HTML + SVG2 + MathML Core `Element` WebIDL surfaces so generic
+// `O:Element` non-IDL property reads (e.g. IE-only `uniqueID`) resolve per
+// HTML §4.10.3 (`HTMLFormElement` named properties or `undefined`) rather than
+// untyped `O:?` (which could spuriously include Symbols).
+// WHATWG HTML Living Standard §4: Element subtype-exclusive IDL members that
+// exist ONLY on the listed tag(s) (never on Element/HTMLElement or any other
+// HTML/SVG/MathML interface).
+const SUBTYPE_ONLY_ELEMENT_IDL_TAGS = Object.freeze({
+  show: Object.freeze(['dialog']),
+  showModal: Object.freeze(['dialog']),
+  close: Object.freeze(['dialog']),
+  requestClose: Object.freeze(['dialog']),
+  closedBy: Object.freeze(['dialog']),
+  returnValue: Object.freeze(['dialog']),
+  submit: Object.freeze(['form']),
+  requestSubmit: Object.freeze(['form']),
+  reset: Object.freeze(['form']),
+  play: Object.freeze(['audio', 'video']),
+  pause: Object.freeze(['audio', 'video']),
+  fastSeek: Object.freeze(['audio', 'video']),
+  canPlayType: Object.freeze(['audio', 'video']),
+  stepUp: Object.freeze(['input']),
+  stepDown: Object.freeze(['input']),
+  select: Object.freeze(['input', 'textarea']),
+});
+
+const ALL_ELEMENT_IDL_MEMBERS = new Set([
+  ...ALL_HTML_ELEMENT_IDL_MEMBERS,
+  // SVGElement / SVGGraphicsElement / SVGGeometryElement / SVGSVGElement /
+  // SVGAnimationElement / SVGFilterPrimitiveStandardAttributes / SVG* subtypes
+  'ownerSVGElement', 'viewportElement', 'viewBox', 'preserveAspectRatio',
+  'r', 'rx', 'ry', 'cx', 'cy', 'x1', 'y1', 'x2', 'y2', 'd', 'points',
+  'animatedPoints', 'transform', 'pathLength', 'getBBox', 'getCTM',
+  'getScreenCTM', 'getTotalLength', 'getPointAtLength', 'isPointInFill',
+  'isPointInStroke', 'gradientUnits', 'gradientTransform', 'spreadMethod',
+  'patternUnits', 'patternContentUnits', 'patternTransform', 'clipPathUnits',
+  'maskUnits', 'maskContentUnits', 'filterUnits', 'primitiveUnits',
+  'stdDeviationX', 'stdDeviationY', 'setStdDeviation', 'in1', 'in2', 'result',
+  'mode', 'values', 'tableValues', 'slope', 'intercept', 'amplitude',
+  'exponent', 'offset', 'k1', 'k2', 'k3', 'k4', 'operator', 'radius',
+  'radiusX', 'radiusY', 'scale', 'xChannelSelector', 'yChannelSelector',
+  'surfaceScale', 'specularConstant', 'specularExponent', 'diffuseConstant',
+  'kernelMatrix', 'orderX', 'orderY', 'divisor', 'bias', 'targetX', 'targetY',
+  'edgeMode', 'kernelUnitLengthX', 'kernelUnitLengthY', 'preserveAlpha',
+  'baseFrequencyX', 'baseFrequencyY', 'numOctaves', 'seed', 'stitchTiles',
+  'azimuth', 'elevation', 'pointsAtX', 'pointsAtY', 'pointsAtZ',
+  'limitingConeAngle', 'z', 'dx', 'dy', 'rotate', 'textLength', 'lengthAdjust',
+  'startOffset', 'spacing', 'xlinkHref', 'requiredExtensions', 'systemLanguage',
+  'correspondingElement', 'correspondingUseElement', 'instanceRoot',
+  'animatedInstanceRoot', 'orientType', 'orientAngle', 'markerUnits',
+  'markerWidth', 'markerHeight', 'refX', 'refY', 'setOrientToAuto',
+  'setOrientToAngle', 'viewTarget', 'zoomAndPan', 'currentScale',
+  'currentTranslate', 'useCurrentView', 'currentView',
+  'pixelUnitToMillimeterX', 'pixelUnitToMillimeterY',
+  'screenPixelToMillimeterX', 'screenPixelToMillimeterY',
+  'suspendRedraw', 'unsuspendRedraw', 'unsuspendRedrawAll', 'forceRedraw',
+  'pauseAnimations', 'unpauseAnimations', 'animationsPaused', 'getCurrentTime',
+  'setCurrentTime', 'getIntersectionList', 'getEnclosureList',
+  'checkIntersection', 'checkEnclosure', 'deselectAll', 'createSVGNumber',
+  'createSVGLength', 'createSVGAngle', 'createSVGPoint', 'createSVGMatrix',
+  'createSVGRect', 'createSVGTransform', 'createSVGTransformFromMatrix',
+  'getElementById', 'getNumberOfChars', 'getComputedTextLength',
+  'getSubStringLength', 'getStartPositionOfChar', 'getEndPositionOfChar',
+  'getExtentOfChar', 'getRotationOfChar', 'getCharNumAtPosition',
+  'selectSubString', 'beginElement', 'beginElementAt', 'endElement',
+  'endElementAt', 'getStartTime', 'getSimpleDuration', 'targetElement',
+  'nearestViewportElement', 'farthestViewportElement', 'getTransformToElement',
+  'fx', 'fy', 'fr',
+]);
+
+// Union of all `Node` subclass WebIDL surfaces (`Element`, `Document`,
+// `ShadowRoot`, `DocumentFragment`, `CharacterData`, `DocumentType`,
+// `ProcessingInstruction`, `Attr`). Used to resolve closed-world non-IDL
+// property reads on generic `O:Node` (such as IE-only `uniqueID`) per HTML
+// §4.10.3 / §3.1.3 instead of falling back to untyped `O:?`.
+const ALL_NODE_IDL_MEMBERS = new Set([
+  ...ALL_ELEMENT_IDL_MEMBERS,
+  ...KNOWN_DOCUMENT_IDL_MEMBERS,
+  ...KNOWN_SHADOWROOT_IDL_MEMBERS,
+  ...KNOWN_CHARDATA_IDL_MEMBERS,
+  'publicId', 'systemId', 'specified', 'ownerElement',
+]);
+
+// Members belonging exclusively to `Node` / `Element` or `Function.prototype`
+// that are guaranteed absent from the WebIDL `Window` interface. On `Window`,
+// they can only resolve via own/global writes, prototype mutations, or HTML
+// §7.2.2 named properties (`Window | HTMLElement | HTMLCollection | undefined`).
+const KNOWN_NON_WINDOW_IDL_MEMBERS = new Set([
+  ...ELEMENT_ONLY_DOM_MEMBERS,
+  'nodeType', 'nodeName', 'parentNode', 'parentElement', 'childNodes',
+  'firstChild', 'lastChild', 'previousSibling', 'nextSibling', 'ownerDocument',
+  'textContent', 'apply', 'call', 'bind',
 ]);
 
 // WHATWG HTML Living Standard §8.1.7.2 (`GlobalEventHandlers`), §8.1.7.3
@@ -775,10 +870,16 @@ function createGetPropOpaque(deps, hooks) {
       if (isLiveEmptyDomCollection(state, obj)) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
-      } else if (typeof obj.domExactLen === 'number') {
-        if (instr.propName === 'length') return D.concrete(obj.domExactLen, 'number', loc);
-        if (/^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) >= obj.domExactLen) {
-          return D.concrete(undefined, undefined, loc);
+      } else {
+        const liveColP = liveDomCollectionInfo(state, obj, db);
+        const effExactLenP = typeof obj.domExactLen === 'number'
+          ? obj.domExactLen
+          : (liveColP ? liveColP.length : null);
+        if (typeof effExactLenP === 'number') {
+          if (instr.propName === 'length') return D.concrete(effExactLenP, 'number', loc);
+          if (/^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) >= effExactLenP) {
+            return D.concrete(undefined, undefined, loc);
+          }
         }
       }
       // WHATWG DOM §4.9: static HTML attributes for unique-id and currentScript
@@ -894,6 +995,18 @@ function createGetPropOpaque(deps, hooks) {
           if (obj.typeName === 'Text' || obj.domSelfTag === '#text') return D.concrete(3, 'number', loc);
           if (obj.typeName === 'Comment' || obj.domSelfTag === '#comment') return D.concrete(8, 'number', loc);
           if (obj.typeName === 'Attr') return D.concrete(2, 'number', loc);
+          if (obj.typeName === 'CDATASection') return D.concrete(4, 'number', loc);
+          if (obj.typeName === 'ProcessingInstruction') return D.concrete(7, 'number', loc);
+          if (obj.typeName === 'DocumentType') return D.concrete(10, 'number', loc);
+          if (obj.typeName === 'CharacterData') return D.oneOf([3, 4, 7, 8], 'number', loc);
+          if ((!obj.typeNames || obj.typeNames.size <= 1) &&
+              (obj.typeName === 'Node' || D.typeChainIncludes(db, obj.typeName, 'Node'))) {
+            let ntVal = D.interval(1, 12, loc, obj.labels, true);
+            if (obj.assumptionIds && obj.assumptionIds.length > 0) {
+              ntVal = D.withAssumptionIds(ntVal, obj.assumptionIds);
+            }
+            return ntVal;
+          }
         } else if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') {
           if (instr.propName === 'nodeName') return D.concrete('#document-fragment', 'string', loc);
           return D.concrete(undefined, undefined, loc);
@@ -942,6 +1055,65 @@ function createGetPropOpaque(deps, hooks) {
               D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
               { domHtml: obj.domHtml }));
           }
+          // WHATWG DOM §4.9: in a closed-world HTML document without foreign
+          // SVG/MathML tags, every HTML Element's `nodeName`/`tagName` (uppercase)
+          // and `localName` (lowercase) belongs to the finite set of tags present
+          // in the static HTML plus any dynamically created/inserted tags.
+          if (ctx && ctx.closedWorld !== false && state && state.heap) {
+            const domIdx = ctx.htmlDomIndex;
+            if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
+                !domIdx.hasForeignTags && domIdx.allTagsLower) {
+              const dc = obj.domCell;
+              const isExtCell = typeof dc === 'string' && (
+                dc.startsWith('cel:ext:') || dc.startsWith('celchild:cel:ext:') ||
+                dc.startsWith('celdoc:') || dc.startsWith('celchild:celdoc:')
+              );
+              const isExplicitLiveCell = typeof dc === 'string' && !isExtCell && (
+                dc === 'dom:Document.documentElement' ||
+                dc === 'dom:Document.head' ||
+                dc === 'dom:Document.body' ||
+                dc.startsWith('dom:getElementById(') ||
+                dc.startsWith('dom:querySelector(') ||
+                dc.startsWith('dom:script(') ||
+                dc.startsWith('dom:customElement(')
+              );
+              const isMainDocEl = !isExtCell && (isExplicitLiveCell || obj.domMainDoc === true);
+              if (isMainDocEl) {
+                const tagStar = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:*');
+                const extAdC = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted');
+                const celAdC = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'celAdoptedMain');
+                const anyTagStar = isExplicitLiveCell ? null : D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:*');
+                const ok = !(tagStar && tagStar.fields && tagStar.fields['tag:*']) &&
+                  !(extAdC && extAdC.fields && extAdC.fields.extDocAdopted) &&
+                  !(celAdC && celAdC.fields && celAdC.fields.celAdoptedMain) &&
+                  !(anyTagStar && anyTagStar.fields && anyTagStar.fields['anyTag:*']);
+                if (ok) {
+                  const tagSet = new Set(domIdx.allTagsLower);
+                  const dCell = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+                  if (dCell && dCell.fields) {
+                    const dKeys = Object.keys(dCell.fields);
+                    for (let di = 0; di < dKeys.length; di++) {
+                      const dk = dKeys[di];
+                      if (dk.startsWith('tag:') && dk !== 'tag:*') {
+                        tagSet.add(dk.slice(4));
+                      } else if (!isExplicitLiveCell && dk.startsWith('anyTag:') && dk !== 'anyTag:*') {
+                        tagSet.add(dk.slice(7));
+                      }
+                    }
+                  }
+                  if (tagSet.size > 0) {
+                    const mapped = [];
+                    for (const t of tagSet) {
+                      mapped.push(instr.propName === 'localName' ? t : t.toUpperCase());
+                    }
+                    return mapped.length === 1
+                      ? D.concrete(mapped[0], 'string', loc, obj.labels)
+                      : D.oneOf(mapped, 'string', loc, obj.labels);
+                  }
+                }
+              }
+            }
+          }
         } else if (isDocument) {
           if (instr.propName === 'nodeName') return D.concrete('#document', 'string', loc);
           if (instr.propName === 'tagName' || instr.propName === 'localName') return D.concrete(undefined, undefined, loc);
@@ -949,6 +1121,50 @@ function createGetPropOpaque(deps, hooks) {
           return Object.freeze(Object.assign({},
             D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
             { domHtml: obj.domHtml }));
+        } else if (instr.propName === 'nodeName' && obj.typeName === 'Node' &&
+            obj.domMainDoc === true && ctx && ctx.closedWorld !== false && state && state.heap) {
+          // WHATWG DOM §4.4: every Node in a closed-world HTML document without
+          // foreign SVG/MathML tags or dynamic ProcessingInstruction/DocumentType
+          // creation has `nodeName` in `{ uppercase HTML tags } ∪ {#text, #comment,
+          // #document, #document-fragment} ∪ { static doctype names }`.
+          const domIdxN = ctx.htmlDomIndex;
+          if (domIdxN && domIdxN.isHtmlDocument && !domIdxN.hasUnloadedExternalScripts &&
+              !domIdxN.hasForeignTags && domIdxN.allTagsLower) {
+            const dcN = obj.domCell;
+            const isExtN = typeof dcN === 'string' && (
+              dcN.startsWith('cel:ext:') || dcN.startsWith('celchild:cel:ext:') ||
+              dcN.startsWith('celdoc:') || dcN.startsWith('celchild:celdoc:')
+            );
+            if (!isExtN) {
+              const tagStarN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:*');
+              const anyTagStarN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:*');
+              const extAdN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted');
+              const celAdN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'celAdoptedMain');
+              if (!(tagStarN && tagStarN.fields && tagStarN.fields['tag:*']) &&
+                  !(anyTagStarN && anyTagStarN.fields && anyTagStarN.fields['anyTag:*']) &&
+                  !(extAdN && extAdN.fields && extAdN.fields.extDocAdopted) &&
+                  !(celAdN && celAdN.fields && celAdN.fields.celAdoptedMain)) {
+                const nameSet = new Set(['#text', '#comment', '#document', '#document-fragment']);
+                for (const t of domIdxN.allTagsLower) nameSet.add(t.toUpperCase());
+                if (domIdxN.doctypeNames) {
+                  for (const dn of domIdxN.doctypeNames) nameSet.add(dn);
+                }
+                const dCellN = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+                if (dCellN && dCellN.fields) {
+                  const dKeysN = Object.keys(dCellN.fields);
+                  for (let di = 0; di < dKeysN.length; di++) {
+                    const dk = dKeysN[di];
+                    if (dk.startsWith('tag:') && dk !== 'tag:*') {
+                      nameSet.add(dk.slice(4).toUpperCase());
+                    } else if (dk.startsWith('anyTag:') && dk !== 'anyTag:*') {
+                      nameSet.add(dk.slice(7).toUpperCase());
+                    }
+                  }
+                }
+                return D.oneOf(Array.from(nameSet), 'string', loc, obj.labels);
+              }
+            }
+          }
         }
       }
       // WHATWG DOM §4.5: a Document is always the root of its node tree and
@@ -1294,7 +1510,10 @@ function createGetPropOpaque(deps, hooks) {
               }
               const tc = D.overlayGetStruct(state.heap, obj.domCell);
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
-                detachedChildCell = 'celchild:' + obj.domCell;
+                const liveColSuffix = (instr.propName === 'childNodes' || instr.propName === 'children') &&
+                    isTrackedDomSubtreeCell(obj.domCell)
+                  ? ('.' + instr.propName) : '';
+                detachedChildCell = 'celchild:' + obj.domCell + liveColSuffix;
               }
             } else if (obj.domCell.startsWith('celchild:')) {
               if (isDownwardChildProp) subDh = readTrackedDomSubtreeHtml(state, obj);
@@ -1491,6 +1710,13 @@ function createGetPropOpaque(deps, hooks) {
       // DataView, Symbol, URL, parseInt) is an own property of the realm's
       // global object (`window` / `globalThis` / `self` / Node `global`).
       if ((obj.typeName === 'Window' || obj.typeName === 'NodeGlobal') && typeof instr.propName === 'string') {
+        // ECMA-262 §19.1.1–§19.1.4: `Infinity`, `NaN`, and `undefined` are
+        // non-writable, non-configurable own value properties of the global object.
+        if (!(obj.labels && obj.labels.size > 0)) {
+          if (instr.propName === 'undefined') return D.concrete(undefined, undefined, loc);
+          if (instr.propName === 'NaN') return D.concrete(NaN, 'number', loc);
+          if (instr.propName === 'Infinity') return D.concrete(Infinity, 'number', loc);
+        }
         const rootType = dbRoot(db, instr.propName);
         if (rootType && dbType(db, rootType)) {
           if (rootType === 'Window' || rootType === 'NodeGlobal') {
@@ -1666,6 +1892,22 @@ function createGetPropOpaque(deps, hooks) {
             return D.concrete(undefined, undefined, loc);
           }
         }
+        // WHATWG DOM §2.2: `Event` and its subtypes (`UIEvent`, `MouseEvent`,
+        // `KeyboardEvent`, `FocusEvent`, ...) do not implement `Node`, `Element`,
+        // or `Document` interfaces — reading DOM tree/node members returns
+        // `undefined` unless written as own expando or on the prototype.
+        if (!ownCellUnknown &&
+            (obj.typeName === 'Event' || (obj.typeName && D.typeChainIncludes(db, obj.typeName, 'Event'))) &&
+            !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched) &&
+            (isNonElMember ||
+             instr.propName === 'nodeType' || instr.propName === 'nodeName' ||
+             instr.propName === 'ownerDocument' || instr.propName === 'documentElement' ||
+             instr.propName === 'parentNode' || instr.propName === 'parentElement' ||
+             instr.propName === 'childNodes' || instr.propName === 'firstChild' ||
+             instr.propName === 'lastChild' || instr.propName === 'previousSibling' ||
+             instr.propName === 'nextSibling' || instr.propName === 'textContent')) {
+          if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
+        }
         // WHATWG HTML Living Standard §4.10.3 (`HTMLFormElement`) & §4.10.7
         // (`HTMLSelectElement`): on any `HTMLElement` (or subtype not already
         // closed above), canonical numeric indexing can only resolve via
@@ -1683,14 +1925,71 @@ function createGetPropOpaque(deps, hooks) {
            obj.domHtml && obj.domHtml.tags &&
            !obj.domHtml.tags.has('svg') && !obj.domHtml.tags.has('math'))
         );
+        const isGenericElem = !isHtmlDomNodeOrElem && obj.typeName === 'Element';
+        const isGenericNode = !isHtmlDomNodeOrElem && obj.typeName === 'Node';
+        const isGenericDoc = !isHtmlDomNodeOrElem &&
+          (obj.typeName === 'Document' ||
+           (obj.typeName && D.typeChainIncludes(db, obj.typeName, 'Document')));
         if (!ownCellUnknown && !htmlSubtypeMembers && isClosedNonVendorProp &&
             !(obj.labels && obj.labels.size > 0) &&
             !(typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:customElement(')) &&
-            isHtmlDomNodeOrElem &&
-            !((obj.typeName === 'HTMLElement' || obj.typeName === 'Element' || obj.typeName === 'Node') &&
+            (isHtmlDomNodeOrElem || isGenericElem || isGenericNode || isGenericDoc) &&
+            !((obj.typeName === 'HTMLElement' || obj.typeName === 'Element' ||
+               obj.typeName === 'Node' || isGenericDoc) &&
               ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
           const isCanonIdx = /^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) < 4294967295;
-          const isNonIdlHtmlProp = !/^\d+$/.test(instr.propName) && !ALL_HTML_ELEMENT_IDL_MEMBERS.has(instr.propName);
+          const elemIdlSet = isHtmlDomNodeOrElem
+            ? ALL_HTML_ELEMENT_IDL_MEMBERS
+            : ((isGenericNode || isGenericDoc) ? ALL_NODE_IDL_MEMBERS : ALL_ELEMENT_IDL_MEMBERS);
+          let isNonIdlHtmlProp = !/^\d+$/.test(instr.propName) && !elemIdlSet.has(instr.propName);
+          const dcH = obj.domCell;
+          const isExtH = typeof dcH === 'string' && (
+            dcH.startsWith('cel:ext:') || dcH.startsWith('celchild:cel:ext:') ||
+            dcH.startsWith('celdoc:') || dcH.startsWith('celchild:celdoc:')
+          );
+          let closedTagsReady = false;
+          let closedHasTag = null;
+          if (!isExtH && (obj.domMainDoc === true || dcH === 'dom:global:document') &&
+              domIdxClosed && domIdxClosed.isHtmlDocument &&
+              domIdxClosed.allTagsLower && state && state.heap) {
+            const isExplicitDocH = dcH === 'dom:global:document';
+            const tagS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:*');
+            const anyTagS = !isExplicitDocH ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:*') : null;
+            const extS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted');
+            const celS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'celAdoptedMain');
+            if (!(tagS && tagS.fields && tagS.fields['tag:*']) &&
+                !(anyTagS && anyTagS.fields && anyTagS.fields['anyTag:*']) &&
+                !(extS && extS.fields && extS.fields.extDocAdopted) &&
+                !(celS && celS.fields && celS.fields.celAdoptedMain)) {
+              closedTagsReady = true;
+              closedHasTag = (tn) => {
+                if (domIdxClosed.allTagsLower.has(tn)) return true;
+                const tf = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:' + tn);
+                if (tf && tf.fields && tf.fields['tag:' + tn]) return true;
+                if (isExplicitDocH) return false;
+                const atf = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:' + tn);
+                return !!(atf && atf.fields && atf.fields['anyTag:' + tn]);
+              };
+            }
+          }
+          // WHATWG HTML Living Standard §4: subtype-exclusive element IDL
+          // members exist only on their defining tag(s). When the receiver
+          // is an Element/HTMLElement whose closed-world tag set excludes all
+          // defining tags (e.g., `el.show` when no `<dialog>` exists), the
+          // member is absent just like any other non-IDL property.
+          if (!isCanonIdx && !isNonIdlHtmlProp && (isHtmlDomNodeOrElem || isGenericElem) &&
+              hasOwn(SUBTYPE_ONLY_ELEMENT_IDL_TAGS, instr.propName)) {
+            const reqTags = SUBTYPE_ONLY_ELEMENT_IDL_TAGS[instr.propName];
+            let mayHaveSubtype = true;
+            if (typeof obj.domSelfTag === 'string') {
+              mayHaveSubtype = reqTags.includes(obj.domSelfTag);
+            } else if (obj.domHtml && obj.domHtml.tags) {
+              mayHaveSubtype = reqTags.some(t => obj.domHtml.tags.has(t));
+            } else if (closedTagsReady) {
+              mayHaveSubtype = reqTags.some(t => closedHasTag(t));
+            }
+            if (!mayHaveSubtype) isNonIdlHtmlProp = true;
+          }
           if (isCanonIdx || isNonIdlHtmlProp) {
             const hasCustomElDef = !!(ctx && ctx.events && Array.isArray(ctx.events.registeredCallbacks) &&
               ctx.events.registeredCallbacks.some(cb =>
@@ -1700,6 +1999,12 @@ function createGetPropOpaque(deps, hooks) {
             if (!hasCustomElDef && !hasUntrackedDomWrite()) {
               let mayBeForm = false;
               let mayBeSelect = false;
+              let mayBeDoc = !!(isGenericDoc || (isGenericNode && typeof obj.domSelfTag !== 'string' && !(obj.domHtml && obj.domHtml.tags)));
+              if (mayBeDoc && closedTagsReady &&
+                  !closedHasTag('embed') && !closedHasTag('form') &&
+                  !closedHasTag('iframe') && !closedHasTag('img') && !closedHasTag('object')) {
+                mayBeDoc = false;
+              }
               if (obj.typeName === 'HTMLFormElement') {
                 mayBeForm = true;
               } else if (obj.typeName === 'HTMLSelectElement') {
@@ -1711,6 +2016,9 @@ function createGetPropOpaque(deps, hooks) {
                 } else if (obj.domHtml && obj.domHtml.tags) {
                   mayBeForm = obj.domHtml.tags.has('form');
                   mayBeSelect = obj.domHtml.tags.has('select');
+                } else if (closedTagsReady) {
+                  mayBeForm = closedHasTag('form');
+                  mayBeSelect = closedHasTag('select');
                 } else {
                   mayBeForm = true;
                   mayBeSelect = true;
@@ -1726,8 +2034,8 @@ function createGetPropOpaque(deps, hooks) {
                   D.concrete(undefined, undefined, loc),
                 ], loc, db);
               }
-              // Non-IDL named property on HTMLElement.
-              if (!mayBeForm) {
+              // Non-IDL named property on HTMLElement / Element / Node / Document.
+              if (!mayBeForm && !mayBeDoc) {
                 return D.concrete(undefined, undefined, loc);
               }
               const isDetachedOrExtCell = typeof obj.domCell === 'string' && (
@@ -1752,13 +2060,55 @@ function createGetPropOpaque(deps, hooks) {
                   return D.concrete(undefined, undefined, loc);
                 }
               }
-              return D.disjunct([
+              const npNodeParts = [
                 D.opaque(chainIdsHtml, 'HTMLElement', loc),
                 D.opaque(chainIdsHtml, 'HTMLCollection', loc),
                 D.opaque(chainIdsHtml, 'NodeList', loc),
                 D.concrete(undefined, undefined, loc),
-              ], loc, db);
+              ];
+              if (mayBeDoc) npNodeParts.push(D.opaque(chainIdsHtml, 'Window', loc));
+              return D.disjunct(npNodeParts, loc, db);
             }
+          }
+        }
+        // HTML Living Standard §7.2.2 (`Window` named properties): properties
+        // belonging exclusively to `Node`/`Element` or `Function.prototype`
+        // (such as `nodeType`, `apply`, `call`, `bind`, `getBoundingClientRect`)
+        // are absent from the `Window` WebIDL interface and can only resolve
+        // via own/global writes, prototype mutations, or named DOM elements.
+        if (!ownCellUnknown && obj.typeName === 'Window' &&
+            typeof instr.propName === 'string' && KNOWN_NON_WINDOW_IDL_MEMBERS.has(instr.propName) &&
+            !(obj.labels && obj.labels.size > 0) &&
+            ctx && ctx.closedWorld !== false) {
+          const domIdxW = ctx.htmlDomIndex;
+          const hasUnloadedExtW = !!(ctx.externalScripts &&
+            ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          const winGlobalsW = ctx.module ? ctx.module._globalVarNames : null;
+          if (domIdxW && domIdxW.isHtmlDocument && !domIdxW.hasUnloadedExternalScripts && !hasUnloadedExtW &&
+              !(winGlobalsW && winGlobalsW.has(instr.propName)) && !hasUntrackedDomWrite()) {
+            const dirtyStarW = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
+            let winClobbered = !!(dirtyStarW && dirtyStarW.fields && dirtyStarW.fields['*']);
+            if (!winClobbered && state && state.heap) {
+              const dirtyNamedW = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+              if (dirtyNamedW && dirtyNamedW.fields && dirtyNamedW.fields['named:*']) winClobbered = true;
+            }
+            if (!winClobbered && state && state.heap) {
+              const dirtyStructW = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+              const namedKeyW = dirtyStructW ? D.cellMeta(dirtyStructW, 'namedKey') : null;
+              if (namedKeyW && cwKeyCouldMatchProp(namedKeyW, instr.propName)) winClobbered = true;
+            }
+            if (!winClobbered && domIdxW.byId && domIdxW.byId.has(instr.propName)) winClobbered = true;
+            if (!winClobbered && domIdxW.byName && domIdxW.byName.has(instr.propName)) winClobbered = true;
+            if (!winClobbered) {
+              return D.concrete(undefined, undefined, loc);
+            }
+            const chainIdsW = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+            return D.disjunct([
+              D.opaque(chainIdsW, 'Window', loc),
+              D.opaque(chainIdsW, 'HTMLElement', loc),
+              D.opaque(chainIdsW, 'HTMLCollection', loc),
+              D.concrete(undefined, undefined, loc),
+            ], loc, db);
           }
         }
         // WHATWG DOM §4.9 / CSSOM View §7: subtype-only WebIDL geometry and
@@ -1779,9 +2129,11 @@ function createGetPropOpaque(deps, hooks) {
                instr.propName === 'clientTop' || instr.propName === 'clientLeft' ||
                instr.propName === 'scrollWidth' || instr.propName === 'scrollHeight' ||
                instr.propName === 'scrollTop' || instr.propName === 'scrollLeft' ||
-               instr.propName === 'host'
+               instr.propName === 'host' || instr.propName === 'defaultView'
              )))) {
-          const subType = instr.propName === 'host' ? 'ShadowRoot' : 'HTMLElement';
+          const subType = instr.propName === 'host'
+            ? 'ShadowRoot'
+            : (instr.propName === 'defaultView' ? 'Document' : 'HTMLElement');
           const subDesc = TDB.lookupProp(db, subType, instr.propName);
           if (subDesc && subDesc.readType && !subDesc.sink && !subDesc.source &&
               !hasUntrackedDomWrite()) {
@@ -1791,16 +2143,176 @@ function createGetPropOpaque(deps, hooks) {
               ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted')
               : null;
             const extAd = !!(extAdCell && extAdCell.fields && extAdCell.fields.extDocAdopted);
-            if (!extAd && obj.domMainDoc === true &&
-                (instr.propName === 'offsetParent' || instr.propName === 'host' ||
-                 instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
-                 instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild')) {
-              sv = Object.freeze(Object.assign({}, sv, { domMainDoc: true }));
+            if (!extAd && obj.domMainDoc === true) {
+              if (instr.propName === 'defaultView') {
+                sv = D.withDomCell(sv, 'dom:global:window');
+              } else if (instr.propName === 'offsetParent' || instr.propName === 'host' ||
+                  instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+                  instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') {
+                sv = Object.freeze(Object.assign({}, sv, { domMainDoc: true }));
+              }
             }
             const parts = [sv, D.concrete(undefined, undefined, loc)];
             if (subDesc.nullable === true) parts.push(D.concrete(null, 'null', loc));
             if (subProtoHit && subProtoHit.kind !== D.V.BOTTOM) parts.push(subProtoHit);
+            if (instr.propName === 'defaultView') {
+              const dvProtoHit = lookupUserBuiltinProto(ctx, state, 'HTMLElement', instr.propName, undefined, loc);
+              if (dvProtoHit && dvProtoHit.kind !== D.V.BOTTOM) parts.push(dvProtoHit);
+              // HTML §4.10.3: if `Node` could be an `HTMLFormElement` with a
+              // named/id control `"defaultView"`, include non-callable form
+              // named property types soundly (still never untyped `O:?`).
+              const domIdxDv = ctx ? ctx.htmlDomIndex : null;
+              let dvFormClobbered = !(ctx && ctx.closedWorld !== false && domIdxDv && domIdxDv.isHtmlDocument);
+              if (!dvFormClobbered && state && state.heap) {
+                const ds = D.overlayGetField(state.heap, 'dom:__attrsDirty', '*');
+                const dn = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+                const dSt = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+                const nk = dSt ? D.cellMeta(dSt, 'namedKey') : null;
+                dvFormClobbered = !!(
+                  (ds && ds.fields && ds.fields['*']) ||
+                  (dn && dn.fields && dn.fields['named:*']) ||
+                  (nk && cwKeyCouldMatchProp(nk, 'defaultView')) ||
+                  (domIdxDv.byName && domIdxDv.byName.has('defaultView')) ||
+                  (domIdxDv.byId && domIdxDv.byId.has('defaultView'))
+                );
+              }
+              if (dvFormClobbered) {
+                const cidsDv = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+                parts.push(
+                  D.opaque(cidsDv, 'HTMLElement', loc),
+                  D.opaque(cidsDv, 'HTMLCollection', loc),
+                  D.opaque(cidsDv, 'NodeList', loc)
+                );
+              }
+            }
             return D.joinMany(parts, db);
+          }
+        }
+        // WHATWG DOM §4.9 / §4.2.6 & HTML §4: `Element.prototype.className`,
+        // read-only DOM query methods (`getAttribute`, `hasAttribute`,
+        // `getAttributeNode`, `matches`, `closest`, `getElementsByTagName`,
+        // `getElementsByTagNameNS`, `getElementsByClassName`, `querySelector`,
+        // `querySelectorAll`, `getElementById`, `getElementsByName`), and
+        // subtype-uniform `DOMString` attributes (`type`) read on a generic
+        // `Node` (or `type` on `Element`/`HTMLElement`) resolve to their
+        // platform member type union with `undefined` (plus `SVGAnimatedString`
+        // for `className` if `<svg>` may exist, and HTML §3.1.3 / §4.10.3
+        // named-property types if clobbered) rather than untyped `O:?`.
+        const isNodeReadOnlyDomProp = obj.typeName === 'Node' && (
+          instr.propName === 'className' ||
+          instr.propName === 'type' ||
+          instr.propName === 'getAttribute' ||
+          instr.propName === 'hasAttribute' ||
+          instr.propName === 'getAttributeNode' ||
+          instr.propName === 'matches' ||
+          instr.propName === 'closest' ||
+          instr.propName === 'getElementsByTagName' ||
+          instr.propName === 'getElementsByTagNameNS' ||
+          instr.propName === 'getElementsByClassName' ||
+          instr.propName === 'querySelector' ||
+          instr.propName === 'querySelectorAll' ||
+          instr.propName === 'getElementById' ||
+          instr.propName === 'getElementsByName'
+        );
+        const isGenericElemUniformStrProp =
+          (obj.typeName === 'Element' || obj.typeName === 'HTMLElement') &&
+          instr.propName === 'type';
+        if (!ownCellUnknown && (isNodeReadOnlyDomProp || isGenericElemUniformStrProp) &&
+            !(typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:customElement(')) &&
+            !hasUntrackedDomWrite()) {
+          const hasCustomElN = !!(ctx && ctx.events && Array.isArray(ctx.events.registeredCallbacks) &&
+            ctx.events.registeredCallbacks.some(cb =>
+              cb && cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
+              cb.handlerContext.event.startsWith('customElement:')
+            ));
+          if (!hasCustomElN) {
+            const cidsN = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+            const domIdxN = ctx ? ctx.htmlDomIndex : null;
+            const hasUnloadedExtN = !!(ctx && ctx.externalScripts &&
+              ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+            const closedHtmlN = !!(ctx && ctx.closedWorld !== false && domIdxN &&
+              domIdxN.isHtmlDocument && !domIdxN.hasUnloadedExternalScripts && !hasUnloadedExtN);
+            let namedClobberedN = !closedHtmlN;
+            if (!namedClobberedN && state && state.heap) {
+              const dsN = D.overlayGetField(state.heap, 'dom:__attrsDirty', '*');
+              const dnN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+              const dStN = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+              const nkN = dStN ? D.cellMeta(dStN, 'namedKey') : null;
+              namedClobberedN = !!(
+                (dsN && dsN.fields && dsN.fields['*']) ||
+                (dnN && dnN.fields && dnN.fields['named:*']) ||
+                (nkN && cwKeyCouldMatchProp(nkN, instr.propName)) ||
+                (domIdxN.byName && domIdxN.byName.has(instr.propName)) ||
+                (domIdxN.byId && domIdxN.byId.has(instr.propName))
+              );
+            }
+            const objHasLabelsN = !!(obj.labels && obj.labels.size > 0);
+            const partsN = [D.concrete(undefined, undefined, loc, objHasLabelsN ? obj.labels : undefined)];
+            if (instr.propName === 'className') {
+              let clsVal = null;
+              if (!objHasLabelsN && obj.domMainDoc === true && domStateFallbackRead) {
+                const elemProbe = Object.freeze({
+                  kind: D.V.OPAQUE,
+                  typeName: 'Element',
+                  domMainDoc: true,
+                  assumptionIds: obj.assumptionIds,
+                  labels: obj.labels,
+                });
+                clsVal = domStateFallbackRead(ctx, state, elemProbe, 'className', loc);
+              }
+              partsN.push(clsVal || D.opaque(cidsN, 'String', loc, obj.labels));
+              let mayBeSvgN = true;
+              if (closedHtmlN && obj.domMainDoc === true && !domIdxN.hasForeignTags &&
+                  domIdxN.allTagsLower && state && state.heap) {
+                const tsN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:*');
+                const atsN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:*');
+                const extN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted');
+                const celN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'celAdoptedMain');
+                const tagSvgN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:svg');
+                const anySvgN = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:svg');
+                if (!(tsN && tsN.fields && tsN.fields['tag:*']) &&
+                    !(atsN && atsN.fields && atsN.fields['anyTag:*']) &&
+                    !(extN && extN.fields && extN.fields.extDocAdopted) &&
+                    !(celN && celN.fields && celN.fields.celAdoptedMain) &&
+                    !(tagSvgN && tagSvgN.fields && tagSvgN.fields['tag:svg']) &&
+                    !(anySvgN && anySvgN.fields && anySvgN.fields['anyTag:svg']) &&
+                    !domIdxN.allTagsLower.has('svg')) {
+                  mayBeSvgN = false;
+                }
+              }
+              if (mayBeSvgN) partsN.push(D.opaque(cidsN, 'SVGAnimatedString', loc, obj.labels));
+            } else if (instr.propName === 'type') {
+              partsN.push(D.opaque(cidsN, 'String', loc, obj.labels));
+            } else if (instr.propName === 'getElementById' || instr.propName === 'getElementsByName') {
+              const dmDesc = TDB.lookupMethod(db, 'Document', instr.propName);
+              if (dmDesc) {
+                partsN.push(D.boundMethod('Document', instr.propName, loc, obj.labels, obj.assumptionIds));
+              }
+            } else {
+              const emDesc = TDB.lookupMethod(db, 'Element', instr.propName);
+              if (emDesc) {
+                partsN.push(D.boundMethod('Element', instr.propName, loc, obj.labels, obj.assumptionIds));
+              }
+            }
+            const elProtoHit = lookupUserBuiltinProto(ctx, state, 'Element', instr.propName, undefined, loc);
+            if (elProtoHit && elProtoHit.kind !== D.V.BOTTOM) partsN.push(elProtoHit);
+            const htmlProtoHit = lookupUserBuiltinProto(ctx, state, 'HTMLElement', instr.propName, undefined, loc);
+            if (htmlProtoHit && htmlProtoHit.kind !== D.V.BOTTOM) partsN.push(htmlProtoHit);
+            if (obj.typeName === 'Node') {
+              const docProtoHit = lookupUserBuiltinProto(ctx, state, 'Document', instr.propName, undefined, loc);
+              if (docProtoHit && docProtoHit.kind !== D.V.BOTTOM) partsN.push(docProtoHit);
+              const fragProtoHit = lookupUserBuiltinProto(ctx, state, 'DocumentFragment', instr.propName, undefined, loc);
+              if (fragProtoHit && fragProtoHit.kind !== D.V.BOTTOM) partsN.push(fragProtoHit);
+            }
+            if (namedClobberedN) {
+              partsN.push(
+                D.opaque(cidsN, 'HTMLElement', loc, obj.labels),
+                D.opaque(cidsN, 'HTMLCollection', loc, obj.labels),
+                D.opaque(cidsN, 'NodeList', loc, obj.labels)
+              );
+              if (obj.typeName === 'Node') partsN.push(D.opaque(cidsN, 'Window', loc, obj.labels));
+            }
+            if (partsN.length > 1) return D.joinMany(partsN, db);
           }
         }
         // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):

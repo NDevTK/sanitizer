@@ -46,7 +46,8 @@ const {
 } = require('./regex/automata.js');
 const {
   hasRangeClass, regexToSmtReAst, nodeLiteralAffixes,
-  isSuffixInsensitive, prefixTestRefuted, concatPiecesTestRefuted, analyzePrefixLockedExec,
+  isSuffixInsensitive, prefixTestRefuted, concatPiecesTestRefuted,
+  tokenSetTestRefuted, isAsciiWsTokenExtractRegex, analyzePrefixLockedExec,
 } = require('./regex/prefix-smt.js');
 const { createBoundedMatcher } = require('./regex/vm.js');
 
@@ -82,6 +83,8 @@ module.exports = {
   isSuffixInsensitive,
   prefixTestRefuted,
   concatPiecesTestRefuted,
+  tokenSetTestRefuted,
+  isAsciiWsTokenExtractRegex,
   analyzePrefixLockedExec,
   createBoundedMatcher,
   NATIVE_REGEX_STEP_BUDGET,

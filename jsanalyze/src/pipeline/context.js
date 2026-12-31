@@ -1337,6 +1337,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     domType: new Map(),
     domNodeType: new Map(),
     domNodeOrStyleType: new Map(),
+    typeDbHasNonClassDomTokenList: undefined,
     nodeWebIdlNames: null,
     dynamicFn: null,
     filterMeta: null,

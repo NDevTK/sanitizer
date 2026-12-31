@@ -1505,19 +1505,25 @@ function createCallbackHelpers(deps, hooks) {
         // document (or `document` itself for document listeners).
         const extCell = D.overlayGetRaw(heap, 'dom:__attrsDirty');
         const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
-        if (!extAdopted && tVars.every(tv => isMainDocEventTargetNode(heap, tv))) {
-          const includesDoc = tVars.some(tv => tv && tv.domCell === 'dom:global:document');
+        if (!extAdopted && tVars.every(tv => isMainDocEventTargetNode(heap, tv) || (tv && tv.domCell === 'dom:global:window'))) {
+          const includesWin = tVars.some(tv => tv && tv.domCell === 'dom:global:window');
+          const includesDoc = includesWin || tVars.some(tv => tv && tv.domCell === 'dom:global:document');
           const mainNode = Object.freeze(Object.assign(
             {},
             D.opaque(evVal.assumptionIds || [], 'Node', cb.registrationLoc),
             { domMainDoc: true }
           ));
-          const mainTgt = includesDoc
-            ? D.disjunct([
-                D.withDomCell(D.opaque(evVal.assumptionIds || [], 'Document', cb.registrationLoc), 'dom:global:document'),
-                mainNode,
-              ], cb.registrationLoc, ctx.typeDB)
-            : mainNode;
+          let mainTgt = mainNode;
+          if (includesDoc) {
+            const parts = [
+              D.withDomCell(D.opaque(evVal.assumptionIds || [], 'Document', cb.registrationLoc), 'dom:global:document'),
+              mainNode,
+            ];
+            if (includesWin) {
+              parts.push(D.withDomCell(D.opaque(evVal.assumptionIds || [], 'Window', cb.registrationLoc), 'dom:global:window'));
+            }
+            mainTgt = D.disjunct(parts, cb.registrationLoc, ctx.typeDB);
+          }
           if (!hasOwn(props, 'target')) props.target = mainTgt;
           if (!hasOwn(props, 'srcElement')) props.srcElement = mainTgt;
         }

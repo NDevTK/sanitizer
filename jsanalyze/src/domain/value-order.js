@@ -655,7 +655,21 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return ok;
   }
   if (a.kind === V.KEY_LIST) {
-    if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys) && sanitizedForLeq(a, b, db);
+    if (b.kind === V.KEY_LIST) {
+      if (!forInKeyListEqual(a.keys, b.keys)) return false;
+      const adt = a.dynTailKeys;
+      const bdt = b.dynTailKeys;
+      if ((adt ? adt.length : 0) !== (bdt ? bdt.length : 0)) return false;
+      if (adt && bdt) {
+        const leqDt = _memo
+          ? (x, y) => leq(x, y, db, _memo, ignoreAssumptions)
+          : (ignoreAssumptions ? _leqIgnoreAsm : leq);
+        for (let di = 0; di < adt.length; di++) {
+          if (!leqDt(adt[di], bdt[di], db)) return false;
+        }
+      }
+      return sanitizedForLeq(a, b, db);
+    }
     if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
         !b.entityId && !b.domCell && !b.globalName &&
         !b.jsonDecoded && !b.jsonDepth && !b.notArray && !b.noStringProto &&

@@ -620,6 +620,7 @@ function createSelectors(deps) {
       const br = branches[bi];
       if (!br) return null;
       const attrs = [];
+      const attrPreds = [];
       const classes = [];
       const ids = [];
       let paren = 0;
@@ -642,7 +643,8 @@ function createSelectors(deps) {
         }
         if (paren > 0) continue;
         if (ch === '[') {
-          // Find matching unquoted `]` while extracting the leading attr name.
+          // Find matching unquoted `]` while extracting the leading attr name
+          // and optional Selectors Level 4 §6.3 matcher (`op`, `value`, `flag`).
           let j = i + 1;
           while (j < br.length && (br[j] === ' ' || br[j] === '\t' || br[j] === '\n' || br[j] === '\r' || br[j] === '\f')) j++;
           const nameStart = j;
@@ -682,7 +684,63 @@ function createSelectors(deps) {
           if (endBracket >= br.length || br[endBracket] !== ']') { malformed = true; break; }
           if (!hasNamespace && rawAttrName.length > 0) {
             const unesc = unescapeCssIdent(rawAttrName);
-            if (unesc) attrs.push(unesc.toLowerCase());
+            if (unesc) {
+              const attrLower = unesc.toLowerCase();
+              attrs.push(attrLower);
+              // Parse optional `[attr op val flag]` strictly inside `[j .. endBracket)`.
+              let p = j;
+              while (p < endBracket && (br[p] === ' ' || br[p] === '\t' || br[p] === '\n' || br[p] === '\r' || br[p] === '\f')) p++;
+              if (p < endBracket) {
+                let op = null;
+                if (br[p] === '=') {
+                  op = '=';
+                  p++;
+                } else if ((br[p] === '~' || br[p] === '|' || br[p] === '^' || br[p] === '$' || br[p] === '*') &&
+                    p + 1 < endBracket && br[p + 1] === '=') {
+                  op = br.slice(p, p + 2);
+                  p += 2;
+                }
+                if (op) {
+                  while (p < endBracket && (br[p] === ' ' || br[p] === '\t' || br[p] === '\n' || br[p] === '\r' || br[p] === '\f')) p++;
+                  let parsedVal = null;
+                  if (p < endBracket && (br[p] === '"' || br[p] === '\'')) {
+                    const qch = br[p++];
+                    const vStart = p;
+                    let closed = false;
+                    while (p < endBracket) {
+                      if (br[p] === '\\') { p += 2; continue; }
+                      if (br[p] === qch) { closed = true; break; }
+                      p++;
+                    }
+                    if (closed) {
+                      const rawInner = br.slice(vStart, p);
+                      p++;
+                      parsedVal = rawInner.length === 0 ? '' : unescapeCssIdent(rawInner);
+                    }
+                  } else if (p < endBracket) {
+                    const vStart = p;
+                    while (p < endBracket && br[p] !== ' ' && br[p] !== '\t' && br[p] !== '\n' && br[p] !== '\r' && br[p] !== '\f') {
+                      if (br[p] === '\\') { p += 2; continue; }
+                      p++;
+                    }
+                    const rawVal = br.slice(vStart, p);
+                    if (rawVal.length > 0) parsedVal = unescapeCssIdent(rawVal);
+                  }
+                  if (parsedVal !== null) {
+                    while (p < endBracket && (br[p] === ' ' || br[p] === '\t' || br[p] === '\n' || br[p] === '\r' || br[p] === '\f')) p++;
+                    let flag = null;
+                    if (p < endBracket && (br[p] === 'i' || br[p] === 'I' || br[p] === 's' || br[p] === 'S')) {
+                      flag = br[p].toLowerCase();
+                      p++;
+                      while (p < endBracket && (br[p] === ' ' || br[p] === '\t' || br[p] === '\n' || br[p] === '\r' || br[p] === '\f')) p++;
+                    }
+                    if (p === endBracket) {
+                      attrPreds.push({ name: attrLower, op, value: parsedVal, flag });
+                    }
+                  }
+                }
+              }
+            }
           }
           i = endBracket;
           continue;
@@ -709,7 +767,7 @@ function createSelectors(deps) {
       }
       if (malformed || paren !== 0 || quote !== null) return null;
       if (attrs.length === 0 && classes.length === 0 && ids.length === 0) return null;
-      result.push({ attrs, classes, ids });
+      result.push({ attrs, attrPreds, classes, ids });
     }
     return result;
   }

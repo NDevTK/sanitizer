@@ -205,6 +205,11 @@ function createStringMatchBuiltins(deps, helpers) {
                 let fv = D.concrete(false, 'boolean', loc, v.labels);
                 if (v.assumptionIds && v.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, v.assumptionIds);
                 outBools.push(fv);
+              } else if (v.domTokens && !(isGlobalOnly && hasUnicodeFlag) &&
+                  RX.tokenSetTestRefuted(parsed, v.domTokens)) {
+                let fv = D.concrete(false, 'boolean', loc, v.labels);
+                if (v.assumptionIds && v.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, v.assumptionIds);
+                outBools.push(fv);
               } else if (!isGlobalOnly && v.strPattern &&
                   typeof v.strPattern.prefix === 'string' && v.strPattern.prefix.length > 0 &&
                   !parsed.flags.m) {
@@ -1202,6 +1207,13 @@ function createStringMatchBuiltins(deps, helpers) {
           }));
         }
         if (m === 'match' && reFlags.indexOf('g') !== -1) {
+          const strDt = D.domTokensFromValue(strVal, false);
+          if (strDt && parsedM && RX.isAsciiWsTokenExtractRegex(parsedM, strDt)) {
+            if (strDt.tokens.size === 0) {
+              return { state, value: nullVal };
+            }
+            matchElem0 = Object.freeze(Object.assign({}, matchElem0, { domTokens: strDt }));
+          }
           const arr = allocArrayFromValues(
             ctx, state, instr, 'rmg', [matchElem0], null, loc,
             { lengthVal: D.interval(1, Infinity, loc, undefined, true) }

@@ -504,7 +504,10 @@ function summarizeMergeVal(v) {
     return 'c:' + String(v.value) + flags;
   }
   if (v.kind === V.INTERVAL) return 'Int[' + v.lo + ',' + v.hi + ']';
-  if (v.kind === V.STR_PATTERN) return 'Pat(' + (v.prefix || '') + '*' + (v.suffix || '') + ')';
+  if (v.kind === V.STR_PATTERN) {
+    const sp = v.pattern || v;
+    return 'Pat(' + (sp.prefix || '') + '*' + (sp.suffix || '') + ')';
+  }
   if (v.kind === V.ONE_OF) {
     const n = Array.isArray(v.values) ? v.values.length : 0;
     const head = n > 0 ? v.values.slice(0, 4).map(x => typeof x === 'string' ? JSON.stringify(x) : String(x)).join(',') : '';
@@ -976,7 +979,7 @@ function cellKindsMatch(ka, kb) {
 
 function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
   return (
-    mk === 'computedWrite' || mk === 'computedWriteKey' ||
+    mk === 'computedWrite' || mk === 'computedWriteKey' || mk === 'cwMaybeAbsent' ||
     mk === 'cwSpecialTracked' || mk === 'cwProto' || mk === 'cwCtor' || mk === 'cwPrototype' ||
     mk === 'cwCallableTracked' || mk === 'cwCallableKey' ||
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||

@@ -336,10 +336,14 @@ function boundMethod(ownerType, methodName, provenance, labels, assumptionIds, n
   return Object.freeze(rec);
 }
 
-function keyList(keys, isArrayKeys, provenance) {
+function keyList(keys, isArrayKeys, provenance, dynTailKeys) {
+  const dt = (Array.isArray(dynTailKeys) && dynTailKeys.length > 0)
+    ? Object.freeze(dynTailKeys.slice())
+    : null;
   return Object.freeze({
     kind: V.KEY_LIST,
     keys: Object.freeze(Array.isArray(keys) ? keys.slice() : []),
+    dynTailKeys: dt,
     isArrayKeys: !!isArrayKeys,
     typeName: 'Array',
     provenance: freezeProvenance(provenance),
@@ -586,7 +590,10 @@ function singleVariantKey(v) {
     case V.BOUND_METHOD:
       return 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
     case V.KEY_LIST:
-      return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
+      return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',') +
+        (v.dynTailKeys && v.dynTailKeys.length > 0
+          ? ':DT[' + v.dynTailKeys.map(variantKey).join(',') + ']'
+          : '');
     case V.OPAQUE: {
       const base = 'X:' + (v.typeName || '') +
         (!v.typeName && v.typeNames && v.typeNames.size > 0
@@ -603,6 +610,7 @@ function singleVariantKey(v) {
           ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
           : '') +
         (v.domHtml ? ':DH[' + v.domHtml.key + ']' : '') +
+        (v.domTokens ? ':DT[' + v.domTokens.key + ']' : '') +
         (v.domEmpty ? ':DE' : '') +
         (v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '') +
         (v.domMainDoc ? ':DM' : '') +
@@ -706,11 +714,11 @@ function cmpVariantKeys(a, b) {
     if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) return 0;
   } else if (ka === V.OPAQUE) {
     if (!a.symbolName && !a.entityId && !a.innerType && !a.domCell && !a.globalName &&
-        !a.boundCall && !a.strPattern && !a.notMatchRe && !a.domHtml && !a.domEmpty &&
+        !a.boundCall && !a.strPattern && !a.notMatchRe && !a.domHtml && !a.domTokens && !a.domEmpty &&
         a.domExactLen == null && !a.domMainDoc && !a.domSelfTag && !a.validDateNow &&
         (a.typeName || !(a.typeNames && a.typeNames.size > 0)) &&
         !b.symbolName && !b.entityId && !b.innerType && !b.domCell && !b.globalName &&
-        !b.boundCall && !b.strPattern && !b.notMatchRe && !b.domHtml && !b.domEmpty &&
+        !b.boundCall && !b.strPattern && !b.notMatchRe && !b.domHtml && !b.domTokens && !b.domEmpty &&
         b.domExactLen == null && !b.domMainDoc && !b.domSelfTag && !b.validDateNow &&
         (b.typeName || !(b.typeNames && b.typeNames.size > 0))) {
       const ta = a.typeName || '';
@@ -892,7 +900,12 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
       out = 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
       break;
     case V.KEY_LIST:
-      out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
+      out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',') +
+        (v.dynTailKeys && v.dynTailKeys.length > 0
+          ? ':DT[' + v.dynTailKeys.map(x =>
+              (x && x.kind === V.OPAQUE) ? formatLeafValueFingerprint(x, ignoreAssumptions, ignoreFormulas) : variantKey(x)
+            ).join(',') + ']'
+          : '');
       break;
     case V.OPAQUE: {
       const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
@@ -931,12 +944,13 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
         ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
         : '';
       const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+      const dtPart = v.domTokens ? ':DT[' + v.domTokens.key + ']' : '';
       const dePart = v.domEmpty ? ':DE' : '';
       const dlPart = v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '';
       const dmPart = v.domMainDoc ? ':DM' : '';
       const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
       const vdnPart = v.validDateNow ? ':VDN' : '';
-      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + metaPart + formPart;
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dtPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + metaPart + formPart;
       break;
     }
     case V.OBJECT: {
@@ -1077,12 +1091,13 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
         ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
         : '';
       const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+      const dtPart = v.domTokens ? ':DT[' + v.domTokens.key + ']' : '';
       const dePart = v.domEmpty ? ':DE' : '';
       const dlPart = v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '';
       const dmPart = v.domMainDoc ? ':DM' : '';
       const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
       const vdnPart = v.validDateNow ? ':VDN' : '';
-      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + resPart + rejPart + metaPart + formPart;
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dtPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + resPart + rejPart + metaPart + formPart;
     } else if (k === V.CLOSURE) {
       const capPart = (v.captures && v.captures.length > 0)
         ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'

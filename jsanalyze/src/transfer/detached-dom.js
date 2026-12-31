@@ -946,9 +946,127 @@ function evaluateSelectorOnDetachedTree(rootEl, selectorStr) {
   return { count: matchedTags.length, tags: matchedTags };
 }
 
+function stripLiveChildColSuffix(dc) {
+  if (typeof dc !== 'string') return dc;
+  if (dc.endsWith('.childNodes')) return dc.slice(0, -'.childNodes'.length);
+  if (dc.endsWith('.children')) return dc.slice(0, -'.children'.length);
+  return dc;
+}
+
+// WHATWG DOM §4.4 / HTML5 §13.4: compute the LIVE exact length and element
+// interface for a `childNodes` (`NodeList`) or `children` (`HTMLCollection`)
+// view of a tracked freshly-created detached `cel:` node from `state.heap`.
+// Reads `state.heap` on demand so subsequent mutations to the parent node
+// (`appendChild`, `innerHTML`, `textContent`, etc.) are always reflected live.
+function liveDomCollectionInfo(state, v, db) {
+  if (!v || v.kind !== D.V.OPAQUE || typeof v.domCell !== 'string' || !state || !state.heap) {
+    return null;
+  }
+  const dc = v.domCell;
+  let kind = null;
+  let baseDc = null;
+  if (dc.endsWith('.childNodes') && v.typeName === 'NodeList') {
+    kind = 'childNodes';
+    baseDc = dc.slice(0, -'.childNodes'.length);
+  } else if (dc.endsWith('.children') && v.typeName === 'HTMLCollection') {
+    kind = 'children';
+    baseDc = dc.slice(0, -'.children'.length);
+  } else {
+    return null;
+  }
+  if (!baseDc.startsWith('celchild:cel:')) return null;
+  const parentCid = baseDc.slice('celchild:'.length);
+  D.noteAuxMetaRead(state.heap, parentCid, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
+  const tc = D.overlayGet(state.heap, parentCid);
+  if (!tc || tc.isSummary || !tc.meta || tc.meta.hasForeignChild || tc.meta.domChildCleared) {
+    return null;
+  }
+  const dec = tc.meta.domExactChildren;
+  if (!dec || dec.kind !== D.V.CONCRETE || typeof dec.value !== 'string') return null;
+  if (dec.value === '') {
+    return { length: 0, elemType: null };
+  }
+  const entries = dec.value.split('\n');
+  let nodeCount = 0;
+  let elemCount = 0;
+  let allElems = true;
+  let elemCountKnown = true;
+  let singleTag = undefined;
+  const recordElemTag = (tagStr) => {
+    if (tagStr == null) { singleTag = null; return; }
+    const tl = asciiLower(tagStr);
+    if (singleTag === undefined) singleTag = tl;
+    else if (singleTag !== tl) singleTag = null;
+  };
+  for (let i = 0; i < entries.length; i++) {
+    const ent = entries[i];
+    if (!ent) continue;
+    if (ent === 'E') {
+      nodeCount++;
+      elemCount++;
+      recordElemTag(null);
+    } else if (ent === 'N') {
+      nodeCount++;
+      allElems = false;
+      elemCountKnown = false;
+    } else if (ent.startsWith('C:')) {
+      const cid = ent.slice(2);
+      D.noteAuxMetaRead(state.heap, cid, D.AUX_META_DOM_SUBTREE);
+      const cc = D.overlayGet(state.heap, cid);
+      const cTag = cc && cc.meta && cc.meta.domExactTag;
+      if (!cTag || cTag.kind !== D.V.CONCRETE || typeof cTag.value !== 'string') return null;
+      const tl = asciiLower(cTag.value);
+      nodeCount++;
+      if (tl === '#text' || tl === '#comment') {
+        allElems = false;
+      } else {
+        elemCount++;
+        recordElemTag(tl);
+      }
+    } else if (ent === 'H') {
+      const htmlField = tc.fields && tc.fields.innerHTML;
+      const mat = materializeSafeTemplateString(htmlField);
+      if (!mat) return null;
+      const pTagMeta = tc.meta.domExactTag;
+      const ctxTag = (pTagMeta && pTagMeta.kind === D.V.CONCRETE && typeof pTagMeta.value === 'string')
+        ? asciiLower(pTagMeta.value) : 'div';
+      const parsed = parseHtml(mat.text, { context: ctxTag });
+      if (!parsed || !Array.isArray(parsed.children)) return null;
+      for (let ki = 0; ki < parsed.children.length; ki++) {
+        const ch = parsed.children[ki];
+        if (!ch) continue;
+        nodeCount++;
+        if (ch.type === 'element') {
+          elemCount++;
+          recordElemTag(ch.tag || null);
+        } else {
+          allElems = false;
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+  if (kind === 'children') {
+    if (!elemCountKnown) return null;
+    const elemType = elemCount > 0
+      ? ((singleTag && db && db.tagMap && db.tagMap[singleTag]) || 'HTMLElement')
+      : null;
+    return { length: elemCount, elemType };
+  }
+  const elemType = (nodeCount > 0 && allElems)
+    ? ((singleTag && db && db.tagMap && db.tagMap[singleTag]) || 'HTMLElement')
+    : null;
+  return { length: nodeCount, elemType };
+}
+
 module.exports = Object.freeze({
+  HTML_CI_ATTRS,
+  matchAttrValue,
   isEmptyAttrSelectorList,
   materializeSafeTemplateString,
   buildExactDetachedTree,
   evaluateSelectorOnDetachedTree,
+  stripLiveChildColSuffix,
+  liveDomCollectionInfo,
 });

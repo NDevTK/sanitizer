@@ -1108,17 +1108,27 @@ function buildFpSnapshotsAndPatches(opts) {
         }
         if (fwMap && fwMap.size > 0 && !cellFwPoisoned && rc && postCell &&
             !rc.nonExtensible && !postCell.nonExtensible) {
+          const isDomDirtyCell = rk === 'dom:__attrsDirty';
           for (const [fk, wVal] of fwMap) {
             if (fSet.has(fk) || (saveOnlyElidedKeys && saveOnlyElidedKeys.has(fk))) continue;
             const isKeyPoisoned = !!(rlFieldWritePoison && rlFieldWritePoison.has(rk + '\x00' + fk));
-            if (isKeyPoisoned || !wVal || !hasCleanOwnField(rc, fk) || !hasCleanOwnField(postCell, fk)) {
+            if (isKeyPoisoned || !wVal || (!isDomDirtyCell && !hasCleanOwnField(rc, fk)) || !hasCleanOwnField(postCell, fk)) {
               fSet.add(fk);
               continue;
             }
-            const preVal = rc.fields[fk];
+            const hadPreField = !!(rc.fields && Object.prototype.hasOwnProperty.call(rc.fields, fk));
+            const preVal = hadPreField ? rc.fields[fk] : null;
             const postVal = postCell.fields[fk];
             let mainKind = null;
-            if (rk === 'dom:pool' && D.equals(postVal, D.join(preVal, wVal, ctx.typeDB))) {
+            if (isDomDirtyCell) {
+              if (D.equals(postVal, wVal)) {
+                // `dom:__attrsDirty` is a monotonic boolean dirty-flag cell
+                // with no prototype or accessors: writing `fk = true` always
+                // sets `fk = true` whether `fk` was initially absent or true.
+                mainKind = (hadPreField && postVal === preVal && splitSummaries) ? null
+                  : (hadPreField ? 'join' : 'strong');
+              }
+            } else if (rk === 'dom:pool' && D.equals(postVal, D.join(preVal, wVal, ctx.typeDB))) {
               mainKind = (postVal === preVal && splitSummaries) ? null : 'join';
             } else if (D.equals(postVal, wVal) && !D.leq(preVal, wVal, ctx.typeDB, null, true)) {
               mainKind = 'strong';
@@ -1145,7 +1155,7 @@ function buildFpSnapshotsAndPatches(opts) {
                 tCompat = false;
               } else {
                 const tv = thrownCell.fields[fk];
-                if (D.equals(tv, wVal) || D.equals(tv, D.join(preVal, wVal, ctx.typeDB))) {
+                if (D.equals(tv, wVal) || (preVal && D.equals(tv, D.join(preVal, wVal, ctx.typeDB)))) {
                   tNeedsJoin = true;
                 } else {
                   tCompat = false;
@@ -1163,7 +1173,9 @@ function buildFpSnapshotsAndPatches(opts) {
                 if (sd.keys.indexOf(fk) === -1) continue;
                 const sbCell = sbDeltas[si2].sb.writtenPatch && sbDeltas[si2].sb.writtenPatch.get(rk);
                 if (!sbCell || !hasCleanOwnField(sbCell, fk)) { sbCompat = false; break; }
-                const skind = classifyUnreadField(preVal, sbCell.fields[fk], wVal);
+                const skind = isDomDirtyCell
+                  ? (D.equals(sbCell.fields[fk], wVal) ? 'strong' : null)
+                  : classifyUnreadField(preVal, sbCell.fields[fk], wVal);
                 if (skind === 'strong') continue;
                 if (skind === 'join') {
                   if (!pendingSbJoins) pendingSbJoins = [];

@@ -973,6 +973,35 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
       (isDefArray(bv) && av.kind === D.V.OPAQUE && av.notArray)) {
     return true;
   }
+  // WebIDL §3.7: host objects belong to a single concrete interface inheritance
+  // chain, so values in distinct disjoint WebIDL interface families (e.g.
+  // `Document` vs `Element` vs `Window` vs `Event` vs `CharacterData`) can
+  // never be strictly equal (`===`).
+  if (av.kind === D.V.OPAQUE && bv.kind === D.V.OPAQUE &&
+      av.typeName && bv.typeName && av.typeName !== bv.typeName &&
+      !(av.typeNames && av.typeNames.size > 1) && !(bv.typeNames && bv.typeNames.size > 1) &&
+      ctx && ctx.typeDB) {
+    const db = ctx.typeDB;
+    const webIdlFamily = (tn) => {
+      if (tn === 'Document' || tn === 'Element' || tn === 'DocumentFragment' ||
+          tn === 'CharacterData' || tn === 'Attr' || tn === 'Window' ||
+          tn === 'Event' || tn === 'NodeList' || tn === 'HTMLCollection' ||
+          tn === 'NamedNodeMap' || tn === 'DOMTokenList' || tn === 'CSSStyleDeclaration' ||
+          tn === 'Range' || tn === 'Location' || tn === 'History' ||
+          tn === 'Navigator' || tn === 'Storage') {
+        return tn;
+      }
+      if (D.typeChainIncludes(db, tn, 'Element')) return 'Element';
+      if (D.typeChainIncludes(db, tn, 'Document')) return 'Document';
+      if (D.typeChainIncludes(db, tn, 'DocumentFragment')) return 'DocumentFragment';
+      if (D.typeChainIncludes(db, tn, 'CharacterData')) return 'CharacterData';
+      if (D.typeChainIncludes(db, tn, 'Event')) return 'Event';
+      return null;
+    };
+    const fa = webIdlFamily(av.typeName);
+    const fb = webIdlFamily(bv.typeName);
+    if (fa && fb && fa !== fb) return true;
+  }
   return false;
 }
 

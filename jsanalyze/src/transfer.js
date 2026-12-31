@@ -1391,15 +1391,18 @@ function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiv
   let tdbCallName = null;
   let tdbMayThrow = false;
   let tdbThrownAcc = null;
+  let tdbAllNoThrow = false;
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     const perVariantResults = [];
     const perVariantEntries = [];
     let allDefiniteThrow = thisValue.variants.length > 0;
+    let allVariantsNoThrow = thisValue.variants.length > 0;
     for (const thisVariant of thisValue.variants) {
       const r = resolveCallReturnViaDB(ctx, state, instr, thisVariant, effectiveArgs, loc, callee, false);
       if (r) {
         if (r.definiteThrow) {
           tdbMayThrow = true;
+          allVariantsNoThrow = false;
           const errVal = r.thrownValue || D.opaque([], 'DOMException', loc);
           tdbThrownAcc = tdbThrownAcc ? D.join(tdbThrownAcc, errVal, ctx.typeDB) : errVal;
           continue;
@@ -1407,14 +1410,18 @@ function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiv
         allDefiniteThrow = false;
         if (r.mayThrow) {
           tdbMayThrow = true;
+          allVariantsNoThrow = false;
           if (r.thrownValue) {
             tdbThrownAcc = tdbThrownAcc ? D.join(tdbThrownAcc, r.thrownValue, ctx.typeDB) : r.thrownValue;
           }
+        } else if (!r.noThrow) {
+          allVariantsNoThrow = false;
         }
         perVariantResults.push(r.value);
         perVariantEntries.push(r);
       } else {
         allDefiniteThrow = false;
+        allVariantsNoThrow = false;
       }
     }
     if (allDefiniteThrow && tdbThrownAcc) {
@@ -1425,6 +1432,7 @@ function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiv
       tdbResult = perVariantResults.length === 1
         ? perVariantResults[0]
         : D.disjunct(perVariantResults, loc);
+      tdbAllNoThrow = allVariantsNoThrow && !tdbMayThrow;
       // Writes from disjunct variants: apply each variant's
       // writes to the state. Soundness over-approximates — a
       // variant whose runtime path isn't actually taken still
@@ -1447,6 +1455,8 @@ function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiv
       if (r.mayThrow) {
         tdbMayThrow = true;
         if (r.thrownValue) tdbThrownAcc = r.thrownValue;
+      } else if (r.noThrow) {
+        tdbAllNoThrow = true;
       }
     }
   }
@@ -1454,12 +1464,14 @@ function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiv
     if (tdbDesc) {
       state = applyCallWrites(ctx, state, thisValue, effectiveArgs, tdbDesc, loc, tdbCallName, tdbResult);
     }
-    if (tdbMayThrow && tdbThrownAcc) {
-      state = D.addPendingThrown(state, tdbThrownAcc, ctx.typeDB);
-    } else if (!(tdbDesc && tdbDesc.effect && tdbDesc.effect.kind === 'code-eval')) {
-      state = D.addPendingThrown(state, D.opaque([], 'Error', loc), ctx.typeDB);
+    if (!tdbAllNoThrow) {
+      if (tdbMayThrow && tdbThrownAcc) {
+        state = D.addPendingThrown(state, tdbThrownAcc, ctx.typeDB);
+      } else if (!(tdbDesc && tdbDesc.effect && tdbDesc.effect.kind === 'code-eval')) {
+        state = D.addPendingThrown(state, D.opaque([], 'Error', loc), ctx.typeDB);
+      }
+      state = markMayThrow(state);
     }
-    state = markMayThrow(state);
     return D.setReg(state, instr.dest, tdbResult);
   }
   // Calling a value that is KNOWN not to be a function is a TypeError.

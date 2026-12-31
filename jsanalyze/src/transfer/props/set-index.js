@@ -262,7 +262,9 @@ function createSetIndex(deps, hooks) {
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         if (writeDomCell.startsWith('celchild:cel:')) {
           cur = domSubtreeClearChild(cur, writeDomCell.slice('celchild:'.length), loc, ctx);
-        } else {
+        } else if (writeDomCell !== 'celchild:clone' &&
+            !(writeDomCell.startsWith('celchild:celdoc:') &&
+              !writeDomCell.startsWith('celchild:celdoc:parsed-html:'))) {
           cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
         }
       } else if (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML')) {
@@ -271,11 +273,19 @@ function createSetIndex(deps, hooks) {
           cur = invalidateAttachedCelDomSubtreeHtml(cur, loc, ctx);
         }
       }
+      if ((writeDomCell === 'dom:global:document' ||
+           (variant.typeName && D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Document'))) &&
+          cwKeyCouldMatchProp(key, 'body')) {
+        cur = writeHeapField(cur, 'dom:__attrsDirty', 'docRootReplaced', D.concrete(true, 'boolean', loc));
+        cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
+      }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
           variant.typeName === 'DOMTokenList' || variant.typeName === 'NamedNodeMap' ||
           variant.typeName === 'Attr') && propCouldMutateDomAttrs(ctx.typeDB, variant, key, true)) {
-        const mayHitHtmlOrId = cwKeyCouldMatchProp(key, 'id') ||
-          cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML');
+        const isSubface = variant.typeName === 'CSSStyleDeclaration' ||
+          variant.typeName === 'DOMTokenList' || variant.typeName === 'DOMStringMap';
+        const mayHitHtmlOrId = !isSubface && (cwKeyCouldMatchProp(key, 'id') ||
+          cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'));
         cur = markDomAttrsDirty(cur, variant, mayHitHtmlOrId ? 'id' : null, false, val, ctx);
       }
     } else if (ctx) {
@@ -285,6 +295,11 @@ function createSetIndex(deps, hooks) {
         if (!writeDh || writeDh.tags.size > 0) {
           cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
         }
+      }
+      if ((!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Document')) &&
+          cwKeyCouldMatchProp(key, 'body')) {
+        cur = writeHeapField(cur, 'dom:__attrsDirty', 'docRootReplaced', D.concrete(true, 'boolean', loc));
+        cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
           variant.typeName === 'DOMTokenList' || variant.typeName === 'NamedNodeMap' ||
@@ -416,7 +431,7 @@ function createSetIndex(deps, hooks) {
     const applyDenseIndexPost = (curSt, isLengthKey) => {
       if (!curSt || !curSt.heap || !obj || obj.kind !== D.V.OBJECT || !obj.objId) return curSt;
       if (isLengthKey) {
-        return maybeStampDenseOnLengthWrite(preDr ? preDr.prefix : null, curSt, obj, instr.value, val, preObjCell);
+        return maybeStampDenseOnLengthWrite(preDr, curSt, obj, instr.value, val, preObjCell);
       }
       if (instr.key == null || !D.isNonNegativeIntVal(key)) return curSt;
       const postCell = D.overlayGetRaw(curSt.heap, obj.objId);

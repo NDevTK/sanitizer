@@ -63,16 +63,57 @@ function createSetProp(deps, hooks) {
     builtinInstanceTypeOfCtor, closureDefaultProtoId, isIntrinsicGetterOnlyProp
   } = hooks;
 
+  // WHATWG DOM §4.4/§4.9 + HTML + CSSOM-View `readonly attribute` properties
+  // (no setter and no `[PutForwards]` across all `Node`/`Element`/`HTMLElement`
+  // interfaces). Assigning to them cannot mutate any DOM attribute, tag, or
+  // named-element table.
+  const READONLY_DOM_IDL_PROPS = new Set([
+    'nodeType', 'nodeName', 'baseURI', 'isConnected', 'ownerDocument',
+    'parentNode', 'parentElement', 'childNodes', 'firstChild', 'lastChild',
+    'previousSibling', 'nextSibling',
+    'namespaceURI', 'prefix', 'localName', 'tagName', 'attributes', 'shadowRoot',
+    'children', 'firstElementChild', 'lastElementChild', 'childElementCount',
+    'previousElementSibling', 'nextElementSibling', 'assignedSlot',
+    'dataset', 'isContentEditable',
+    'offsetParent', 'offsetTop', 'offsetLeft', 'offsetWidth', 'offsetHeight',
+    'clientTop', 'clientLeft', 'clientWidth', 'clientHeight',
+    'scrollWidth', 'scrollHeight',
+    'form', 'elements', 'options', 'selectedOptions', 'labels',
+    'validity', 'validationMessage', 'willValidate', 'sheet',
+    'naturalWidth', 'naturalHeight', 'complete', 'currentSrc',
+    'contentDocument', 'contentWindow',
+    'cells', 'tBodies', 'rowIndex', 'sectionRowIndex', 'cellIndex',
+  ]);
+
   function propCouldMutateDomAttrs(db, variant, propOrKey, isDynamicKey) {
     if (!variant || variant.kind !== D.V.OPAQUE) return false;
     const tn = variant.typeName;
     if (tn === 'Document' || tn === 'Window' || tn === 'NodeGlobal') return false;
+    if (isDynamicKey && propOrKey && propOrKey.kind !== D.V.BOTTOM) {
+      const kvs = D.disjunctVariants(propOrKey);
+      let allSym = kvs.length > 0;
+      let allNonIdlExpando = kvs.length > 0;
+      for (let ki = 0; ki < kvs.length; ki++) {
+        const kv = kvs[ki];
+        if (!kv || kv.kind === D.V.BOTTOM) continue;
+        const isSym = (kv.kind === D.V.CONCRETE && typeof kv.value === 'symbol') ||
+          (kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol');
+        if (!isSym) allSym = false;
+        if (!isSym && !(kv.kind === D.V.OPAQUE && kv.freshExpando)) allNonIdlExpando = false;
+      }
+      if (allSym) return false;
+      if (allNonIdlExpando && tn !== 'DOMStringMap' && tn !== 'CSSStyleDeclaration' &&
+          tn !== 'DOMTokenList' && tn !== 'NamedNodeMap' && tn !== 'Attr') {
+        return false;
+      }
+    }
     if (tn === 'DOMStringMap' || tn === 'CSSStyleDeclaration' ||
         tn === 'DOMTokenList' || tn === 'NamedNodeMap' || tn === 'Attr') {
       return true;
     }
     if (!tn || !db) return true;
     if (!isDynamicKey && typeof propOrKey === 'string') {
+      if (READONLY_DOM_IDL_PROPS.has(propOrKey)) return false;
       if (propOrKey === 'id' || propOrKey === 'className' || propOrKey === 'style' ||
           propOrKey === 'innerHTML' || propOrKey === 'outerHTML' ||
           propOrKey.startsWith('aria')) {
@@ -96,6 +137,7 @@ function createSetProp(deps, hooks) {
       const td = dbType(db, cur);
       if (td && td.props) {
         for (const p in td.props) {
+          if (READONLY_DOM_IDL_PROPS.has(p)) continue;
           if (strPatternMatches(pat, p)) return true;
         }
       }
@@ -1670,6 +1712,15 @@ function createSetProp(deps, hooks) {
           }
           ctx.opaque.metaMutated = true;
         }
+        // ECMA-262 §19.1.2-19.1.4: global value properties `NaN`, `Infinity`, and
+        // `undefined` have `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`
+        // on every realm global object (`Window` / `NodeGlobal`).
+        if ((variant.domCell === 'dom:global:window' || variant.typeName === 'Window' || variant.typeName === 'NodeGlobal') &&
+            propKind !== 'symbol' &&
+            (propName === 'undefined' || propName === 'NaN' || propName === 'Infinity')) {
+          newState = markMayThrow(newState);
+          continue;
+        }
         const writeDomCell = variant.domCell || globalBuiltinCell;
         if (!writeDomCell && (variant.typeName === 'Function' ||
             propName === 'window' || propName === 'document' || propName === 'nodeType') &&
@@ -1678,13 +1729,6 @@ function createSetProp(deps, hooks) {
             D.concrete(propName, 'string', loc), val, loc);
         }
         if (writeDomCell) {
-          // ECMA-262 §19.1.2-19.1.4: global value properties `NaN`, `Infinity`, and
-          // `undefined` have `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`.
-          if (writeDomCell === 'dom:global:window' && propKind !== 'symbol' &&
-              (propName === 'undefined' || propName === 'NaN' || propName === 'Infinity')) {
-            newState = markMayThrow(newState);
-            continue;
-          }
           // ECMA-262 §20.1.2.19 et al.: built-in constructor `.prototype`
           // properties (`Object.prototype`, `Array.prototype`, `String.prototype`,
           // `Number.prototype`, `Boolean.prototype`, `Function.prototype`, ...)
@@ -1760,7 +1804,9 @@ function createSetProp(deps, hooks) {
                 newState = domSubtreeClearChild(
                   newState, writeDomCell.slice('celchild:'.length), loc, ctx
                 );
-              } else {
+              } else if (writeDomCell !== 'celchild:clone' &&
+                  !(writeDomCell.startsWith('celchild:celdoc:') &&
+                    !writeDomCell.startsWith('celchild:celdoc:parsed-html:'))) {
                 newState = invalidateAllCelDomSubtreeHtml(newState, ctx, loc);
               }
             }
@@ -1769,6 +1815,10 @@ function createSetProp(deps, hooks) {
             if (!writeDh || writeDh.tags.size > 0) {
               newState = invalidateAttachedCelDomSubtreeHtml(newState, loc, ctx);
             }
+          } else if (propName === 'body' && (writeDomCell === 'dom:global:document' ||
+              (variant.typeName && D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Document')))) {
+            newState = writeHeapField(newState, 'dom:__attrsDirty', 'docRootReplaced', D.concrete(true, 'boolean', loc));
+            newState = invalidateAllCelDomSubtreeHtml(newState, ctx, loc);
           }
           // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
           // escapes `&`, `<`, `>` ONLY on normal elements — does NOT escape `"` or `'`,
@@ -1864,7 +1914,7 @@ function createSetProp(deps, hooks) {
     }
   }
 
-  function maybeStampDenseOnLengthWrite(prePrefix, postState, obj, valReg, val, preCell) {
+  function maybeStampDenseOnLengthWrite(preDr, postState, obj, valReg, val, preCell) {
     if (!postState || !postState.heap || !obj || obj.kind !== D.V.OBJECT || !obj.objId) {
       return postState;
     }
@@ -1894,7 +1944,12 @@ function createSetProp(deps, hooks) {
       }
       return true;
     };
-    if (prePrefix && valReg != null && prePrefix[obj.objId] === valReg && D.isNonNegativeIntVal(val)) {
+    const prePrefixReg = preDr && preDr.prefix ? preDr.prefix[obj.objId] : null;
+    const matchesDensePrefix = !!(prePrefixReg && valReg != null && (
+      prePrefixReg === valReg ||
+      (preDr.inc && preDr.inc[valReg] === prePrefixReg)
+    ));
+    if (matchesDensePrefix && D.isNonNegativeIntVal(val)) {
       shouldBeDense = true;
       dependedOnPreDense = true;
     } else if (val && val.kind === D.V.CONCRETE && typeof val.value === 'number' &&
@@ -1925,7 +1980,7 @@ function createSetProp(deps, hooks) {
     if (!shouldBeDense) return postState;
     if (dependedOnPreDense) D.overlayGet(postState.heap, obj.objId);
     let nextCell = Object.freeze(Object.assign({}, postCell, { denseUpToLength: true }));
-    if (D.cellMeta(postCell, 'hasHoles') && prePrefix && valReg != null && prePrefix[obj.objId] === valReg) {
+    if (D.cellMeta(postCell, 'hasHoles') && matchesDensePrefix) {
       nextCell = D.cellDeleteMeta(nextCell, 'hasHoles');
       if (!nextCell.denseUpToLength) {
         nextCell = Object.freeze(Object.assign({}, nextCell, { denseUpToLength: true }));
@@ -1971,14 +2026,14 @@ function createSetProp(deps, hooks) {
     }
     const isLengthWrite = instr.propName === 'length' && !instr.propKind &&
       obj && obj.kind === D.V.OBJECT && obj.objId;
-    const prePrefix = isLengthWrite && state.denseRel ? state.denseRel.prefix : null;
+    const preDr = isLengthWrite ? state.denseRel : null;
     const preCell = isLengthWrite && state.heap ? D.overlayGetRaw(state.heap, obj.objId) : null;
     const res = writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField, false, isSaveOnlyRestore);
     if (!isLengthWrite) return res;
     if (res && typeof res.then === 'function') {
-      return res.then((st) => maybeStampDenseOnLengthWrite(prePrefix, st, obj, instr.value, val, preCell));
+      return res.then((st) => maybeStampDenseOnLengthWrite(preDr, st, obj, instr.value, val, preCell));
     }
-    return maybeStampDenseOnLengthWrite(prePrefix, res, obj, instr.value, val, preCell);
+    return maybeStampDenseOnLengthWrite(preDr, res, obj, instr.value, val, preCell);
   }
 
   function isPurelyNumericKeyMeta(keyMetaVal) {
@@ -2021,8 +2076,11 @@ function createSetProp(deps, hooks) {
         return writeTypeKey + '\0p:' + (sp.prefix || '') + '\x01' + (sp.suffix || '');
       }
     }
-    if (keyMetaVal.kind === D.V.STR_PATTERN && (keyMetaVal.prefix || keyMetaVal.suffix)) {
-      return writeTypeKey + '\0p:' + (keyMetaVal.prefix || '') + '\x01' + (keyMetaVal.suffix || '');
+    if (keyMetaVal.kind === D.V.STR_PATTERN || keyMetaVal.kind === D.V.DISJUNCT) {
+      const sp = strPatternOfKey(keyMetaVal);
+      if (sp && (sp.prefix || sp.suffix)) {
+        return writeTypeKey + '\0p:' + (sp.prefix || '') + '\x01' + (sp.suffix || '');
+      }
     }
     if (isPurelyNumericKeyMeta(keyMetaVal)) {
       return writeTypeKey + '\0n';

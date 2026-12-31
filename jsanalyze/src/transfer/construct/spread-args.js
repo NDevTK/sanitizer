@@ -82,7 +82,7 @@ function createSpreadArgs(deps) {
     let elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
     if ((v.typeName === 'NodeList' || v.typeName === 'HTMLCollection') &&
         typeof v.domCell === 'string' && v.domCell.startsWith('celchild:')) {
-      elem = D.withDomCell(elem, v.domCell);
+      elem = D.withDomCell(elem, v.domCell.replace(/\.(?:childNodes|children)$/, ''));
       if (v.domHtml) {
         elem = Object.freeze(Object.assign({}, elem, { domHtml: v.domHtml }));
       }

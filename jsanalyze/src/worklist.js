@@ -3368,19 +3368,26 @@ class WorklistSession {
         const iv = D.getReg(state, forInInfo.idxReg);
         if (kv && kv.kind === D.V.KEY_LIST && !kv.isArrayKeys &&
             iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
-            Number.isInteger(iv.value) && iv.value >= 0 && iv.value < kv.keys.length &&
-            typeof kv.keys[iv.value] === 'string') {
-          const baseFk = kv.keys[iv.value];
-          if (this.shrinkLoopStates && bm.shrinkLoopHdr != null) {
-            const sls = this.shrinkLoopStates.get(bm.shrinkLoopHdr);
-            if (sls && sls.locked && !sls.locked.dead && sls.locked.initLen <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
-              const cl = readShrinkMeasure(state, sls.locked);
-              if (cl !== null && cl >= 0 && cl < sls.locked.initLen) {
-                return baseFk + ':sl:' + bm.shrinkLoopHdr + ':' + cl;
+            Number.isInteger(iv.value) && iv.value >= 0) {
+          let baseFk = null;
+          if (iv.value < kv.keys.length && typeof kv.keys[iv.value] === 'string') {
+            baseFk = kv.keys[iv.value];
+          } else if (kv.dynTailKeys && iv.value < kv.keys.length + kv.dynTailKeys.length) {
+            const dt = kv.dynTailKeys[iv.value - kv.keys.length];
+            if (dt && dt.singletonKeyId) baseFk = 'sk:' + dt.singletonKeyId;
+          }
+          if (baseFk !== null) {
+            if (this.shrinkLoopStates && bm.shrinkLoopHdr != null) {
+              const sls = this.shrinkLoopStates.get(bm.shrinkLoopHdr);
+              if (sls && sls.locked && !sls.locked.dead && sls.locked.initLen <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+                const cl = readShrinkMeasure(state, sls.locked);
+                if (cl !== null && cl >= 0 && cl < sls.locked.initLen) {
+                  return baseFk + ':sl:' + bm.shrinkLoopHdr + ':' + cl;
+                }
               }
             }
+            return baseFk;
           }
-          return baseFk;
         }
       }
       const arrLoopInfo = bm.exactArrOfBlock;
@@ -3850,9 +3857,18 @@ class WorklistSession {
         prevInLoopBlock = ctx.step.inLoopBlock;
         prevStateIds = ctx.step.stateAssumptionIds;
         prevForInKey = ctx.frame.activeForInKey;
-        const activeForInKey = ((bm && (bm.exactForInLoop || bm.exactArrOfBlock || (this.shrinkLoopStates && bm.shrinkLoopHdr != null))) || curConcreteStep)
+        let activeForInKey = ((bm && (bm.exactForInLoop || bm.exactArrOfBlock || (this.shrinkLoopStates && bm.shrinkLoopHdr != null))) || curConcreteStep)
           ? this._computeActiveForInKey(bm, state, curConcreteStep)
           : null;
+        if (activeForInKey && activeForInKey.startsWith('ai:') &&
+            state && state.callStack && state.callStack.length > 0) {
+          if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
+          const topF = state.callStack[state.callStack.length - 1];
+          const outerFk = topF && typeof topF.forInKey === 'string' ? topF.forInKey : null;
+          if (outerFk && outerFk.startsWith('ai:') && outerFk.indexOf('.') === -1) {
+            activeForInKey = outerFk + '.' + activeForInKey.slice(3);
+          }
+        }
         ctx.frame.path = currentPath;
         ctx.frame.blockId = blockId;
         ctx.frame.fromBlock = inFromBlock;

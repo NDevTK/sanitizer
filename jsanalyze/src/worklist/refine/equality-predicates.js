@@ -677,33 +677,73 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
       const lVars = lv ? D.disjunctVariants(lv) : [];
       const rVars = rv ? D.disjunctVariants(rv) : [];
       if (lVars.length > 0 && rVars.length > 0) {
+        const db = ctx ? ctx.typeDB : null;
+        const intersectSubtype = (v, matches) => {
+          if (!db || !v || v.kind !== D.V.OPAQUE || !v.typeName ||
+              (v.typeNames && v.typeNames.size > 1) || matches.length === 0) {
+            return v;
+          }
+          let commonSub = null;
+          for (let mi = 0; mi < matches.length; mi++) {
+            const mv = matches[mi];
+            if (!mv || mv.kind !== D.V.OPAQUE || !mv.typeName ||
+                (mv.typeNames && mv.typeNames.size > 1)) {
+              return v;
+            }
+            if (mv.typeName === v.typeName || !D.typeChainIncludes(db, mv.typeName, v.typeName)) {
+              return v;
+            }
+            if (commonSub === null) commonSub = mv.typeName;
+            else if (commonSub !== mv.typeName) return v;
+          }
+          if (!commonSub) return v;
+          const narrowed = Object.assign({}, v, { typeName: commonSub });
+          if (matches.length === 1 && matches[0].domCell && !v.domCell) {
+            narrowed.domCell = matches[0].domCell;
+          }
+          return Object.freeze(narrowed);
+        };
         const keptL = [];
+        let changedL = false;
         for (let i = 0; i < lVars.length; i++) {
           const av = lVars[i];
           if (!av || av.kind === D.V.BOTTOM) continue;
-          let anyMatch = false;
+          const matches = [];
           for (let j = 0; j < rVars.length; j++) {
-            if (!strictEqVariantsDisjoint(av, rVars[j], state, ctx)) { anyMatch = true; break; }
+            if (!strictEqVariantsDisjoint(av, rVars[j], state, ctx)) matches.push(rVars[j]);
           }
-          if (anyMatch) keptL.push(av);
+          if (matches.length > 0) {
+            const nv = intersectSubtype(av, matches);
+            if (nv !== av) changedL = true;
+            keptL.push(nv);
+          } else {
+            changedL = true;
+          }
         }
         const keptR = [];
+        let changedR = false;
         for (let j = 0; j < rVars.length; j++) {
           const bv = rVars[j];
           if (!bv || bv.kind === D.V.BOTTOM) continue;
-          let anyMatch = false;
+          const matches = [];
           for (let i = 0; i < lVars.length; i++) {
-            if (!strictEqVariantsDisjoint(lVars[i], bv, state, ctx)) { anyMatch = true; break; }
+            if (!strictEqVariantsDisjoint(lVars[i], bv, state, ctx)) matches.push(lVars[i]);
           }
-          if (anyMatch) keptR.push(bv);
+          if (matches.length > 0) {
+            const nv = intersectSubtype(bv, matches);
+            if (nv !== bv) changedR = true;
+            keptR.push(nv);
+          } else {
+            changedR = true;
+          }
         }
         let nextSt = state;
-        if (keptL.length < lVars.length) {
+        if (changedL) {
           const nl = keptL.length === 0 ? D.bottom() : D.disjunct(keptL, lv.provenance);
           nextSt = D.refineReg(nextSt, def.left, nl);
           nextSt = refineClosureCellIfRead(nextSt, defs, def.left, nl);
         }
-        if (keptR.length < rVars.length) {
+        if (changedR) {
           const nr = keptR.length === 0 ? D.bottom() : D.disjunct(keptR, rv.provenance);
           nextSt = D.refineReg(nextSt, def.right, nr);
           nextSt = refineClosureCellIfRead(nextSt, defs, def.right, nr);

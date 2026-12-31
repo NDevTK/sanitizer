@@ -281,4 +281,11 @@ module.exports = {
   mergeDomHtml: domHtmlMod.mergeDomHtml,
   domHtmlLeq: domHtmlMod.domHtmlLeq,
   domHtmlCannotContainTag: domHtmlMod.domHtmlCannotContainTag,
+  EMPTY_DOM_TOKENS: domHtmlMod.EMPTY_DOM_TOKENS,
+  makeDomTokensFromSet: domHtmlMod.makeDomTokensFromSet,
+  domTokensFromString: domHtmlMod.domTokensFromString,
+  domTokensFromValue: domHtmlMod.domTokensFromValue,
+  mergeDomTokens: domHtmlMod.mergeDomTokens,
+  domTokensLeq: domHtmlMod.domTokensLeq,
+  domTokensCanContain: domHtmlMod.domTokensCanContain,
 };

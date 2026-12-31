@@ -172,7 +172,24 @@ function createHasKey(deps) {
         cell.kind !== 'Number' && cell.kind !== 'Boolean' &&
         cell.kind !== 'BigInt' && cell.kind !== 'Symbol' && cell.kind !== 'String') return null;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
-        D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
+        D.cellMeta(cell, 'opaqueSource')) return null;
+    let dynTailKeys = null;
+    if (D.cellMeta(cell, 'computedWrite')) {
+      if (!(opts && opts.allowSingletonComputedKey) || !opts.ctx || !opts.ctx.alloc ||
+          D.cellMeta(cell, 'cwMaybeAbsent') || D.cellMeta(cell, 'hasDeletedProp')) {
+        return null;
+      }
+      const cwk = D.cellMeta(cell, 'computedWriteKey');
+      if (!cwk || cwk.kind !== D.V.OPAQUE || cwk.typeName !== 'String' ||
+          !cwk.singletonKeyId ||
+          (opts.ctx.alloc.multiSingletonKeyIds && opts.ctx.alloc.multiSingletonKeyIds.has(cwk.singletonKeyId)) ||
+          !cwk.strPattern || (!cwk.strPattern.prefix && !cwk.strPattern.suffix)) {
+        return null;
+      }
+      const skVal = D.cellMeta(cell, 'sk:' + cwk.singletonKeyId);
+      if (!skVal || skVal.kind === D.V.BOTTOM) return null;
+      dynTailKeys = [cwk];
+    }
     const fields = cell.fields;
     const keys = [];
     const seen = new Set();
@@ -209,10 +226,22 @@ function createHasKey(deps) {
         maybeAbsentFields = nextMa;
       }
     }
+    if (dynTailKeys) {
+      const sp = dynTailKeys[0].strPattern;
+      for (let ki = 0; ki < keys.length; ki++) {
+        if (strPatternMatches(sp, keys[ki])) return null;
+      }
+      if (cell.nonEnum) {
+        for (const nek of cell.nonEnum) {
+          if (strPatternMatches(sp, nek)) return null;
+        }
+      }
+    }
     const isNullProto = !!(cell.nullProto && !cell.protoUnknown);
     const protos = D.cellProtos(cell);
     return {
       keys,
+      dynTailKeys,
       nullProto: isNullProto,
       isArray: cell.kind === 'Array',
       isArguments: cell.kind === 'Arguments',
@@ -230,7 +259,7 @@ function createHasKey(deps) {
   // enumerable keys, then those of each object on its prototype chain
   // (`Object.create(proto)`, `F.prototype.x = …`, mutated `Object.prototype`),
   // each name once. Returns null when any link of the chain is not exactly known.
-  function forInKeys(state, v) {
+  function forInKeys(state, v, ctx) {
     if (v && v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
       let first = null;
       let allSame = true;
@@ -240,42 +269,72 @@ function createHasKey(deps) {
       for (let i = 0; i < v.variants.length; i++) {
         const vv = v.variants[i];
         if (!vv || vv.kind === D.V.BOTTOM) continue;
-        const info = forInKeysSingle(state, vv);
+        const info = forInKeysSingle(state, vv, ctx);
         if (!info) return null;
         if (!info.nullProto) allNullProto = false;
-        const sig = (info.isArray ? '1:' : '0:') + info.keys.join('\0');
+        const dtSig = (info.dynTailKeys && info.dynTailKeys.length > 0)
+          ? ('\x01' + info.dynTailKeys.map(k => k.singletonKeyId || '').join('\x02'))
+          : '';
+        const sig = (info.isArray ? '1:' : '0:') + info.keys.join('\0') + dtSig;
         if (!seenSig.has(sig)) {
           seenSig.add(sig);
-          distinctLists.push({ keys: info.keys, isArray: !!info.isArray });
+          distinctLists.push({ keys: info.keys, dynTailKeys: info.dynTailKeys || null, isArray: !!info.isArray });
         }
         if (!first) {
           first = info;
         } else if (allSame) {
-          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length) {
+          const fDt = first.dynTailKeys;
+          const iDt = info.dynTailKeys;
+          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length ||
+              (fDt ? fDt.length : 0) !== (iDt ? iDt.length : 0)) {
             allSame = false;
           } else {
             for (let ki = 0; ki < first.keys.length; ki++) {
               if (info.keys[ki] !== first.keys[ki]) { allSame = false; break; }
+            }
+            if (allSame && fDt && iDt) {
+              for (let di = 0; di < fDt.length; di++) {
+                if (fDt[di].singletonKeyId !== iDt[di].singletonKeyId) { allSame = false; break; }
+              }
             }
           }
         }
       }
       if (!first) return null;
       if (allSame || distinctLists.length === 1) {
-        return { keys: first.keys, nullProto: allNullProto, isArray: first.isArray, proto: undefined, protos: undefined };
+        return {
+          keys: first.keys,
+          dynTailKeys: first.dynTailKeys || null,
+          nullProto: allNullProto,
+          isArray: first.isArray,
+          proto: undefined,
+          protos: undefined,
+        };
       }
       return { keyLists: distinctLists, nullProto: allNullProto, isArray: false, proto: undefined, protos: undefined };
     }
-    return forInKeysSingle(state, v);
+    return forInKeysSingle(state, v, ctx);
   }
 
-  function forInKeysSingle(state, v) {
-    const own = extractExactOwnObjectKeys(state, v);
+  function forInKeysSingle(state, v, ctx) {
+    const skOpts = ctx ? { allowSingletonComputedKey: true, ctx } : null;
+    const own = extractExactOwnObjectKeys(state, v, skOpts);
     if (!own) return null;
     if (own.protoUnknown) return null;
     if (own.nullProto) return own;
     const keys = own.keys.slice();
     const seenKeys = new Set(keys);
+    const dynTailKeys = own.dynTailKeys ? own.dynTailKeys.slice() : [];
+    const seenDynSk = new Set(dynTailKeys.map(k => k.singletonKeyId));
+    const addDynTails = (list) => {
+      if (!list || list.length === 0) return;
+      for (let di = 0; di < list.length; di++) {
+        const dk = list[di];
+        if (!dk || !dk.singletonKeyId || seenDynSk.has(dk.singletonKeyId)) continue;
+        seenDynSk.add(dk.singletonKeyId);
+        dynTailKeys.push(dk);
+      }
+    };
     // ECMA-262 §14.7.5.6 step 6: own non-enumerable properties (such as
     // standard built-in constructor `.prototype` or `nonEnum` keys) are added
     // to `visited` and shadow enumerable properties of the same name on prototypes.
@@ -309,11 +368,12 @@ function createHasKey(deps) {
         }
         continue;
       }
-      const inherited = extractExactOwnObjectKeys(state, D.objectRef(protoId, 'Object', null));
+      const inherited = extractExactOwnObjectKeys(state, D.objectRef(protoId, 'Object', null), skOpts);
       if (!inherited || inherited.protoUnknown) return null;
       for (const k of inherited.keys) {
         if (!seenKeys.has(k)) { seenKeys.add(k); keys.push(k); }
       }
+      addDynTails(inherited.dynTailKeys);
       if (inherited.cell && inherited.cell.nonEnum) {
         for (const nek of inherited.cell.nonEnum) seenKeys.add(nek);
       }
@@ -346,17 +406,36 @@ function createHasKey(deps) {
         if (seenCells.has(bid)) continue;
         const bc = D.overlayGet(state.heap, bid);
         if (!bc) continue;
-        const bInfo = extractExactOwnObjectKeys(state, D.objectRef(bid, 'Object', null));
+        const bInfo = extractExactOwnObjectKeys(state, D.objectRef(bid, 'Object', null), skOpts);
         if (!bInfo) return null;
         for (const k of bInfo.keys) {
           if (!seenKeys.has(k)) { seenKeys.add(k); keys.push(k); }
         }
+        addDynTails(bInfo.dynTailKeys);
         if (bInfo.cell && bInfo.cell.nonEnum) {
           for (const nek of bInfo.cell.nonEnum) seenKeys.add(nek);
         }
       }
     }
-    return { keys, nullProto: false, isArray: own.isArray, proto: own.proto, protos: own.protos };
+    if (dynTailKeys.length > 0) {
+      // Ensure every dynamic singleton tail key is provably disjoint from every
+      // collected own/inherited concrete & nonEnum key so no key can be
+      // double-enumerated or shadowed.
+      for (let di = 0; di < dynTailKeys.length; di++) {
+        const sp = dynTailKeys[di].strPattern;
+        for (const sk of seenKeys) {
+          if (strPatternMatches(sp, sk)) return null;
+        }
+      }
+    }
+    return {
+      keys,
+      dynTailKeys: dynTailKeys.length > 0 ? dynTailKeys : null,
+      nullProto: false,
+      isArray: own.isArray,
+      proto: own.proto,
+      protos: own.protos,
+    };
   }
 
   function collectProtoChainKeys(state, startProtos) {
@@ -519,7 +598,7 @@ function createHasKey(deps) {
     return 'no';
   }
 
-  function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db, ctx, keyReg) {
+  function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db, ctx, keyReg, objReg) {
     // ECMA-262 §13.10.1 (`in`) and §20.1.3.2 (`hasOwnProperty`) inspect the
     // Promise object itself (inheriting `Promise.prototype`), never its
     // fulfilled value; do not unwrap Promises here.
@@ -534,7 +613,7 @@ function createHasKey(deps) {
         // null/undefined receivers throw TypeError on both `in` and `hasOwnProperty`;
         // only non-nullish variants reach a normal boolean result.
         if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
-        const vr = evalObjectHasKey(state, v, kv0, includeProto, loc, db, ctx, keyReg);
+        const vr = evalObjectHasKey(state, v, kv0, includeProto, loc, db, ctx, keyReg, objReg);
         if (!vr || vr.kind !== D.V.CONCRETE || typeof vr.value !== 'boolean') {
           return null;
         }
@@ -1135,6 +1214,26 @@ function createHasKey(deps) {
         if (allFalse) {
           return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
         }
+      }
+    }
+    if (obj0 && obj0.kind === D.V.OPAQUE && obj0.typeName && !(obj0.typeNames && obj0.typeNames.size > 1) &&
+        (obj0.typeName === 'NodeList' || obj0.typeName === 'HTMLCollection' ||
+         obj0.typeName === 'NamedNodeMap' || obj0.typeName === 'FileList' ||
+         obj0.typeName === 'DOMTokenList' || obj0.typeName === 'StyleSheetList' ||
+         obj0.typeName === 'TypedArray' || obj0.typeName === 'Int8Array' ||
+         obj0.typeName === 'Uint8Array' || obj0.typeName === 'Uint8ClampedArray' ||
+         obj0.typeName === 'Int16Array' || obj0.typeName === 'Uint16Array' ||
+         obj0.typeName === 'Int32Array' || obj0.typeName === 'Uint32Array' ||
+         obj0.typeName === 'Float16Array' || obj0.typeName === 'Float32Array' ||
+         obj0.typeName === 'Float64Array' || obj0.typeName === 'BigInt64Array' ||
+         obj0.typeName === 'BigUint64Array') &&
+        kv0 && D.isNonNegativeIntVal(kv0) && objReg != null &&
+        !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      const lrO = (keyReg != null && state && state.denseRel && state.denseRel.lenReg)
+        ? state.denseRel.lenReg[keyReg]
+        : null;
+      if (lrO && lrO.delta === -1 && lrO.objId === 'oreg:' + objReg) {
+        return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
       }
     }
     if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&

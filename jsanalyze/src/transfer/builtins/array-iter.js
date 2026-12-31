@@ -1089,7 +1089,7 @@ function createArrayIterBuiltins(deps, helpers) {
               }
               if ((tv.typeName === 'NodeList' || tv.typeName === 'HTMLCollection') &&
                   typeof tv.domCell === 'string' && tv.domCell.startsWith('celchild:')) {
-                elemVal = D.withDomCell(elemVal, tv.domCell);
+                elemVal = D.withDomCell(elemVal, tv.domCell.replace(/\.(?:childNodes|children)$/, ''));
                 if (tv.domHtml) {
                   elemVal = Object.freeze(Object.assign({}, elemVal, { domHtml: tv.domHtml }));
                 }

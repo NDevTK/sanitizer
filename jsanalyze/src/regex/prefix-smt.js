@@ -771,10 +771,233 @@ function nodeLiteralAffixes(root, flags) {
   return results.get(root) || EMPTY;
 }
 
+// Sound refutation for whitespace-delimited token-boundary regexes tested
+// against strings whose HTML Infra §4.5 ASCII-whitespace-separated tokens all
+// have lowercase forms in `domTokens.tokens` (e.g. closed-world `className`).
+// Matches `(^|W1) L (W2|$)` (or top-level alternation of such sequences) where:
+//   - `L` is a non-empty literal containing no ASCII whitespace (`[ \t\n\f\r]`)
+//     and no characters matched by `W1`/`W2`,
+//   - `W1`, `W2` are non-negated character classes matching whitespace (either
+//     strict subsets of `[ \t\n\f\r]`, or wider whitespace classes such as `\s`
+//     when no token in `domTokens.tokens` contains any code unit in `W1`/`W2`),
+//   - under `/i`, both `L` and all tokens in `domTokens.tokens` are ASCII-only
+//     (avoiding Unicode cross-range case folds such as U+017F / U+212A).
+// If every branch requires a literal token `L` whose lowercase is absent from
+// `domTokens.tokens`, no string in `gamma(domTokens)` can match.
+function tokenSetTestRefuted(parsed, domTokens) {
+  if (!parsed || !parsed.ok || !parsed.ast || !domTokens || !domTokens.tokens) return false;
+  const fl = parsed.flags || {};
+  if (fl.y) return false;
+  const isAsciiWsCp = (cp) => cp === 9 || cp === 10 || cp === 12 || cp === 13 || cp === 32;
+  const classMatchesCp = (set, cp) => {
+    for (let i = 0; i < set.length; i++) {
+      if (cp >= set[i][0] && cp <= set[i][1]) return true;
+    }
+    return false;
+  };
+  const isAsciiOnlyStr = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) >= 0x80) return false;
+    }
+    return true;
+  };
+  const allTokensAscii = () => {
+    for (const t of domTokens.tokens) {
+      if (!isAsciiOnlyStr(t)) return false;
+    }
+    return true;
+  };
+  const isPureAsciiWsClass = (set) => {
+    if (!Array.isArray(set) || set.length === 0) return false;
+    for (let i = 0; i < set.length; i++) {
+      const lo = set[i][0];
+      const hi = set[i][1];
+      for (let cp = lo; cp <= hi; cp++) {
+        if (!isAsciiWsCp(cp)) return false;
+      }
+    }
+    return true;
+  };
+  // Every code point in `set` must be case-invariant (so testing lowercased
+  // `domTokens.tokens` is sound for all original casings) and absent from every
+  // token in `domTokens.tokens`.
+  const classDisjointFromTokens = (set) => {
+    if (!Array.isArray(set) || set.length === 0) return false;
+    if (isPureAsciiWsClass(set)) return true;
+    for (let i = 0; i < set.length; i++) {
+      const lo = set[i][0];
+      const hi = set[i][1];
+      // Only accept well-known case-invariant whitespace code points (`\s`).
+      for (let cp = lo; cp <= hi; cp++) {
+        if (!((cp >= 9 && cp <= 13) || cp === 32 || cp === 160 || cp === 5760 ||
+              (cp >= 8192 && cp <= 8202) || cp === 8232 || cp === 8233 ||
+              cp === 8239 || cp === 8287 || cp === 12288 || cp === 65279)) {
+          return false;
+        }
+      }
+    }
+    for (const t of domTokens.tokens) {
+      for (let ci = 0; ci < t.length; ci++) {
+        if (classMatchesCp(set, t.charCodeAt(ci))) return false;
+      }
+    }
+    return true;
+  };
+  if (fl.m) {
+    // Under `/m`, `^`/`$` also match around `\u2028`/`\u2029`.
+    for (const t of domTokens.tokens) {
+      if (t.indexOf('\u2028') !== -1 || t.indexOf('\u2029') !== -1) return false;
+    }
+  }
+  const unwrapGroup = (node) => {
+    let cur = node;
+    while (cur && cur.type === 'group' && cur.body) cur = cur.body;
+    return cur;
+  };
+  const extractWsClass = (node) => {
+    let cur = unwrapGroup(node);
+    if (cur && cur.type === 'quant' && cur.min >= 1 && cur.body) {
+      cur = unwrapGroup(cur.body);
+    }
+    if (!cur) return null;
+    if (cur.type === 'char' && typeof cur.cp === 'number') {
+      return [[cur.cp, cur.cp]];
+    }
+    if (cur.type === 'class' && !cur.negated && Array.isArray(cur.set) && cur.set.length > 0) {
+      return cur.set;
+    }
+    return null;
+  };
+  const extractBoundarySet = (node, anchorKind) => {
+    const cur = unwrapGroup(node);
+    if (!cur) return null;
+    if (cur.type === 'assert' && cur.kind === anchorKind) return [];
+    const directWs = extractWsClass(cur);
+    if (directWs) return classDisjointFromTokens(directWs) ? directWs : null;
+    if (cur.type === 'alt' && Array.isArray(cur.alts) && cur.alts.length === 2) {
+      const a0 = unwrapGroup(cur.alts[0]);
+      const a1 = unwrapGroup(cur.alts[1]);
+      let wsNode = null;
+      if (a0 && a0.type === 'assert' && a0.kind === anchorKind) wsNode = a1;
+      else if (a1 && a1.type === 'assert' && a1.kind === anchorKind) wsNode = a0;
+      if (!wsNode) return null;
+      const wsSet = extractWsClass(wsNode);
+      if (!wsSet || !classDisjointFromTokens(wsSet)) return null;
+      return wsSet;
+    }
+    return null;
+  };
+  const checkSeqBranch = (branchNode) => {
+    const node = unwrapGroup(branchNode);
+    if (!node || node.type !== 'seq' || !Array.isArray(node.items) || node.items.length < 3) {
+      return false;
+    }
+    const items = node.items;
+    const leftWs = extractBoundarySet(items[0], 'start');
+    if (leftWs === null) return false;
+    const rightWs = extractBoundarySet(items[items.length - 1], 'end');
+    if (rightWs === null) return false;
+    let lit = '';
+    for (let i = 1; i < items.length - 1; i++) {
+      const it = unwrapGroup(items[i]);
+      let cp = null;
+      if (it && it.type === 'char' && typeof it.cp === 'number') {
+        cp = it.cp;
+      } else if (it && it.type === 'class' && !it.negated && Array.isArray(it.set) &&
+          it.set.length === 1 && it.set[0][0] === it.set[0][1]) {
+        cp = it.set[0][0];
+      } else {
+        return false;
+      }
+      if (cp < 0 || cp > 0xFFFF || isAsciiWsCp(cp)) return false;
+      if (leftWs.length > 0 && classMatchesCp(leftWs, cp)) return false;
+      if (rightWs.length > 0 && classMatchesCp(rightWs, cp)) return false;
+      lit += String.fromCharCode(cp);
+    }
+    if (lit.length === 0) return false;
+    if (fl.i && (!isAsciiOnlyStr(lit) || !allTokensAscii())) return false;
+    return !domTokens.tokens.has(lit.toLowerCase());
+  };
+  const root = unwrapGroup(parsed.ast);
+  if (!root) return false;
+  if (root.type === 'alt' && Array.isArray(root.alts) && root.alts.length > 0) {
+    for (let i = 0; i < root.alts.length; i++) {
+      if (!checkSeqBranch(root.alts[i])) return false;
+    }
+    return true;
+  }
+  return checkSeqBranch(root);
+}
+
+// Recognize global greedy token-extraction regexes such as `/[^\x20\t\r\n\f]+/g`
+// or `/\S+/g` whose delimiter set `W` includes all 5 HTML Infra §4.5 ASCII
+// whitespace code points AND is case-invariant whitespace disjoint from every
+// token in `domTokens.tokens`. Under those conditions, every element returned
+// by `str.match(re)` is a complete ASCII-whitespace token of `str` (so its
+// lowercase belongs to `domTokens.tokens`), and if `domTokens.tokens.size === 0`
+// then `str.match(re)` is guaranteed to return `null`.
+function isAsciiWsTokenExtractRegex(parsed, domTokens) {
+  if (!parsed || !parsed.ok || !parsed.ast || !domTokens || !domTokens.tokens) return false;
+  const fl = parsed.flags || {};
+  if (!fl.g || fl.y) return false;
+  if (fl.u || fl.v) {
+    for (const t of domTokens.tokens) {
+      for (let i = 0; i < t.length; i++) {
+        const cu = t.charCodeAt(i);
+        if (cu >= 0xD800 && cu <= 0xDFFF) return false;
+      }
+    }
+  }
+  let cur = parsed.ast;
+  while (cur && cur.type === 'group' && cur.body) cur = cur.body;
+  if (!cur || cur.type !== 'quant' || cur.min !== 1 || cur.max !== Infinity || cur.lazy || !cur.body) {
+    return false;
+  }
+  let body = cur.body;
+  while (body && body.type === 'group' && body.body) body = body.body;
+  if (!body || body.type !== 'class' || !Array.isArray(body.set) || body.set.length === 0) {
+    return false;
+  }
+  const excluded = body.negated ? body.set : csNegate(body.set);
+  if (!Array.isArray(excluded) || excluded.length === 0) return false;
+  // Must exclude all 5 ASCII whitespace code points so runs cannot merge adjacent tokens.
+  if (!csHas(excluded, 9) || !csHas(excluded, 10) || !csHas(excluded, 12) ||
+      !csHas(excluded, 13) || !csHas(excluded, 32)) {
+    return false;
+  }
+  // Every excluded code point must be case-invariant whitespace and absent from
+  // all tokens in `domTokens.tokens` so runs cannot split a token in half.
+  let hasNonAsciiWs = false;
+  for (let i = 0; i < excluded.length; i++) {
+    const lo = excluded[i][0];
+    const hi = excluded[i][1];
+    for (let cp = lo; cp <= hi; cp++) {
+      if (cp === 9 || cp === 10 || cp === 12 || cp === 13 || cp === 32) continue;
+      if (cp === 11 || cp === 160 || cp === 5760 ||
+          (cp >= 8192 && cp <= 8202) || cp === 8232 || cp === 8233 ||
+          cp === 8239 || cp === 8287 || cp === 12288 || cp === 65279) {
+        hasNonAsciiWs = true;
+        continue;
+      }
+      return false;
+    }
+  }
+  if (hasNonAsciiWs) {
+    for (const t of domTokens.tokens) {
+      for (let ci = 0; ci < t.length; ci++) {
+        if (csHas(excluded, t.charCodeAt(ci))) return false;
+      }
+    }
+  }
+  return true;
+}
+
 module.exports = {
   isSuffixInsensitive,
   prefixTestRefuted,
   concatPiecesTestRefuted,
+  tokenSetTestRefuted,
+  isAsciiWsTokenExtractRegex,
   analyzePrefixLockedExec,
   hasRangeClass,
   regexToSmtReAst,

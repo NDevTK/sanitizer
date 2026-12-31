@@ -1820,8 +1820,53 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         }
       }
     }
+    let nextDomTokens = null;
+    const valHasDomTokens = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      if (v.domTokens) return true;
+      if (v.kind === D.V.DISJUNCT) {
+        const vs = D.disjunctVariants(v);
+        for (let i = 0; i < vs.length; i++) if (vs[i] && vs[i].domTokens) return true;
+      }
+      return false;
+    };
+    if (valHasDomTokens(a) || valHasDomTokens(b)) {
+      const ta = D.domTokensFromValue(a, 'string');
+      const tb = ta ? D.domTokensFromValue(b, 'string') : null;
+      if (ta && tb) {
+        const sideHasAsciiWsBoundary = (v, vConc, isEnd) => {
+          const re = isEnd ? /[ \t\n\f\r]$/ : /^[ \t\n\f\r]/;
+          if (vConc !== null) return vConc.length === 0 || re.test(vConc);
+          const vs = D.disjunctVariants(v);
+          let any = false;
+          for (let i = 0; i < vs.length; i++) {
+            const vv = vs[i];
+            if (!vv || vv.kind === D.V.BOTTOM) continue;
+            any = true;
+            if (vv.kind === D.V.CONCRETE) {
+              if (typeof vv.value === 'string' && (vv.value.length === 0 || re.test(vv.value))) continue;
+              return false;
+            }
+            if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+              if (vv.values.every(x => typeof x === 'string' && (x.length === 0 || re.test(x)))) continue;
+              return false;
+            }
+            if (vv.kind === D.V.OPAQUE) {
+              if (vv.domTokens && vv.domTokens.tokens.size === 0) continue;
+              const affix = vv.strPattern && (isEnd ? vv.strPattern.suffix : vv.strPattern.prefix);
+              if (typeof affix === 'string' && affix.length > 0 && re.test(affix)) continue;
+            }
+            return false;
+          }
+          return any;
+        };
+        if (sideHasAsciiWsBoundary(a, aConc, true) || sideHasAsciiWsBoundary(b, bConc, false)) {
+          nextDomTokens = D.mergeDomTokens(ta, tb);
+        }
+      }
+    }
     let outVal = val;
-    if (pre || suf || contains || isFresh || nextKeyDerive) {
+    if (pre || suf || contains || isFresh || nextKeyDerive || nextDomTokens) {
       const patch = {};
       if (pre || suf || contains) {
         const sp = { prefix: pre, suffix: suf };
@@ -1833,6 +1878,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       if (isFresh) patch.freshExpando = true;
       if (nextKeyDerive) patch.keyDerive = nextKeyDerive;
+      if (nextDomTokens) patch.domTokens = nextDomTokens;
       outVal = Object.freeze(Object.assign({}, val, patch));
     }
     // ECMA-262 §13.15.3 + §7.1.17: `prim + ""` / `"" + prim` on a non-object

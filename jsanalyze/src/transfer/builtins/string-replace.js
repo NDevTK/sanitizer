@@ -657,6 +657,16 @@ function createStringReplaceBuiltins(deps, helpers) {
               const repF = SMT.mkReplaceAll(recvF, SMT.mkConst(literalNeedle), SMT.mkConst(replStr));
               if (repF && !repF.incompatible) outVal = D.withFormula(outVal, repF);
             }
+            if ((tv.domTokens || tv.kind === D.V.DISJUNCT) &&
+                /^[ \t\n\f\r]/.test(literalNeedle) && /[ \t\n\f\r]$/.test(literalNeedle) &&
+                replStr.length > 0 && /^[ \t\n\f\r]/.test(replStr) && /[ \t\n\f\r]$/.test(replStr)) {
+              const tvDt = D.domTokensFromValue(tv, false);
+              if (tvDt) {
+                outVal = Object.freeze(Object.assign({}, outVal, {
+                  domTokens: D.mergeDomTokens(tvDt, D.domTokensFromString(replStr)),
+                }));
+              }
+            }
           }
           let outFacts = labels.size > 0
             ? TF.replaceFacts(tvFacts, literalNeedle.length === 1 ? literalNeedle : null, [replStr], true)
@@ -1265,21 +1275,109 @@ function createStringReplaceBuiltins(deps, helpers) {
         const base = D.opaque(outChain, 'String', loc, tv.labels);
         return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
       }
+      const computePreservedDomTokensReplace = () => {
+        if (!tv || tv.kind === D.V.CONCRETE) return null;
+        const tvHasDt = !!(tv.domTokens || (tv.kind === D.V.DISJUNCT && D.disjunctVariants(tv).some(x => x && x.domTokens)));
+        if (!tvHasDt) return null;
+        const tvDt = D.domTokensFromValue(tv, false);
+        if (!tvDt) return null;
+        if (!replArg || replArg.kind !== D.V.CONCRETE || typeof replArg.value !== 'string' ||
+            replArg.value.length === 0 || replArg.value.indexOf('$') !== -1 || replIsCallable) {
+          return null;
+        }
+        const rs = replArg.value;
+        if (!/^[ \t\n\f\r]/.test(rs) || !/[ \t\n\f\r]$/.test(rs)) return null;
+        const patBoundedAsciiWs = (() => {
+          if (patIsString) {
+            return patArg.value.length > 0 && /^[ \t\n\f\r]/.test(patArg.value) && /[ \t\n\f\r]$/.test(patArg.value);
+          }
+          if (!patArg || hasHeapRePat || reOk) return false;
+          const pvs = D.disjunctVariants(patArg);
+          let any = false;
+          for (let i = 0; i < pvs.length; i++) {
+            const pv = pvs[i];
+            if (!pv || pv.kind === D.V.BOTTOM) continue;
+            any = true;
+            if (pv.kind === D.V.CONCRETE && typeof pv.value === 'string' &&
+                pv.value.length > 0 && /^[ \t\n\f\r]/.test(pv.value) && /[ \t\n\f\r]$/.test(pv.value)) {
+              continue;
+            }
+            if (pv.kind === D.V.ONE_OF && pv.typeName === 'string' && Array.isArray(pv.values) && pv.values.length > 0 &&
+                pv.values.every(s => typeof s === 'string' && s.length > 0 && /^[ \t\n\f\r]/.test(s) && /[ \t\n\f\r]$/.test(s))) {
+              continue;
+            }
+            if (pv.kind === D.V.OPAQUE && pv.typeName === 'String' && pv.strPattern &&
+                typeof pv.strPattern.prefix === 'string' && /^[ \t\n\f\r]/.test(pv.strPattern.prefix) &&
+                typeof pv.strPattern.suffix === 'string' && /[ \t\n\f\r]$/.test(pv.strPattern.suffix)) {
+              continue;
+            }
+            return false;
+          }
+          return any;
+        })();
+        if (!patBoundedAsciiWs) return null;
+        const dt = D.mergeDomTokens(tvDt, D.domTokensFromString(rs));
+        const rFirst = rs[0];
+        const rLast = rs[rs.length - 1];
+        const tvAllStartWith = (ch) => {
+          const tvs = D.disjunctVariants(tv);
+          let any = false;
+          for (let i = 0; i < tvs.length; i++) {
+            const vv = tvs[i];
+            if (!vv || vv.kind === D.V.BOTTOM) continue;
+            any = true;
+            if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string' && vv.value.startsWith(ch)) continue;
+            if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+                vv.values.every(s => typeof s === 'string' && s.startsWith(ch))) continue;
+            if (vv.kind === D.V.OPAQUE && vv.strPattern && typeof vv.strPattern.prefix === 'string' &&
+                vv.strPattern.prefix.startsWith(ch)) continue;
+            return false;
+          }
+          return any;
+        };
+        const tvAllEndWith = (ch) => {
+          const tvs = D.disjunctVariants(tv);
+          let any = false;
+          for (let i = 0; i < tvs.length; i++) {
+            const vv = tvs[i];
+            if (!vv || vv.kind === D.V.BOTTOM) continue;
+            any = true;
+            if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string' && vv.value.endsWith(ch)) continue;
+            if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+                vv.values.every(s => typeof s === 'string' && s.endsWith(ch))) continue;
+            if (vv.kind === D.V.OPAQUE && vv.strPattern && typeof vv.strPattern.suffix === 'string' &&
+                vv.strPattern.suffix.endsWith(ch)) continue;
+            return false;
+          }
+          return any;
+        };
+        const pre = tvAllStartWith(rFirst) ? rFirst : '';
+        const suf = tvAllEndWith(rLast) ? rLast : '';
+        return { dt, pre, suf };
+      };
+      const domTokReplaceInfo = computePreservedDomTokensReplace();
       const cleanReplPreserves = !!(replIsCleanString && replArg.value.indexOf('$') === -1 &&
         tvTainted && tvFacts && tvFacts.size > 0 && tv.kind !== D.V.CONCRETE &&
         (patIsString || (reOk && !patReTampered)));
-      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan || cleanReplPreserves) {
+      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan || cleanReplPreserves || domTokReplaceInfo) {
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        const outLbls = mergeLabelSets(tv.labels || D.EMPTY_LABELS, replArg && replArg.labels);
+        let outVal = D.opaque(outChain, 'String', loc, outLbls);
+        if (domTokReplaceInfo) {
+          const patch = { domTokens: domTokReplaceInfo.dt };
+          if (domTokReplaceInfo.pre || domTokReplaceInfo.suf) {
+            patch.strPattern = Object.freeze({ prefix: domTokReplaceInfo.pre, suffix: domTokReplaceInfo.suf });
+          }
+          outVal = Object.freeze(Object.assign({}, outVal, patch));
+        }
         let outFacts = (globalCleanRemoved || cleanReplPreserves)
           ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
           : null;
         if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
         if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);
-        return {
-          state,
-          value: D.withSanitizedFor(D.opaque(outChain, 'String', loc, tv.labels || D.EMPTY_LABELS), outFacts),
-        };
+        if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
+        return { state, value: outVal };
       }
       if (hasHeapRePat) {
         let outLabels = tv.labels || D.EMPTY_LABELS;

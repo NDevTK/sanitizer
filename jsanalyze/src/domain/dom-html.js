@@ -344,6 +344,129 @@ function domHtmlCannotContainTag(dh, tagName) {
   return !dh.tags.has(lower);
 }
 
+// --- Closed-world ASCII whitespace-separated token-set lattice (`domTokens`) ---
+// Represents strings of the form `(ws* tok (ws+ tok)* ws*)?` where `ws` is HTML
+// Infra §4.5 ASCII whitespace (`[ \t\n\f\r]`) and every non-empty token's
+// lowercase form belongs to the finite frozen set `tokens`.
+//
+// Lattice structure:
+//   - `EMPTY_DOM_TOKENS` (`tokens = ∅`): only ASCII whitespace (including `""`).
+//   - `{ tokens: ReadonlySet<string>, key: string }`: finite token subset drawn
+//     from the program's finite HTML / concrete class-token literals.
+//   - `null` / `undefined` (`TOP`): arbitrary string.
+const EMPTY_DOM_TOKENS = Object.freeze({
+  tokens: freezeSet(),
+  key: '',
+});
+
+function makeDomTokensFromSet(set) {
+  if (!set || set.size === 0) return EMPTY_DOM_TOKENS;
+  const sorted = Array.from(set).sort();
+  return Object.freeze({
+    tokens: freezeSet(sorted),
+    key: JSON.stringify(sorted),
+  });
+}
+
+function domTokensFromString(str) {
+  if (typeof str !== 'string' || str.length === 0) return EMPTY_DOM_TOKENS;
+  const parts = str.split(/[ \t\n\f\r]+/);
+  let out = null;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p) continue;
+    if (!out) out = new Set();
+    out.add(p.toLowerCase());
+  }
+  return out ? makeDomTokensFromSet(out) : EMPTY_DOM_TOKENS;
+}
+
+function mergeDomTokens(ta, tb) {
+  if (!ta || !tb) return null;
+  if (ta === tb || ta.key === tb.key) return ta;
+  if (ta.tokens.size === 0) return tb;
+  if (tb.tokens.size === 0) return ta;
+  const merged = new Set(ta.tokens);
+  for (const t of tb.tokens) merged.add(t);
+  return makeDomTokensFromSet(merged);
+}
+
+function domTokensLeq(ta, tb) {
+  if (!tb) return true;
+  if (!ta) return false;
+  if (ta === tb || ta.key === tb.key) return true;
+  if (ta.tokens.size === 0) return true;
+  if (ta.tokens.size > tb.tokens.size) return false;
+  for (const t of ta.tokens) {
+    if (!tb.tokens.has(t)) return false;
+  }
+  return true;
+}
+
+function domTokensCanContain(dt, token) {
+  if (!dt || !dt.tokens || typeof token !== 'string' || token.length === 0) return true;
+  if (/[ \t\n\f\r]/.test(token)) return true;
+  return dt.tokens.has(token.toLowerCase());
+}
+
+// Extract a sound `domTokens` upper bound from any abstract value `val`
+// (strictly iterative over `V.DISJUNCT`).
+// `nullishMode`:
+//   - `true`: `null`/`undefined` map to `EMPTY_DOM_TOKENS` (`Array.prototype.join`).
+//   - `'string'`: `null`/`undefined` map to `"null"`/`"undefined"` (`ToString`/`DOMString`).
+//   - falsy: `null`/`undefined` return `null` (unknown / TOP).
+function domTokensFromValue(val, nullishMode) {
+  if (!val || val.kind === V.BOTTOM) return null;
+  let merged = null;
+  const stack = [val];
+  let any = false;
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);
+      continue;
+    }
+    any = true;
+    let dt = null;
+    if (v.kind === V.OPAQUE) {
+      if (v.domTokens) dt = v.domTokens;
+      else return null;
+    } else if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined) {
+        if (nullishMode === true) dt = EMPTY_DOM_TOKENS;
+        else if (nullishMode === 'string') dt = domTokensFromString(v.value === null ? 'null' : 'undefined');
+        else return null;
+      } else if (typeof v.value === 'string' || typeof v.value === 'number' ||
+          typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        dt = domTokensFromString(String(v.value));
+      } else {
+        return null;
+      }
+    } else if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let i = 0; i < v.values.length; i++) {
+        const x = v.values[i];
+        let xdt = null;
+        if (x === null || x === undefined) {
+          if (nullishMode === true) xdt = EMPTY_DOM_TOKENS;
+          else if (nullishMode === 'string') xdt = domTokensFromString(x === null ? 'null' : 'undefined');
+          else return null;
+        } else if (typeof x === 'string' || typeof x === 'number' ||
+            typeof x === 'boolean' || typeof x === 'bigint') {
+          xdt = domTokensFromString(String(x));
+        } else {
+          return null;
+        }
+        dt = dt ? mergeDomTokens(dt, xdt) : xdt;
+      }
+    } else {
+      return null;
+    }
+    merged = merged ? mergeDomTokens(merged, dt) : dt;
+  }
+  return any ? merged : null;
+}
+
 module.exports = {
   EMPTY_DOM_HTML,
   HTML5_IMPLIED_OR_ALIAS_TAGS,
@@ -353,4 +476,11 @@ module.exports = {
   mergeDomHtml,
   domHtmlLeq,
   domHtmlCannotContainTag,
+  EMPTY_DOM_TOKENS,
+  makeDomTokensFromSet,
+  domTokensFromString,
+  domTokensFromValue,
+  mergeDomTokens,
+  domTokensLeq,
+  domTokensCanContain,
 };

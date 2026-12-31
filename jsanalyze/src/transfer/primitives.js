@@ -10,6 +10,7 @@
 'use strict';
 
 const { OP } = require('../ir.js');
+const BOUNDS = require('../bounds.js');
 const D = require('../domain.js');
 const { isStringLikeValue } = require('./operators.js');
 
@@ -2051,6 +2052,142 @@ function param0KindSuffix(ctx, state) {
   return '';
 }
 
+// Bounded 1-Param Static DOM-Identity Sensitivity: when a function allocates an
+// object/array (`'a'` or `'oc'`) and all non-nullish variants of its first
+// parameter share one static DOM identity (`window`, `document`, `body`, `head`,
+// `documentElement`, `getElementById(id)`, `querySelector(sel)`), qualify the
+// cell ID by that finite static DOM tag so per-node caches and event tables
+// (e.g. `Data.cache(document)` vs `Data.cache(window)` vs `Data.cache(#tip)`)
+// stay disjoint instead of merging across unrelated DOM targets.
+function param0DomCellSuffix(ctx, state) {
+  if (!ctx || !ctx.module || !state || !state.callStack || state.callStack.length === 0) return '';
+  const top = state.callStack[state.callStack.length - 1];
+  if (!top || !top.funcId || top.funcId === 'F1' || top.isRecursive) return '';
+  const fn = getFunctionById(ctx.module, top.funcId);
+  if (!fn || !fn.params || fn.params.length === 0) return '';
+  const p0Val = D.getReg(state, fn.params[0]);
+  if (!p0Val || p0Val.kind === D.V.BOTTOM || p0Val.kind === D.V.TOP) return '';
+  const vars = D.disjunctVariants(p0Val);
+  if (vars.length === 0) return '';
+  let commonDc = null;
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
+    if (v.kind !== D.V.OPAQUE || typeof v.domCell !== 'string') return '';
+    const dc = v.domCell;
+    let tag = null;
+    if (dc === 'dom:global:window') tag = 'win';
+    else if (dc === 'dom:global:document') tag = 'doc';
+    else if (dc === 'dom:Document.body') tag = 'body';
+    else if (dc === 'dom:Document.head') tag = 'head';
+    else if (dc === 'dom:Document.documentElement') tag = 'docEl';
+    else if (dc.startsWith('dom:getElementById(') && dc.endsWith(')')) {
+      const inner = dc.slice('dom:getElementById('.length, -1);
+      if (inner.length > 0 && inner.length <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+        tag = 'id_' + inner.replace(/[@~#:\r\n]/g, '_');
+      }
+    } else if (dc.startsWith('dom:querySelector(') && dc.endsWith(')')) {
+      const inner = dc.slice('dom:querySelector('.length, -1);
+      if (inner.length > 0 && inner.length <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+        tag = 'qs_' + inner.replace(/[@~#:\r\n]/g, '_');
+      }
+    } else if (dc.startsWith('cel:') || dc.startsWith('celchild:')) {
+      const m = /i\d+/.exec(dc);
+      if (m) tag = 'cel_' + m[0];
+    }
+    if (!tag) return '';
+    if (commonDc === null) commonDc = tag;
+    else if (commonDc !== tag) return '';
+  }
+  return commonDc ? ('#dc:' + commonDc) : '';
+}
+
+// Concrete-`SET_INDEX`-Target Key Sensitivity: when an allocation (`[]`, `{}`,
+// `Object.create(null)`) is immediately stored into a dynamic table via
+// `obj[key] = alloc` in the same basic block with a concrete string key (e.g.
+// event-handler buckets `handlers[eventType] = []` or map entries `m[k] = {}`),
+// qualify the cell ID by that concrete key so distinct bucket keys do not alias.
+function allocSetIndexKeySuffix(ctx, state, instr) {
+  if (!ctx || !ctx.module || !ctx.step || !ctx.step.currentFnId ||
+      !ctx.frame || !ctx.frame.blockId || !instr || !instr.dest) {
+    return '';
+  }
+  const fn = getFunctionById(ctx.module, ctx.step.currentFnId);
+  if (!fn || !fn.cfg || !fn.cfg.blocks) return '';
+  const blk = fn.cfg.blocks.get(ctx.frame.blockId);
+  if (!blk || !Array.isArray(blk.instructions)) return '';
+  const liveInfo = getBlockLiveAfterIndex(fn, ctx.frame.blockId);
+  const idx = liveInfo && liveInfo.instrIdx ? liveInfo.instrIdx.get(instr) : undefined;
+  if (idx === undefined) return '';
+  let aliasReg = instr.dest;
+  let next = blk.instructions[idx + 1];
+  if (next && next.op === OP.COPY && next.src === aliasReg && next.dest) {
+    aliasReg = next.dest;
+    next = blk.instructions[idx + 2];
+  } else if (next && next.op === OP.CONST) {
+    next = blk.instructions[idx + 2];
+  }
+  if (!next || next.op !== OP.SET_INDEX || next.value !== aliasReg || !next.key) return '';
+  const kv = D.getReg(state, next.key);
+  if (!kv || kv.kind !== D.V.CONCRETE || typeof kv.value !== 'string') return '';
+  if (kv.value.length === 0 || kv.value.length > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) return '';
+  return '#sk:' + kv.value.replace(/[@~#:\r\n]/g, '_');
+}
+
+// Bounded Closure-Record Allocation Sensitivity: when an Object literal
+// (`OP.ALLOC` with `instr.fields` or `instr.entries`) embeds a single concrete
+// function closure (e.g. an event descriptor `{ type, selector, handler }`,
+// route/middleware record `{ path, fn }`, or plugin/modifier entry `{ name, fn }`),
+// qualify the cell ID by that closure's static `functionId` (plus a deterministic
+// hash of any short concrete string fields on the literal). Because static
+// `functionId`s are finite and loops widen concrete strings after
+// `MAX_EXACT_LOOP_ITERATIONS`, distinct handler registrations stay disjoint.
+function allocLitDiscriminantSuffix(ctx, state, instr) {
+  if (!instr || instr.op !== OP.ALLOC) return '';
+  const hasFields = instr.fields instanceof Map && instr.fields.size > 0;
+  const hasEntries = Array.isArray(instr.entries) && instr.entries.length > 0;
+  if (!hasFields && !hasEntries) return '';
+  const top = (state && state.callStack && state.callStack.length > 0)
+    ? state.callStack[state.callStack.length - 1]
+    : null;
+  if (top && top.isRecursive) return '';
+  let fnTag = null;
+  let strParts = null;
+  const visitField = (k, vReg) => {
+    if (typeof vReg !== 'string') return;
+    const v = D.getReg(state, vReg);
+    if (!v || v.kind === D.V.BOTTOM) return;
+    if (v.kind === D.V.CLOSURE && v.functionId && fnTag === null) {
+      fnTag = v.functionId;
+    } else if (v.kind === D.V.CONCRETE && typeof v.value === 'string' &&
+        v.value.length > 0 && v.value.length <= BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+      if (!strParts) strParts = [];
+      strParts.push(k + '=' + v.value);
+    }
+  };
+  if (hasFields) {
+    for (const [k, vReg] of instr.fields) visitField(k, vReg);
+  }
+  if (hasEntries) {
+    for (let i = 0; i < instr.entries.length; i++) {
+      const en = instr.entries[i];
+      if (en && en.kind === 'prop' && !en.accessorKind && typeof en.key === 'string') {
+        visitField(en.key, en.valReg);
+      }
+    }
+  }
+  if (!fnTag) return '';
+  if (!strParts || strParts.length === 0) return '#fn:' + fnTag;
+  const joined = strParts.join('\x00');
+  let h = 2166136261;
+  for (let i = 0; i < joined.length; i++) {
+    h ^= joined.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return '#fn:' + fnTag + '_' + h.toString(36);
+}
+
 function siteObjId(ctx, state, instr, tag) {
   if (ctx && ctx.epochs) ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
   const site = (instr && instr._id != null)
@@ -2069,21 +2206,33 @@ function siteObjId(ctx, state, instr, tag) {
   const envTag = (effTag !== 'cc' && topStack) ? frameEnvTag(topStack) : null;
   const includeRoot = (effTag !== 'fn' && effTag !== 'args' && !envTag);
   let keySuffix = '';
-  if (effTag === 'a' || effTag === 'na' || effTag === 'n' || effTag === 'spl' ||
+  if (effTag === 'a' || effTag === 'oc' || effTag === 'na' || effTag === 'n' || effTag === 'spl' ||
       effTag === 'rm' || effTag === 'rmo' || effTag === 'as' || effTag.startsWith('as_')) {
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
-    if (fk === null && !envTag && topStack) {
+    if (fk === null && topStack) {
       if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
-      if (typeof topStack.forInKey === 'string') fk = topStack.forInKey;
+      if (typeof topStack.forInKey === 'string' && (!envTag || topStack.forInKey.startsWith('ai:'))) {
+        fk = topStack.forInKey;
+      }
     }
     if (fk !== null) {
       keySuffix = '#k:' + fk.replace(/[@~\r\n]/g, '_');
     } else if (!envTag && topStack && typeof topStack.finiteTableKey === 'string') {
       keySuffix = '#t:' + topStack.finiteTableKey;
     }
-    if (!envTag && effTag === 'a') {
+    if (!envTag && (effTag === 'a' || effTag === 'oc')) {
       const ak = param0KindSuffix(ctx, state);
       if (ak) keySuffix += ak;
+    }
+    if (effTag === 'a' || effTag === 'oc') {
+      const dc = param0DomCellSuffix(ctx, state);
+      if (dc) keySuffix += dc;
+      const sk = allocSetIndexKeySuffix(ctx, state, instr);
+      if (sk) keySuffix += sk;
+      if (effTag === 'a') {
+        const ld = allocLitDiscriminantSuffix(ctx, state, instr);
+        if (ld) keySuffix += ld;
+      }
     }
   }
   let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot, ctx);
@@ -2102,7 +2251,7 @@ function siteObjId(ctx, state, instr, tag) {
   const isFreshCopyTag = effTag === 'rm' || effTag === 'rmo' || effTag === 'spl' || effTag === 'as' ||
     effTag.startsWith('as_') || effTag === 'ac' || effTag === 'am' || effTag === 'af' ||
     effTag === 'tr' || effTag === 'aw' || effTag === 'ts' || effTag === 'tsp' || effTag === 'sp';
-  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'na' || effTag === 'n' || id.indexOf('@t:') !== -1;
+  let wantBirthHeap = isFreshCopyTag || effTag === 'a' || effTag === 'oc' || effTag === 'na' || effTag === 'n' || id.indexOf('@t:') !== -1;
   if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
       effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn') {
     const hasStack = !!(state && state.callStack && state.callStack.length > 0);
@@ -2113,9 +2262,9 @@ function siteObjId(ctx, state, instr, tag) {
     const useRecvCheck = !!(allowDeep && hasRecvTarget);
     const checkRecv = !!(
       (isFreshCopyTag && (allowDeep || !inLoopSite) && (!top || !top.isRecursive)) ||
-      (useRecvCheck && effTag === 'a')
+      (useRecvCheck && (effTag === 'a' || effTag === 'oc'))
     );
-    if (!allowDeep && hasRecvTarget && (effTag === 'a' || isFreshCopyTag) && ctx && ctx.frame) {
+    if (!allowDeep && hasRecvTarget && (effTag === 'a' || effTag === 'oc' || isFreshCopyTag) && ctx && ctx.frame) {
       ctx.frame.usedRecvAllowDeepFalse = true;
     }
     if (checkRecv) wantBirthHeap = true;

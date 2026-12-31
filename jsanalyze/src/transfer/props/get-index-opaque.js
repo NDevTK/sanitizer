@@ -26,6 +26,7 @@ const {
   strPatternOfKey,
   tagSpecialFieldImplicitKey,
 } = require('./helpers.js');
+const { liveDomCollectionInfo, stripLiveChildColSuffix } = require('../detached-dom.js');
 const {
   JSON_CALLABLE_KIND,
   NON_CALLABLE_JSON_OR_PROTO_TYPES,
@@ -94,9 +95,15 @@ function createGetIndexOpaque(deps, hooks) {
       }
       return D.setReg(accState, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
     }
+    const liveColInfo = liveDomCollectionInfo(state, obj, ctx.typeDB);
+    const effDomExactLen = typeof obj.domExactLen === 'number'
+      ? obj.domExactLen
+      : (liveColInfo ? liveColInfo.length : null);
     const elemType = (obj.innerType && dbType(ctx.typeDB, obj.innerType))
       ? obj.innerType
-      : iteratedElementType(ctx, obj.typeName);
+      : ((liveColInfo && liveColInfo.elemType && dbType(ctx.typeDB, liveColInfo.elemType))
+          ? liveColInfo.elemType
+          : iteratedElementType(ctx, obj.typeName));
     const forInKeySan = (obj.typeName === 'Array' && obj.innerType === 'String' &&
       obj.sanitizedFor && obj.sanitizedFor.size > 0) ? obj.sanitizedFor : null;
     const forInKeyOwners = (obj.typeName === 'Array' && obj.innerType === 'String' &&
@@ -108,7 +115,7 @@ function createGetIndexOpaque(deps, hooks) {
     const attachForInKeySan = (v) => {
       const carryDomHtml = (elemType && obj.domHtml) ? obj.domHtml : null;
       const carryDetachedCell = (elemType && typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:'))
-        ? obj.domCell : null;
+        ? stripLiveChildColSuffix(obj.domCell) : null;
       const carryDomMainDoc = !!(elemType && obj.domMainDoc && !carryDetachedCell &&
         (elemType === 'Node' || elemType === 'Element' || elemType === 'HTMLElement' ||
          D.typeChainIncludes(ctx.typeDB, elemType, 'Node')));
@@ -216,7 +223,7 @@ function createGetIndexOpaque(deps, hooks) {
       if (isLiveEmptyDomCollection(state, obj) && /^\d+$/.test(keyStr)) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
-      if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
+      if (typeof effDomExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= effDomExactLen) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
       if (obj.typeName === 'NamedNodeMap' && obj.domCell && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
@@ -240,14 +247,14 @@ function createGetIndexOpaque(deps, hooks) {
         let elemVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
         if ((obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection') &&
             typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:')) {
-          elemVal = D.withDomCell(elemVal, obj.domCell);
+          elemVal = D.withDomCell(elemVal, stripLiveChildColSuffix(obj.domCell));
           if (obj.domHtml) elemVal = Object.freeze(Object.assign({}, elemVal, { domHtml: obj.domHtml }));
         } else if (obj.typeName === 'NamedNodeMap' && typeof obj.domCell === 'string' &&
             obj.domCell.startsWith('celchild:celdoc:parsed-html:') && obj.domCell.endsWith('.attributes')) {
           elemVal = D.withDomCell(elemVal, obj.domCell + '[*]');
         }
-        const inExactDomBounds = typeof obj.domExactLen === 'number' &&
-          /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
+        const inExactDomBounds = typeof effDomExactLen === 'number' &&
+          /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < effDomExactLen;
         if (isWebIdlCollection && !inExactDomBounds && !isWebIdlKeyInBounds(key)) {
           elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
         }
@@ -302,7 +309,7 @@ function createGetIndexOpaque(deps, hooks) {
         let v;
         if (isLiveEmptyDomCollection(state, obj) && /^\d+$/.test(keyStr)) {
           v = D.concrete(undefined, undefined, loc);
-        } else if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
+        } else if (typeof effDomExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= effDomExactLen) {
           v = D.concrete(undefined, undefined, loc);
         } else if (staticAttrsOneOf && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
           const idx = Number(keyStr);
@@ -314,8 +321,8 @@ function createGetIndexOpaque(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         } else if (elemType && /^\d+$/.test(keyStr)) {
           v = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
-          const inExactDomBounds = typeof obj.domExactLen === 'number' &&
-            /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
+          const inExactDomBounds = typeof effDomExactLen === 'number' &&
+            /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < effDomExactLen;
           if (isWebIdlCollection && !inExactDomBounds && !webIdlOneOfInBounds) {
             v = D.join(v, D.concrete(undefined, undefined, loc), ctx.typeDB);
           }
@@ -331,7 +338,7 @@ function createGetIndexOpaque(deps, hooks) {
     if (isLiveEmptyDomCollection(state, obj) && isDefinitelyNumberVal(key)) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
-    if (typeof obj.domExactLen === 'number' && key && key.kind === D.V.INTERVAL && key.lo >= obj.domExactLen) {
+    if (typeof effDomExactLen === 'number' && key && key.kind === D.V.INTERVAL && key.lo >= effDomExactLen) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
     // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static
@@ -1449,33 +1456,30 @@ function createGetIndexOpaque(deps, hooks) {
 
     function finishOpaqueIndexTail() {
     const readPat = strPatternOfKey(key);
-    const isWebIdlDisjointDomKey = (() => {
-      if (!readPat || (!readPat.prefix && !readPat.suffix)) return false;
-      if (elemType || (obj.labels && obj.labels.size > 0)) return false;
-      if (!ctx || ctx.closedWorld === false) return false;
+    const webIdlDomDisjoint = (() => {
+      if (!readPat || (!readPat.prefix && !readPat.suffix)) return null;
+      if (elemType || (obj.labels && obj.labels.size > 0)) return null;
+      if (!ctx || ctx.closedWorld === false) return null;
       const domIdx = ctx.htmlDomIndex;
-      if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return false;
+      if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return null;
       const db = ctx.typeDB;
-      if (!db || !obj.typeName) return false;
+      if (!db || !obj.typeName) return null;
       const isDomNodeOrDoc = obj.typeName === 'Node' || obj.typeName === 'Element' ||
         obj.typeName === 'HTMLElement' || obj.typeName === 'Document' ||
         D.typeChainIncludes(db, obj.typeName, 'Node') ||
         D.typeChainIncludes(db, obj.typeName, 'Document');
-      if (!isDomNodeOrDoc) return false;
+      if (!isDomNodeOrDoc) return null;
       if (obj.typeName === 'DOMStringMap' || obj.typeName === 'CSSStyleDeclaration' ||
-          obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap') return false;
-      if (builtinProtoHasUnknown(state, obj.typeName) || builtinProtoHasUnknown(state, 'Object')) return false;
-      const dirtyNamed = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*') : null;
-      if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) return false;
-      const dirtyStruct = state && state.heap ? D.overlayGetStruct(state.heap, 'dom:__attrsDirty') : null;
-      const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
-      if (namedKey && !opaqueWriteKeysDisjoint(ctx, key, readPat, namedKey)) return false;
-      // Reject patterns that could match event handlers, ARIA, or vendor-prefixed properties.
+          obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap') return null;
+      if (builtinProtoHasUnknown(state, obj.typeName) || builtinProtoHasUnknown(state, 'Object')) return null;
+      // Reject patterns that could match numeric indices, event handlers, ARIA,
+      // or vendor-prefixed properties.
       const pfx = readPat.prefix || '';
+      if (pfx.length === 0 || /^\d/.test(pfx)) return null;
       const wildPrefixes = ['on', 'aria', 'webkit', 'moz', 'ms', 'o'];
       for (let wi = 0; wi < wildPrefixes.length; wi++) {
         const wp = wildPrefixes[wi];
-        if (pfx.length === 0 || wp.startsWith(pfx) || pfx.startsWith(wp)) return false;
+        if (wp.startsWith(pfx) || pfx.startsWith(wp)) return null;
       }
       // Cache the union of all WebIDL property/method names declared on Node/Document subtypes.
       let nodeNames = ctx.caches && ctx.caches.nodeWebIdlNames;
@@ -1494,22 +1498,154 @@ function createGetIndexOpaque(deps, hooks) {
       }
       if (nodeNames) {
         for (const wn of nodeNames) {
-          if (strPatternMatches(readPat, wn)) return false;
+          if (strPatternMatches(readPat, wn)) return null;
         }
       }
-      if (domIdx.byId) {
-        for (const sid of domIdx.byId.keys()) {
-          if (strPatternMatches(readPat, sid)) return false;
+      const isDocOrGenericNode = obj.typeName === 'Document' || obj.typeName === 'Node' ||
+        D.typeChainIncludes(db, obj.typeName, 'Document');
+      let mayHaveNamedProps = true;
+      if (!isDocOrGenericNode && obj.typeName !== 'HTMLFormElement') {
+        if (obj.typeName !== 'Element' && obj.typeName !== 'HTMLElement' &&
+            D.typeChainIncludes(db, obj.typeName, 'Element')) {
+          mayHaveNamedProps = false;
+        } else if (typeof obj.domSelfTag === 'string' && obj.domSelfTag !== 'form') {
+          mayHaveNamedProps = false;
+        } else if (obj.domHtml && obj.domHtml.tags && !obj.domHtml.tags.has('form')) {
+          mayHaveNamedProps = false;
+        } else if ((obj.typeName === 'Element' || obj.typeName === 'HTMLElement') &&
+            obj.domMainDoc === true && domIdx.allTagsLower && state && state.heap) {
+          const dcI = obj.domCell;
+          const isExtI = typeof dcI === 'string' && (
+            dcI.startsWith('cel:ext:') || dcI.startsWith('celchild:cel:ext:') ||
+            dcI.startsWith('celdoc:') || dcI.startsWith('celchild:celdoc:')
+          );
+          if (!isExtI) {
+            const tagS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:*');
+            const anyTagS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:*');
+            const extS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted');
+            const celS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'celAdoptedMain');
+            if (!(tagS && tagS.fields && tagS.fields['tag:*']) &&
+                !(anyTagS && anyTagS.fields && anyTagS.fields['anyTag:*']) &&
+                !(extS && extS.fields && extS.fields.extDocAdopted) &&
+                !(celS && celS.fields && celS.fields.celAdoptedMain)) {
+              const tf = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:form');
+              const atf = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:form');
+              if (!domIdx.allTagsLower.has('form') &&
+                  !(tf && tf.fields && tf.fields['tag:form']) &&
+                  !(atf && atf.fields && atf.fields['anyTag:form'])) {
+                mayHaveNamedProps = false;
+              }
+            }
+          }
+        }
+      } else if (isDocOrGenericNode && domIdx.allTagsLower && state && state.heap &&
+          (obj.domCell === 'dom:global:document' || obj.domMainDoc === true)) {
+        // WHATWG HTML §3.1.3: `Document` named properties come exclusively
+        // from `<embed>`, `<form>`, `<iframe>`, `<img>`, and `<object>` elements
+        // (and generic `Node` adds only `<form>`, already in that set).
+        const dcI = obj.domCell;
+        const isExtI = typeof dcI === 'string' && (
+          dcI.startsWith('cel:ext:') || dcI.startsWith('celchild:cel:ext:') ||
+          dcI.startsWith('celdoc:') || dcI.startsWith('celchild:celdoc:')
+        );
+        if (!isExtI) {
+          const isExplicitDoc = dcI === 'dom:global:document';
+          const tagS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:*');
+          const anyTagS = !isExplicitDoc ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:*') : null;
+          const extS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted');
+          const celS = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'celAdoptedMain');
+          if (!(tagS && tagS.fields && tagS.fields['tag:*']) &&
+              !(anyTagS && anyTagS.fields && anyTagS.fields['anyTag:*']) &&
+              !(extS && extS.fields && extS.fields.extDocAdopted) &&
+              !(celS && celS.fields && celS.fields.celAdoptedMain)) {
+            const docNamedTags = ['embed', 'form', 'iframe', 'img', 'object'];
+            let hasAnyDocNamedTag = false;
+            for (let dti = 0; dti < docNamedTags.length; dti++) {
+              const dt = docNamedTags[dti];
+              if (domIdx.allTagsLower.has(dt)) { hasAnyDocNamedTag = true; break; }
+              const tf = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'tag:' + dt);
+              if (tf && tf.fields && tf.fields['tag:' + dt]) { hasAnyDocNamedTag = true; break; }
+              if (!isExplicitDoc) {
+                const atf = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'anyTag:' + dt);
+                if (atf && atf.fields && atf.fields['anyTag:' + dt]) { hasAnyDocNamedTag = true; break; }
+              }
+            }
+            if (!hasAnyDocNamedTag) {
+              mayHaveNamedProps = false;
+            }
+          }
         }
       }
-      if (domIdx.byName) {
-        for (const sname of domIdx.byName.keys()) {
-          if (strPatternMatches(readPat, sname)) return false;
+      let namedPropOverlap = false;
+      if (mayHaveNamedProps) {
+        const dirtyNamed = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*') : null;
+        if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) {
+          namedPropOverlap = true;
+        } else {
+          const dirtyStruct = state && state.heap ? D.overlayGetStruct(state.heap, 'dom:__attrsDirty') : null;
+          const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
+          if (namedKey && !opaqueWriteKeysDisjoint(ctx, key, readPat, namedKey)) {
+            namedPropOverlap = true;
+          }
+        }
+        if (!namedPropOverlap && domIdx.byId) {
+          for (const sid of domIdx.byId.keys()) {
+            if (strPatternMatches(readPat, sid)) { namedPropOverlap = true; break; }
+          }
+        }
+        if (!namedPropOverlap && domIdx.byName) {
+          for (const sname of domIdx.byName.keys()) {
+            if (strPatternMatches(readPat, sname)) { namedPropOverlap = true; break; }
+          }
         }
       }
-      return true;
+      if (!namedPropOverlap) return 'fresh';
+      // WHATWG HTML §4.10.3 (`HTMLFormElement`) & §3.1.3 (`Document`): when a
+      // closed-world DOM key is disjoint from all WebIDL / vendor / prototype
+      // members and can only collide with HTML named properties (and no custom
+      // element / built-in prototype tamper exists), the fallback value is the
+      // spec-defined named-property union rather than untyped `O:?`.
+      if (ctx.tamper && ctx.tamper.builtinProtoTouched) return null;
+      if (typeof obj.domCell === 'string' && obj.domCell.startsWith('dom:customElement(')) return null;
+      const hasCustomElDef = !!(ctx.events && Array.isArray(ctx.events.registeredCallbacks) &&
+        ctx.events.registeredCallbacks.some(cb =>
+          cb && cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
+          cb.handlerContext.event.startsWith('customElement:')
+        ));
+      if (hasCustomElDef) return null;
+      return isDocOrGenericNode ? 'named-doc' : 'named-form';
     })();
-    const isFreshKey = !!((key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0)) || isWebIdlDisjointDomKey);
+    const isFreshKey = !!((key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0)) || webIdlDomDisjoint === 'fresh');
+    if (!isFreshKey && (webIdlDomDisjoint === 'named-form' || webIdlDomDisjoint === 'named-doc')) {
+      const chainIdsNp = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+      const extAdNpCell = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted') : null;
+      const extAdNp = !!(extAdNpCell && extAdNpCell.fields && extAdNpCell.fields.extDocAdopted);
+      const isMainObjNp = !extAdNp && (
+        obj.domMainDoc === true ||
+        obj.domCell === 'dom:global:document' ||
+        obj.domCell === 'dom:Document.body' ||
+        obj.domCell === 'dom:Document.head' ||
+        obj.domCell === 'dom:Document.documentElement' ||
+        (typeof obj.domCell === 'string' && (
+          obj.domCell.startsWith('dom:getElementById(') ||
+          obj.domCell.startsWith('dom:querySelector(')
+        ))
+      );
+      const mkNp = (tn) => {
+        const base = D.opaque(chainIdsNp, tn, loc);
+        return isMainObjNp ? Object.freeze(Object.assign({}, base, { domMainDoc: true })) : base;
+      };
+      const npParts = [
+        mkNp('HTMLElement'),
+        mkNp('HTMLCollection'),
+        mkNp('NodeList'),
+        D.concrete(undefined, undefined, loc),
+      ];
+      if (webIdlDomDisjoint === 'named-doc') {
+        npParts.push(D.opaque(chainIdsNp, 'Window', loc));
+      }
+      fallbackVal = D.disjunct(npParts, loc, ctx.typeDB);
+    }
     const isUnattachedDetachedDom = (() => {
       if (!obj.domCell || typeof obj.domCell !== 'string') return false;
       if (obj.domCell.startsWith('cel:')) {
@@ -1517,10 +1653,11 @@ function createGetIndexOpaque(deps, hooks) {
         return !(tc && tc.meta && (tc.meta.attachedToDoc || tc.meta.hasForeignChild));
       }
       if (obj.domCell.startsWith('celchild:')) {
-        const selfC = state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+        const baseDc = stripLiveChildColSuffix(obj.domCell);
+        const selfC = state && state.heap ? D.overlayGet(state.heap, baseDc) : null;
         if (selfC && selfC.meta && selfC.meta.attachedToDoc) return false;
-        if (obj.domCell.startsWith('celchild:cel:')) {
-          const rootC = state && state.heap ? D.overlayGet(state.heap, obj.domCell.slice('celchild:'.length)) : null;
+        if (baseDc.startsWith('celchild:cel:')) {
+          const rootC = state && state.heap ? D.overlayGet(state.heap, baseDc.slice('celchild:'.length)) : null;
           if (rootC && rootC.meta && (rootC.meta.attachedToDoc || rootC.meta.hasForeignChild)) return false;
         }
         return true;

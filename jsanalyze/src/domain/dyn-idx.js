@@ -1319,7 +1319,7 @@ function keyValueExcludesProp(kv, propName, guardFact) {
       continue;
     }
     if (v.kind === V.STR_PATTERN || (v.kind === V.OPAQUE && v.strPattern)) {
-      const sp = v.kind === V.STR_PATTERN ? v : v.strPattern;
+      const sp = v.kind === V.STR_PATTERN ? (v.pattern || v) : v.strPattern;
       const pre = typeof sp.prefix === 'string' ? sp.prefix : '';
       const suf = typeof sp.suffix === 'string' ? sp.suffix : '';
       if (typeof sp.exactLength === 'number' && sp.exactLength !== propName.length) continue;

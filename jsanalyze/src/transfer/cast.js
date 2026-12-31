@@ -973,13 +973,13 @@ function createCast(deps) {
   function wrapForInInfo(fi, loc) {
     if (!fi) return null;
     if (fi.keyLists && fi.keyLists.length > 1) {
-      return D.disjunct(fi.keyLists.map(kl => D.keyList(kl.keys, kl.isArray, loc)), loc);
+      return D.disjunct(fi.keyLists.map(kl => D.keyList(kl.keys, kl.isArray, loc, kl.dynTailKeys || null)), loc);
     }
-    return D.keyList(fi.keys, fi.isArray, loc);
+    return D.keyList(fi.keys, fi.isArray, loc, fi.dynTailKeys || null);
   }
 
   function applyForInKeysSync(ctx, state, instr, src, loc) {
-    const info = forInKeys(state, src);
+    const info = forInKeys(state, src, ctx);
     if (info) {
       return D.setReg(state, instr.dest, wrapForInInfo(info, loc));
     }

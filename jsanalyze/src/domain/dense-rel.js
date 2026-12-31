@@ -367,9 +367,22 @@ function invalidateDenseRelForHeap(dr, oldHeap, newHeap) {
     }
   }
   if (cur && cur.lenReg) {
+    let domDirtyChanged = null;
     for (const r in cur.lenReg) {
       const e = cur.lenReg[r];
       if (!e || checked.has(e.objId)) continue;
+      if (e.objId.startsWith('oreg:')) {
+        if (domDirtyChanged === null) {
+          domDirtyChanged = (oldHeap ? overlayGetRaw(oldHeap, 'dom:__attrsDirty') : null) !==
+            (newHeap ? overlayGetRaw(newHeap, 'dom:__attrsDirty') : null);
+        }
+        if (domDirtyChanged) {
+          checked.add(e.objId);
+          cur = invalidateDenseRelForObj(cur, e.objId, null, null);
+          if (!cur) return null;
+        }
+        continue;
+      }
       checked.add(e.objId);
       const prevC = oldHeap ? overlayGetRaw(oldHeap, e.objId) : null;
       const nextC = newHeap ? overlayGetRaw(newHeap, e.objId) : null;
@@ -436,10 +449,16 @@ function invalidateDenseRelForReg(dr, reg) {
       }
     }
   }
-  if (dr.lenReg && hasOwn.call(dr.lenReg, reg)) {
-    nextL = Object.assign(Object.create(null), dr.lenReg);
-    delete nextL[reg];
-    changed = true;
+  if (dr.lenReg) {
+    const oregId = 'oreg:' + reg;
+    for (const lr in dr.lenReg) {
+      const le = dr.lenReg[lr];
+      if (lr === reg || (le && le.objId === oregId)) {
+        if (nextL === dr.lenReg) nextL = Object.assign(Object.create(null), dr.lenReg);
+        delete nextL[lr];
+        changed = true;
+      }
+    }
   }
   if (dr.tail) {
     const rKey = 'r:' + reg;
@@ -886,7 +905,8 @@ function pruneDeadDenseRel(dr, liveRegs) {
   }
   if (dr.lenReg) {
     for (const r in dr.lenReg) {
-      if (!liveRegs.has(r)) {
+      const le = dr.lenReg[r];
+      if (!liveRegs.has(r) || (le && le.objId && le.objId.startsWith('oreg:') && !liveRegs.has(le.objId.slice(5)))) {
         if (nextL === dr.lenReg) nextL = Object.assign(Object.create(null), dr.lenReg);
         delete nextL[r];
         changed = true;

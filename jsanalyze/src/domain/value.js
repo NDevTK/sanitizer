@@ -721,7 +721,7 @@ function isPureSubsumablePrim(v) {
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
     !v.notArray && !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-    !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
+    !v.domHtml && !v.domTokens && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -740,7 +740,7 @@ function isPureNotArrayUntypedOpaque(v) {
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
     !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-    !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
+    !v.domHtml && !v.domTokens && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -2215,7 +2215,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domTokens && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
 }
 
 function isStringPatternOpaque(v) {
@@ -2224,7 +2224,7 @@ function isStringPatternOpaque(v) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domTokens && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
 }
 
 function commonStringPatternOfValues(vals) {
@@ -2328,12 +2328,13 @@ function attachWidenKeyAndVia(val, a, b) {
   const mNmr = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.notMatchRe.merge(a, b);
   const mEmp = val && (val.kind === V.INTERVAL || val.kind === V.ONE_OF || val.kind === V.CONCRETE) && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
   const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
+  const mDt = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domTokens.merge(a, b);
   const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
   const mDl = val && val.kind === V.OPAQUE ? SEMANTIC_FACETS.domExactLen.merge(a, b) : null;
   const mDm = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domMainDoc.merge(a, b);
   const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
   const mVdn = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.validDateNow.merge(a, b);
-  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mNsp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDl && !mDm && !mDst && !mVdn) return val;
+  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mNsp && !mSe && !mNmr && !mEmp && !mDh && !mDt && !mDe && !mDl && !mDm && !mDst && !mVdn) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -2354,6 +2355,7 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mNmr) ex.notMatchRe = mNmr;
   if (mEmp) ex.execMatchPrefix = mEmp;
   if (mDh) ex.domHtml = mDh;
+  if (mDt) ex.domTokens = mDt;
   if (mDe) ex.domEmpty = true;
   if (mDl != null) ex.domExactLen = mDl;
   if (mDm) ex.domMainDoc = true;
@@ -3125,18 +3127,74 @@ function widen(a, b, db, _memo, thresholds) {
           }
         }
         if (sawNewSp) {
-          let accSp = otherFinal[spIdx[0]];
-          for (let k = 1; k < spIdx.length; k++) {
-            accSp = collapseStrPatternPair(accSp, otherFinal[spIdx[k]], db);
+          // Group strPattern variants that share a non-empty leading prefix
+          // character (e.g. `jQuery*1` and `jQuery*2`, or duplicate `sizzle*`
+          // variants) and collapse each overlapping cluster first. Keep up to
+          // two strictly disjoint non-empty-prefix clusters (matching the
+          // finite-height `>= 3` threshold for distinct opaque subtypes above);
+          // collapse everything once 3+ clusters or an empty-prefix pattern
+          // appears so widening always terminates in bounded height.
+          const clusters = [];
+          let hasEmptyPrefix = false;
+          for (let i = 0; i < spIdx.length; i++) {
+            const idx = spIdx[i];
+            const v = otherFinal[idx];
+            const pre = (v.strPattern && v.strPattern.prefix) || '';
+            if (pre.length === 0) {
+              hasEmptyPrefix = true;
+              break;
+            }
+            let placed = false;
+            const c0 = pre.charCodeAt(0);
+            for (let ci = 0; ci < clusters.length; ci++) {
+              const repPre = (otherFinal[clusters[ci][0]].strPattern && otherFinal[clusters[ci][0]].strPattern.prefix) || '';
+              if (repPre.length > 0 && repPre.charCodeAt(0) === c0) {
+                clusters[ci].push(idx);
+                placed = true;
+                break;
+              }
+            }
+            if (!placed) clusters.push([idx]);
           }
-          const spDrop = new Set(spIdx.slice(1));
-          const nextList = [];
-          for (let i = 0; i < otherFinal.length; i++) {
-            if (i === spIdx[0]) nextList.push(accSp);
-            else if (!spDrop.has(i)) nextList.push(otherFinal[i]);
+          if (!hasEmptyPrefix && clusters.length <= 2) {
+            const repByFirstIdx = new Map();
+            const spDrop = new Set();
+            let didCollapse = false;
+            for (let ci = 0; ci < clusters.length; ci++) {
+              const cl = clusters[ci];
+              if (cl.length >= 2) {
+                didCollapse = true;
+                let accCl = otherFinal[cl[0]];
+                for (let k = 1; k < cl.length; k++) {
+                  accCl = collapseStrPatternPair(accCl, otherFinal[cl[k]], db);
+                  spDrop.add(cl[k]);
+                }
+                repByFirstIdx.set(cl[0], accCl);
+              }
+            }
+            if (didCollapse) {
+              const nextList = [];
+              for (let i = 0; i < otherFinal.length; i++) {
+                if (repByFirstIdx.has(i)) nextList.push(repByFirstIdx.get(i));
+                else if (!spDrop.has(i)) nextList.push(otherFinal[i]);
+              }
+              otherFinal = nextList;
+              otherSorted = false;
+            }
+          } else {
+            let accSp = otherFinal[spIdx[0]];
+            for (let k = 1; k < spIdx.length; k++) {
+              accSp = collapseStrPatternPair(accSp, otherFinal[spIdx[k]], db);
+            }
+            const spDrop = new Set(spIdx.slice(1));
+            const nextList = [];
+            for (let i = 0; i < otherFinal.length; i++) {
+              if (i === spIdx[0]) nextList.push(accSp);
+              else if (!spDrop.has(i)) nextList.push(otherFinal[i]);
+            }
+            otherFinal = nextList;
+            otherSorted = false;
           }
-          otherFinal = nextList;
-          otherSorted = false;
         }
       }
     }
@@ -3155,13 +3213,13 @@ function widen(a, b, db, _memo, thresholds) {
         for (let i = 0; i < aVars.length; i++) {
           const av = aVars[i];
           if (av && av.kind === V.KEY_LIST) {
-            aKlKeys.add((av.isArrayKeys ? '1:' : '0:') + av.keys.join('\0'));
+            aKlKeys.add(variantKey(av));
           }
         }
         let sawNewKl = false;
         for (let i = 0; i < klIdx.length; i++) {
           const kv = otherFinal[klIdx[i]];
-          if (!aKlKeys.has((kv.isArrayKeys ? '1:' : '0:') + kv.keys.join('\0'))) {
+          if (!aKlKeys.has(variantKey(kv))) {
             sawNewKl = true;
             break;
           }
@@ -3854,8 +3912,17 @@ function join(a, b, db, _memo) {
   }
 
   if (a.kind === V.KEY_LIST && b.kind === V.KEY_LIST) {
-    if (forInKeyListEqual(a.keys, b.keys)) {
-      return keyList(a.keys, !!(a.isArrayKeys || b.isArrayKeys), mergeProvenance(a, b));
+    const adt = a.dynTailKeys;
+    const bdt = b.dynTailKeys;
+    if (forInKeyListEqual(a.keys, b.keys) && (adt ? adt.length : 0) === (bdt ? bdt.length : 0)) {
+      let mergedDt = null;
+      if (adt && bdt && adt.length > 0) {
+        mergedDt = [];
+        for (let di = 0; di < adt.length; di++) {
+          mergedDt.push(adt[di] === bdt[di] ? adt[di] : join(adt[di], bdt[di], db));
+        }
+      }
+      return keyList(a.keys, !!(a.isArrayKeys || b.isArrayKeys), mergeProvenance(a, b), mergedDt);
     }
     return Object.freeze(Object.assign({}, opaque([], 'Array', mergeProvenance(a, b)), { innerType: 'String' }));
   }
@@ -4403,7 +4470,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf && !pv.keyFresh &&
         !pv.singletonKeyId && !pv.keyDerive && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
-        !pv.domHtml && !pv.domEmpty && pv.domExactLen == null && !pv.domMainDoc && !pv.domSelfTag && !pv.validDateNow) {
+        !pv.domHtml && !pv.domTokens && !pv.domEmpty && pv.domExactLen == null && !pv.domMainDoc && !pv.domSelfTag && !pv.validDateNow) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {
       out.push(pv);

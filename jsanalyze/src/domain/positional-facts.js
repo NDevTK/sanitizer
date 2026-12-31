@@ -10,6 +10,7 @@
 const { V } = require("./kinds.js");
 const { freezeSet } = require("../immutable.js");
 const RX = require("../regex.js");
+const { extractConcatPiecesForRefutation } = require("./dom-html.js");
 
 function freeze(set) {
   return set && set.size > 0 ? freezeSet(set) : null;
@@ -540,24 +541,74 @@ function htmlRun(db, state, text, sink) {
   }
   if (text.length === 0) return state;
   let s = Object.assign({}, state);
+  const flushPendingNamed = () => {
+    if (s._pendingNamed && sink && sink.namedEntries) {
+      sink.namedEntries.push({ exact: '', prefix: '', hasHole: false, hasAmp: false, attr: s._pendingNamed });
+    }
+    delete s._pendingNamed;
+  };
+  const flushNamedVal = () => {
+    if (s._nv !== undefined && sink && sink.namedEntries) {
+      sink.namedEntries.push({
+        exact: (!s._nvHasHole && !s._nvHasAmp) ? s._nv : null,
+        prefix: (!s._nvHasAmp && s._nv.length > 0) ? s._nv : null,
+        hasHole: !!s._nvHasHole,
+        hasAmp: !!s._nvHasAmp,
+        attr: s._nvAttr || 'id',
+      });
+    }
+    delete s._nv;
+    delete s._nvHasHole;
+    delete s._nvHasAmp;
+    delete s._nvAttr;
+    if (s._cv !== undefined && sink && sink.classEntries) {
+      sink.classEntries.push({
+        exact: (!s._cvHasHole && !s._cvHasAmp) ? s._cv : null,
+      });
+    }
+    delete s._cv;
+    delete s._cvHasHole;
+    delete s._cvHasAmp;
+  };
   const checkAttr = () => {
     if (sink && !s.end) {
       if (s.attr === 'form') sink.hasDocNamed = true;
-      if (s.attr === 'id' || s.attr === 'name') sink.hasIdOrName = true;
-      if (typeof s.attr === 'string' && s.attr.startsWith('on')) sink.hasOnAttr = true;
+      if (s.attr === 'id' || s.attr === 'name') {
+        sink.hasIdOrName = true;
+        if (sink.namedEntries) s._pendingNamed = s.attr;
+      }
+      if (typeof s.attr === 'string' && s.attr.startsWith('on')) {
+        sink.hasOnAttr = true;
+        if (sink.onAttrs) sink.onAttrs.add(s.attr);
+      }
+      if (sink.attrs && s.attr) sink.attrs.add(s.attr);
     }
   };
   const emitTag = () => {
+    flushPendingNamed();
+    flushNamedVal();
     const tag = s.tag || '';
     const fo = !!s.fo;
     if (s.end) {
+      if (sink && sink.tags && (tag === 'p' || tag === 'br')) sink.tags.add(tag);
       s = fo ? { k: 'data', fo: true } : { k: 'data' };
       return;
+    }
+    if (sink && sink.tags && tag) {
+      sink.tags.add(tag);
+      if (tag === 'image') sink.tags.add('img');
+      if (tag === 'table') { sink.tags.add('tbody'); sink.tags.add('colgroup'); }
+      if (tag === 'tr' || tag === 'td' || tag === 'th') sink.tags.add('tbody');
+      if (tag === 'col') sink.tags.add('colgroup');
     }
     if (sink && DOC_NAMED_OR_FORM_TAGS.has(tag)) sink.hasDocNamed = true;
     if (sink && (tag === 'isindex' || tag === 'noscript' || tag === 'plaintext' || tag === 'svg' || tag === 'math')) {
       sink.hasIdOrName = true;
       sink.hasOnAttr = true;
+      sink.unsupported = true;
+    }
+    if (sink && (tag === 'script' || tag === 'iframe' || tag === 'template')) {
+      sink.unsupported = true;
     }
     if (tag === 'svg' || tag === 'math') { s = { k: 'data', fo: true }; return; }
     if (tag === 'plaintext') { s = { k: 'plaintext' }; return; }
@@ -573,12 +624,32 @@ function htmlRun(db, state, text, sink) {
     s = fo ? { k: 'data', fo: true } : { k: 'data' };
   };
   const startValue = (q) => {
+    delete s._pendingNamed;
     s.k = 'val';
     s.q = q;
     s.ac = attrClass(db, s.tag || '', s.attr || '');
     s.u = (s.ac === 'u' || s.ac === 'o') ? '0' : '';
+    if (sink && sink.namedEntries && !s.end && (s.attr === 'id' || s.attr === 'name')) {
+      s._nv = '';
+      s._nvHasHole = false;
+      s._nvHasAmp = false;
+      s._nvAttr = s.attr;
+    }
+    if (sink && sink.classEntries && !s.end && s.attr === 'class') {
+      s._cv = '';
+      s._cvHasHole = false;
+      s._cvHasAmp = false;
+    }
   };
   const valueChar = (c) => {
+    if (s._nv !== undefined) {
+      if (c === 0x26 || c === 0x00) s._nvHasAmp = true;
+      else if (!s._nvHasHole) s._nv += String.fromCharCode(c);
+    }
+    if (s._cv !== undefined) {
+      if (c === 0x26 || c === 0x00) s._cvHasAmp = true;
+      else if (!s._cvHasHole) s._cv += String.fromCharCode(c);
+    }
     if (s.ac !== 'u' && s.ac !== 'o') return;
     // A character reference in trusted URL text: its decoded value is
     // not modelled, so the URL prefix becomes undecided-for-good unless
@@ -630,7 +701,7 @@ function htmlRun(db, state, text, sink) {
         break;
       case 'attrname':
         if (isWsCode(c)) { checkAttr(); s.k = 'aattrname'; }
-        else if (c === 0x2F) { checkAttr(); s.k = 'selfclose'; }
+        else if (c === 0x2F) { checkAttr(); flushPendingNamed(); s.k = 'selfclose'; }
         else if (c === 0x3E) { checkAttr(); emitTag(); }
         else if (c === 0x3D) { checkAttr(); s.k = 'battrval'; }
         else s.attr += lowerChar(c);
@@ -638,10 +709,10 @@ function htmlRun(db, state, text, sink) {
         break;
       case 'aattrname':
         if (isWsCode(c)) { i++; }
-        else if (c === 0x2F) { s.k = 'selfclose'; i++; }
+        else if (c === 0x2F) { flushPendingNamed(); s.k = 'selfclose'; i++; }
         else if (c === 0x3D) { s.k = 'battrval'; i++; }
         else if (c === 0x3E) { emitTag(); i++; }
-        else { s.k = 'attrname'; s.attr = lowerChar(c); i++; }
+        else { flushPendingNamed(); s.k = 'attrname'; s.attr = lowerChar(c); i++; }
         break;
       case 'battrval':
         if (isWsCode(c)) { i++; }
@@ -651,9 +722,9 @@ function htmlRun(db, state, text, sink) {
         else { startValue('u'); }                    // reprocess as value
         break;
       case 'val':
-        if (s.q === 'd' && c === 0x22) { s.k = 'aval'; }
-        else if (s.q === 's' && c === 0x27) { s.k = 'aval'; }
-        else if (s.q === 'u' && isWsCode(c)) { s.k = 'battr'; }
+        if (s.q === 'd' && c === 0x22) { flushNamedVal(); s.k = 'aval'; }
+        else if (s.q === 's' && c === 0x27) { flushNamedVal(); s.k = 'aval'; }
+        else if (s.q === 'u' && isWsCode(c)) { flushNamedVal(); s.k = 'battr'; }
         else if (s.q === 'u' && c === 0x3E) { emitTag(); }
         else valueChar(c);
         i++;
@@ -1514,6 +1585,214 @@ function htmlValueHasNoOnAttrs(val, db) {
   return true;
 }
 
+// WHATWG HTML5 §13.2.5 exact inserted-DOM-effect analyzer for `innerHTML` /
+// `outerHTML` / `insertAdjacentHTML` / `setHTMLUnsafe`. Returns a finite
+// `{ tags, attrs, onAttrs, hasIdOrName, hasDocNamedTag, namedExact, namedPrefixes, namedAll }`
+// summary whenever every disjunct variant is either a concrete/finite HTML
+// string or a concatenation whose dynamic holes occur strictly in data text
+// (excluding `<`) or inside quoted attribute values (excluding the closing
+// quote); returns `null` for arbitrary, foreign, rawtext, or unclosed HTML.
+function analyzeInsertedHtmlDomEffects(val, db) {
+  if (!val || val.kind === V.BOTTOM) {
+    return {
+      tags: new Set(),
+      attrs: new Set(),
+      onAttrs: new Set(),
+      classes: new Set(),
+      classesAll: false,
+      hasIdOrName: false,
+      hasDocNamedTag: false,
+      namedExact: new Set(),
+      namedPrefixes: new Set(),
+      namedAll: false,
+    };
+  }
+  const tags = new Set();
+  const attrs = new Set();
+  const onAttrs = new Set();
+  const classes = new Set();
+  const namedExact = new Set();
+  const namedPrefixes = new Set();
+  let classesAll = false;
+  let hasIdOrName = false;
+  let hasDocNamedTag = false;
+  let namedAll = false;
+
+  const consumeSink = (sink) => {
+    if (sink.unsupported) return false;
+    if (sink.hasIdOrName) hasIdOrName = true;
+    if (sink.hasDocNamed) hasDocNamedTag = true;
+    for (let i = 0; i < sink.namedEntries.length; i++) {
+      const ne = sink.namedEntries[i];
+      hasIdOrName = true;
+      if (ne.exact !== null) {
+        namedExact.add(ne.exact);
+      } else if (ne.prefix !== null && ne.prefix.length > 0) {
+        namedPrefixes.add(ne.prefix);
+      } else {
+        namedAll = true;
+      }
+    }
+    if (sink.classEntries) {
+      for (let i = 0; i < sink.classEntries.length; i++) {
+        const ce = sink.classEntries[i];
+        if (ce.exact === null) {
+          classesAll = true;
+        } else if (ce.exact.length > 0) {
+          const toks = ce.exact.split(/[ \t\n\f\r]+/);
+          for (let ti = 0; ti < toks.length; ti++) {
+            if (toks[ti]) classes.add(toks[ti].toLowerCase());
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const runLiteralStr = (str) => {
+    const sink = {
+      bad: false,
+      hasDocNamed: false,
+      hasIdOrName: false,
+      hasOnAttr: false,
+      unsupported: false,
+      tags,
+      attrs,
+      onAttrs,
+      namedEntries: [],
+      classEntries: [],
+    };
+    const endSt = htmlRun(db || null, HTML_DATA, str, sink);
+    if (sink.unsupported || endSt.k !== 'data') return false;
+    return consumeSink(sink);
+  };
+
+  const runPieces = (pieces) => {
+    const sink = {
+      bad: false,
+      hasDocNamed: false,
+      hasIdOrName: false,
+      hasOnAttr: false,
+      unsupported: false,
+      tags,
+      attrs,
+      onAttrs,
+      namedEntries: [],
+      classEntries: [],
+    };
+    let st = HTML_DATA;
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      if (p.kind === 'lit') {
+        st = htmlRun(db || null, st, p.value, sink);
+        if (sink.unsupported || st.k === 'unknown' || st.k === 'plaintext') return false;
+      } else {
+        if (st.k === 'data') {
+          if (!p.digitOnly && !(p.excluded && p.excluded.has(0x3C))) return false;
+        } else if (st.k === 'val' && (st.q === 'd' || st.q === 's')) {
+          const closeCp = st.q === 'd' ? 0x22 : 0x27;
+          if (!p.digitOnly && !(p.excluded && p.excluded.has(closeCp))) return false;
+          if (st._nv !== undefined || st._cv !== undefined) {
+            const patch = {};
+            if (st._nv !== undefined) patch._nvHasHole = true;
+            if (st._cv !== undefined) patch._cvHasHole = true;
+            st = Object.assign({}, st, patch);
+          }
+        } else {
+          return false;
+        }
+      }
+    }
+    if (sink.unsupported || st.k !== 'data') return false;
+    return consumeSink(sink);
+  };
+
+  const vars = (val.kind === V.DISJUNCT && Array.isArray(val.variants)) ? val.variants : [val];
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined ||
+          typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        continue;
+      }
+      if (typeof v.value === 'string') {
+        if (!runLiteralStr(v.value)) return null;
+        continue;
+      }
+      return null;
+    }
+    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let oi = 0; oi < v.values.length; oi++) {
+        const x = v.values[oi];
+        if (x === null || x === undefined ||
+            typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint') continue;
+        if (typeof x === 'string') {
+          if (!runLiteralStr(x)) return null;
+          continue;
+        }
+        return null;
+      }
+      continue;
+    }
+    if (v.kind === V.OPAQUE) {
+      if (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          v.typeName === 'Null' || v.typeName === 'Undefined') {
+        continue;
+      }
+      if (!isLabelled(v) && v.sanitizedFor && v.sanitizedFor.has('!<')) {
+        continue;
+      }
+      if (v.strPattern && Array.isArray(v.strPattern.exactParts) &&
+          Array.isArray(v.strPattern.exactHoleSyms) &&
+          v.strPattern.exactParts.length === v.strPattern.exactHoleSyms.length) {
+        const exactP = [];
+        let okExact = true;
+        for (let pi = 0; pi < v.strPattern.exactParts.length; pi++) {
+          const part = v.strPattern.exactParts[pi];
+          if (typeof part === 'string') {
+            exactP.push({ kind: 'lit', value: part });
+          } else if (part === null && typeof v.strPattern.exactHoleSyms[pi] === 'string' &&
+              /^d\d+$/.test(v.strPattern.exactHoleSyms[pi])) {
+            exactP.push({ kind: 'hole', digitOnly: true, excluded: null });
+          } else {
+            okExact = false;
+            break;
+          }
+        }
+        if (okExact) {
+          if (!runPieces(exactP)) return null;
+          continue;
+        }
+      }
+      const pieces = extractConcatPiecesForRefutation(v);
+      if (!pieces || pieces.length === 0) return null;
+      const normPieces = [];
+      for (let pi = 0; pi < pieces.length; pi++) {
+        const p = pieces[pi];
+        if (p.kind === 'lit') normPieces.push({ kind: 'lit', value: p.value });
+        else normPieces.push({ kind: 'hole', digitOnly: false, excluded: p.excluded || null });
+      }
+      if (!runPieces(normPieces)) return null;
+      continue;
+    }
+    return null;
+  }
+  return {
+    tags,
+    attrs,
+    onAttrs,
+    classes,
+    classesAll,
+    hasIdOrName,
+    hasDocNamedTag,
+    namedExact,
+    namedPrefixes,
+    namedAll,
+  };
+}
+
 // A hole at `battrval` (`<img alt=` + x) starts an unquoted value: enter
 // the value state so the attribute class is resolved from the TypeDB.
 function resolveValueStart(db, s) {
@@ -1763,7 +2042,7 @@ module.exports = Object.freeze({
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
-  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
+  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs, analyzeInsertedHtmlDomEffects,
   attrClass, valueClassFor, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
   strHasJsBsEven, strHasJsQuoteEsc, scanJsCodeLiteral,

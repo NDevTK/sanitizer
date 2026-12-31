@@ -1131,7 +1131,7 @@ function createAlloc(deps) {
           let elemVal = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
           if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') &&
               typeof sv.domCell === 'string' && sv.domCell.startsWith('celchild:')) {
-            elemVal = D.withDomCell(elemVal, sv.domCell);
+            elemVal = D.withDomCell(elemVal, sv.domCell.replace(/\.(?:childNodes|children)$/, ''));
             if (sv.domHtml) elemVal = Object.freeze(Object.assign({}, elemVal, { domHtml: sv.domHtml }));
           } else if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') && sv.domMainDoc === true) {
             elemVal = Object.freeze(Object.assign({}, elemVal, { domMainDoc: true }));
@@ -1365,7 +1365,7 @@ function createAlloc(deps) {
               let e = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
               if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') &&
                   typeof sv.domCell === 'string' && sv.domCell.startsWith('celchild:')) {
-                e = D.withDomCell(e, sv.domCell);
+                e = D.withDomCell(e, sv.domCell.replace(/\.(?:childNodes|children)$/, ''));
                 if (sv.domHtml) e = Object.freeze(Object.assign({}, e, { domHtml: sv.domHtml }));
               } else if ((sv.typeName === 'NodeList' || sv.typeName === 'HTMLCollection') && sv.domMainDoc === true) {
                 e = Object.freeze(Object.assign({}, e, { domMainDoc: true }));

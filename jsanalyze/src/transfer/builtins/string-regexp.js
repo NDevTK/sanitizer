@@ -1505,6 +1505,15 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           }
           return { state, value: D.withFormula(D.concrete(-1, 'number', loc), SMT.mkConst(-1)) };
         }
+        if (tv.domTokens && ns.length >= 3 && (arg1Undef || isCoercionFreeNumericArg(arg1))) {
+          const mTok = /^[ \t\n\f\r]+([^ \t\n\f\r]+)[ \t\n\f\r]+$/.exec(ns);
+          if (mTok && !D.domTokensCanContain(tv.domTokens, mTok[1])) {
+            if (m === 'includes') {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            return { state, value: D.withFormula(D.concrete(-1, 'number', loc), SMT.mkConst(-1)) };
+          }
+        }
         if (m === 'indexOf' && ns.length > 0 &&
             tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
           const pre = tv.strPattern.prefix;

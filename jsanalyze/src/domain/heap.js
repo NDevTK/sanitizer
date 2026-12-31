@@ -1374,6 +1374,11 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
         delete nextMeta.cwCallableKey;
       }
     }
+    if (hasOwnProp(cell.meta, 'computedWrite') &&
+        hasOwnProp(a.meta, 'computedWrite') !== hasOwnProp(b.meta, 'computedWrite')) {
+      if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+      nextMeta.cwMaybeAbsent = concrete(true, 'boolean');
+    }
     if (hasOwnProp(cell.meta, 'computedWriteKey')) {
       const aCwKeyOk = !hasOwnProp(a.meta, 'computedWrite') || hasOwnProp(a.meta, 'computedWriteKey');
       const bCwKeyOk = !hasOwnProp(b.meta, 'computedWrite') || hasOwnProp(b.meta, 'computedWriteKey');
@@ -3149,7 +3154,7 @@ function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
         if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
         nextFields[k] = nextV;
       }
-      if (!hadCur) {
+      if (!hadCur && !curCell.isDomCell) {
         const curM = !!(curMa && curMa.has(k));
         if (!curM) {
           if (!nextMa) nextMa = new Set(curMa || []);

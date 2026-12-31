@@ -149,7 +149,7 @@ function readExactVariantProp(state, cell, propName) {
   return null;
 }
 
-function readExactOpaqueDomProp(state, db, vv, propName) {
+function readExactOpaqueDomProp(state, db, vv, propName, ctx) {
   if (!db || !vv || vv.kind !== D.V.OPAQUE || !vv.typeName) return null;
   if (propName !== 'nodeType' && propName !== 'window' && propName !== 'document') return null;
   const protoClean = (protoId) => {
@@ -164,14 +164,15 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
   if (!protoClean('builtin:Object.prototype') || !protoClean('builtin:' + vv.typeName + '.prototype')) {
     return null;
   }
-  if (vv.domCell) {
-    const dc = D.overlayGetField(state.heap, vv.domCell, propName);
-    if (dc && ((dc.fields && Object.prototype.hasOwnProperty.call(dc.fields, propName)) ||
+  const ownCellClean = (cellId) => {
+    const dc = D.overlayGetField(state.heap, cellId, propName);
+    return !(dc && ((dc.fields && Object.prototype.hasOwnProperty.call(dc.fields, propName)) ||
         (dc.getters && Object.prototype.hasOwnProperty.call(dc.getters, propName)) ||
         D.cellMeta(dc, 'any') || cellComputedWriteCouldMatch(dc, propName) ||
-        D.cellMeta(dc, 'widened') || D.cellMeta(dc, 'opaqueSource'))) {
-      return null;
-    }
+        D.cellMeta(dc, 'widened') || D.cellMeta(dc, 'opaqueSource')));
+  };
+  if (vv.domCell && !ownCellClean(vv.domCell)) {
+    return null;
   }
   const hasUntrackedDomWrite = () => {
     if (state.heap && state.heap._readLog !== undefined) {
@@ -216,6 +217,42 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
     if (vv.domSelfTag === '#comment') return D.concrete(8, 'number', null);
     if (isDomCollection && !hasUntrackedDomWrite()) {
       return D.concrete(undefined, undefined, null);
+    }
+    // WHATWG DOM §2.2: `Event` subtypes do not inherit from `Node`.
+    if ((vv.typeName === 'Event' || D.typeChainIncludes(db, vv.typeName, 'Event')) &&
+        !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched) &&
+        protoClean('builtin:Event.prototype') && !hasUntrackedDomWrite()) {
+      return D.concrete(undefined, undefined, null);
+    }
+    // HTML Living Standard §7.2.2: `Window` does not have a `nodeType` IDL
+    // member; in closed-world HTML without global `nodeType`, own writes, or
+    // named DOM `id`/`name="nodeType"`, `window.nodeType === undefined`.
+    if (vv.typeName === 'Window' && !(vv.labels && vv.labels.size > 0) &&
+        ctx && ctx.closedWorld !== false &&
+        (vv.domCell === 'dom:global:window' || ownCellClean('dom:global:window'))) {
+      const domIdxW = ctx.htmlDomIndex;
+      const hasUnloadedExtW = !!(ctx.externalScripts &&
+        ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+      const winGlobalsW = ctx.module ? ctx.module._globalVarNames : null;
+      if (domIdxW && domIdxW.isHtmlDocument && !domIdxW.hasUnloadedExternalScripts && !hasUnloadedExtW &&
+          !(winGlobalsW && winGlobalsW.has('nodeType')) && !hasUntrackedDomWrite()) {
+        const dirtyStarW = D.overlayGetField(state.heap, 'dom:__attrsDirty', '*');
+        let winClobbered = !!(dirtyStarW && dirtyStarW.fields && dirtyStarW.fields['*']);
+        if (!winClobbered) {
+          const dirtyNamedW = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+          if (dirtyNamedW && dirtyNamedW.fields && dirtyNamedW.fields['named:*']) winClobbered = true;
+        }
+        if (!winClobbered) {
+          const dirtyStructW = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+          const namedKeyW = dirtyStructW ? D.cellMeta(dirtyStructW, 'namedKey') : null;
+          if (namedKeyW && !D.keyValueExcludesProp(namedKeyW, 'nodeType')) winClobbered = true;
+        }
+        if (!winClobbered && domIdxW.byId && domIdxW.byId.has('nodeType')) winClobbered = true;
+        if (!winClobbered && domIdxW.byName && domIdxW.byName.has('nodeType')) winClobbered = true;
+        if (!winClobbered) {
+          return D.concrete(undefined, undefined, null);
+        }
+      }
     }
     return null;
   }
@@ -402,8 +439,68 @@ function narrowDisjunctByProp(state, defs, blocks, varReg, keepFieldFn) {
           continue;
         }
       } else if (db) {
-        const fv = readExactOpaqueDomProp(state, db, vv, propName);
+        const fv = readExactOpaqueDomProp(state, db, vv, propName, defs ? defs._ctx : null);
         if (fv && !keepFieldFn(fv)) { changed = true; continue; }
+        if (!fv && propName === 'nodeType' && vv.typeName === 'Node' &&
+            !(vv.typeNames && vv.typeNames.size > 1) &&
+            undefFails() && protoClean('builtin:Object.prototype') && protoClean('builtin:Node.prototype')) {
+          let ownNtBad = false;
+          if (vv.domCell) {
+            const dc = D.overlayGetField(state.heap, vv.domCell, 'nodeType');
+            if (dc && ((dc.fields && Object.prototype.hasOwnProperty.call(dc.fields, 'nodeType')) ||
+                (dc.getters && Object.prototype.hasOwnProperty.call(dc.getters, 'nodeType')) ||
+                D.cellMeta(dc, 'any') || cellComputedWriteCouldMatch(dc, 'nodeType') ||
+                D.cellMeta(dc, 'widened') || D.cellMeta(dc, 'opaqueSource'))) {
+              ownNtBad = true;
+            }
+          }
+          if (!ownNtBad) {
+            const k1 = !!keepFieldFn(D.concrete(1, 'number', null));
+            const k2 = !!keepFieldFn(D.concrete(2, 'number', null));
+            const k3 = !!keepFieldFn(D.concrete(3, 'number', null));
+            const k4 = !!keepFieldFn(D.concrete(4, 'number', null));
+            const k7 = !!keepFieldFn(D.concrete(7, 'number', null));
+            const k8 = !!keepFieldFn(D.concrete(8, 'number', null));
+            const k9 = !!keepFieldFn(D.concrete(9, 'number', null));
+            const k10 = !!keepFieldFn(D.concrete(10, 'number', null));
+            const k11 = !!keepFieldFn(D.concrete(11, 'number', null));
+            const matchCount = (k1 ? 1 : 0) + (k2 ? 1 : 0) + (k3 ? 1 : 0) + (k4 ? 1 : 0) +
+              (k7 ? 1 : 0) + (k8 ? 1 : 0) + (k9 ? 1 : 0) + (k10 ? 1 : 0) + (k11 ? 1 : 0);
+            if (matchCount === 1) {
+              if (k9) {
+                const extCell = state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted') : null;
+                const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
+                const docCopy = Object.assign({}, vv, { typeName: 'Document' });
+                if (vv.domMainDoc === true && !extAdopted && !vv.domCell) {
+                  docCopy.domCell = 'dom:global:document';
+                }
+                kept.push(Object.freeze(docCopy));
+                changed = true;
+                continue;
+              }
+              if (k1) {
+                kept.push(Object.freeze(Object.assign({}, vv, { typeName: 'Element' })));
+                changed = true;
+                continue;
+              }
+              if (k3) {
+                kept.push(Object.freeze(Object.assign({}, vv, { typeName: 'Text', domSelfTag: '#text' })));
+                changed = true;
+                continue;
+              }
+              if (k8) {
+                kept.push(Object.freeze(Object.assign({}, vv, { typeName: 'Comment', domSelfTag: '#comment' })));
+                changed = true;
+                continue;
+              }
+              if (k11) {
+                kept.push(Object.freeze(Object.assign({}, vv, { typeName: 'DocumentFragment' })));
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
       }
     }
     kept.push(vv);

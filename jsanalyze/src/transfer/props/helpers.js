@@ -383,12 +383,59 @@ function builtinProtoHasUnknownSymbol(state, primType) {
   return false;
 }
 
-function strPatternOfKey(key) {
+function strPatternOfLeaf(key) {
   if (!key) return null;
+  if (key.kind === D.V.CONCRETE) {
+    if (typeof key.value === 'symbol') return null;
+    if (key.value !== null && (typeof key.value === 'object' || typeof key.value === 'function')) return null;
+    const s = String(key.value);
+    return { prefix: s, suffix: s, exactLength: s.length, minLength: s.length, maxLength: s.length };
+  }
+  if (key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
+    let prefix = null;
+    let suffix = null;
+    let minLen = Infinity;
+    let maxLen = -1;
+    for (let i = 0; i < key.values.length; i++) {
+      const x = key.values[i];
+      if (typeof x === 'symbol') return null;
+      if (x !== null && (typeof x === 'object' || typeof x === 'function')) return null;
+      const s = String(x);
+      if (s.length < minLen) minLen = s.length;
+      if (s.length > maxLen) maxLen = s.length;
+      if (prefix === null) {
+        prefix = s;
+        suffix = s;
+      } else {
+        let pi = 0;
+        const pLim = Math.min(prefix.length, s.length);
+        while (pi < pLim && prefix.charCodeAt(pi) === s.charCodeAt(pi)) pi++;
+        prefix = prefix.slice(0, pi);
+        let si = 0;
+        const sLim = Math.min(suffix.length, s.length);
+        while (si < sLim && suffix.charCodeAt(suffix.length - 1 - si) === s.charCodeAt(s.length - 1 - si)) si++;
+        suffix = si > 0 ? suffix.slice(suffix.length - si) : '';
+      }
+    }
+    if (prefix === null) return null;
+    const exactLength = minLen === maxLen ? minLen : undefined;
+    return { prefix, suffix, exactLength, minLength: minLen, maxLength: maxLen };
+  }
   if (key.kind === D.V.STR_PATTERN) {
-    const p = key.prefix || '';
-    const s = key.suffix || '';
-    return (p.length > 0 || s.length > 0) ? { prefix: p, suffix: s } : null;
+    const sp = (key.pattern && typeof key.pattern === 'object') ? key.pattern : key;
+    const p = sp.prefix || '';
+    const s = sp.suffix || '';
+    const hasLen = sp.exactLength !== undefined || sp.minLength !== undefined || sp.maxLength !== undefined;
+    if (p.length > 0 || s.length > 0 || hasLen) {
+      return {
+        prefix: p,
+        suffix: s,
+        exactLength: sp.exactLength,
+        minLength: sp.minLength,
+        maxLength: sp.maxLength,
+      };
+    }
+    return null;
   }
   if (key.kind === D.V.OPAQUE && key.strPattern && typeof key.strPattern === 'object') {
     const sp = key.strPattern;
@@ -404,6 +451,67 @@ function strPatternOfKey(key) {
         maxLength: sp.maxLength,
       };
     }
+  }
+  return null;
+}
+
+function strPatternOfKey(key) {
+  if (!key) return null;
+  if (key.kind !== D.V.DISJUNCT) return strPatternOfLeaf(key);
+  const vars = D.disjunctVariants(key);
+  let prefix = null;
+  let suffix = null;
+  let hasMin = true;
+  let hasMax = true;
+  let minLen = Infinity;
+  let maxLen = -1;
+  let sawAny = false;
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    const lp = strPatternOfLeaf(v);
+    if (!lp) return null;
+    sawAny = true;
+    const p = lp.prefix || '';
+    const s = lp.suffix || '';
+    if (prefix === null) {
+      prefix = p;
+      suffix = s;
+    } else {
+      let pi = 0;
+      const pLim = Math.min(prefix.length, p.length);
+      while (pi < pLim && prefix.charCodeAt(pi) === p.charCodeAt(pi)) pi++;
+      prefix = prefix.slice(0, pi);
+      let si = 0;
+      const sLim = Math.min(suffix.length, s.length);
+      while (si < sLim && suffix.charCodeAt(suffix.length - 1 - si) === s.charCodeAt(s.length - 1 - si)) si++;
+      suffix = si > 0 ? suffix.slice(suffix.length - si) : '';
+    }
+    const lo = lp.exactLength !== undefined ? lp.exactLength : lp.minLength;
+    const hi = lp.exactLength !== undefined ? lp.exactLength : lp.maxLength;
+    if (typeof lo === 'number') {
+      if (lo < minLen) minLen = lo;
+    } else {
+      hasMin = false;
+    }
+    if (typeof hi === 'number') {
+      if (hi > maxLen) maxLen = hi;
+    } else {
+      hasMax = false;
+    }
+  }
+  if (!sawAny) return null;
+  const outMin = hasMin && Number.isFinite(minLen) ? minLen : undefined;
+  const outMax = hasMax && maxLen >= 0 ? maxLen : undefined;
+  const outExact = (outMin !== undefined && outMin === outMax) ? outMin : undefined;
+  if (prefix.length > 0 || suffix.length > 0 || outExact !== undefined || outMin !== undefined || outMax !== undefined) {
+    return {
+      prefix,
+      suffix,
+      exactLength: outExact,
+      minLength: outMin,
+      maxLength: outMax,
+    };
   }
   return null;
 }

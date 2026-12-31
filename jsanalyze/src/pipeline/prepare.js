@@ -821,9 +821,36 @@ function recordDomIndexTag(map, key, tag) {
 function indexHtmlDomTokens(toks, htmlDomIndex) {
   for (let ti = 0; ti < toks.length; ti++) {
     const tok = toks[ti];
-    if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName) continue;
+    if (tok.type === 'doctype') {
+      if (htmlDomIndex.doctypeNames) {
+        const dm = /^\s*doctype\s+([^\s>]+)/i.exec(tok.value || '');
+        htmlDomIndex.doctypeNames.add(dm ? dm[1].toLowerCase() : '');
+      }
+      continue;
+    }
+    if (!tok.tagName) continue;
     const tagLower = tok.tagName.toLowerCase();
     const isLiveHtmlElem = !tok.ignored && !tok.inert;
+    if (tok.type === 'end') {
+      if (isLiveHtmlElem && htmlDomIndex.allTagsLower && (tagLower === 'p' || tagLower === 'br')) {
+        htmlDomIndex.allTagsLower.add(tagLower);
+      }
+      continue;
+    }
+    if (tok.type !== 'start' && tok.type !== 'self') continue;
+    if (isLiveHtmlElem && htmlDomIndex.allTagsLower) {
+      htmlDomIndex.allTagsLower.add(tagLower);
+      if (tagLower === 'image') htmlDomIndex.allTagsLower.add('img');
+      if (tagLower === 'table') {
+        htmlDomIndex.allTagsLower.add('tbody');
+        htmlDomIndex.allTagsLower.add('colgroup');
+      }
+      if (tagLower === 'tr' || tagLower === 'td' || tagLower === 'th') {
+        htmlDomIndex.allTagsLower.add('tbody');
+      }
+      if (tagLower === 'col') htmlDomIndex.allTagsLower.add('colgroup');
+      if (tagLower === 'svg' || tagLower === 'math') htmlDomIndex.hasForeignTags = true;
+    }
     if (tagLower === 'frameset' && isLiveHtmlElem) {
       htmlDomIndex.hasFrameset = true;
     }
@@ -855,10 +882,15 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
     if (!tok.attrs || tok.attrs.length === 0) continue;
     let rawStaticId = null;
     for (const attr of tok.attrs) {
-      if (!attr || !attr.name) continue;
+      if (!attr || !attr.name || attr.ignored) continue;
       const an = attr.name.toLowerCase();
       if (isLiveHtmlElem && htmlDomIndex.allAttrNames) {
         htmlDomIndex.allAttrNames.add(an);
+        if (htmlDomIndex.attrValuesByName) {
+          let vs = htmlDomIndex.attrValuesByName.get(an);
+          if (!vs) { vs = new Set(); htmlDomIndex.attrValuesByName.set(an, vs); }
+          vs.add(attr.value != null ? String(attr.value) : '');
+        }
       }
       if (!attr.value) continue;
       if (an === 'id') {
@@ -1516,8 +1548,12 @@ function createEmptyHtmlDomIndex() {
     byClass: new Map(),
     byName: new Map(),
     allAttrNames: new Set(),
+    attrValuesByName: new Map(),
     allClassNamesLower: new Set(),
     allIdsLower: new Set(),
+    allTagsLower: new Set(['html', 'head', 'body']),
+    doctypeNames: new Set(),
+    hasForeignTags: false,
     baseHref: null,
     isHtmlDocument: false,
     hasFrameset: false,

@@ -179,7 +179,7 @@ function createEvalOps(deps) {
         }
         if (allKnown && acc) return D.setReg(state, instr.dest, acc);
       }
-      const inRes = evalObjectHasKey(state, right, left, !instr.isPrivateIn, loc, ctx.typeDB, ctx, instr.left);
+      const inRes = evalObjectHasKey(state, right, left, !instr.isPrivateIn, loc, ctx.typeDB, ctx, instr.left, instr.right);
       if (inRes) return D.setReg(state, instr.dest, inRes);
       return applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op);
     }
@@ -553,10 +553,14 @@ function createEvalOps(deps) {
           outState = D.setDenseInc(outState, baseReg, instr.dest);
         }
       } else if (op === '-' && right && right.kind === D.V.CONCRETE && right.value === 1 &&
-          preDr && preDr.lenReg && instr.left != null && preDr.lenReg[instr.left]) {
-        const lr = preDr.lenReg[instr.left];
-        if (lr && lr.delta === 0 && D.isPositiveNumVal(left) && D.isNonNegativeIntVal(result)) {
-          outState = D.setDenseLenReg(outState, instr.dest, lr.objId, -1);
+          instr.left != null && instr.left !== instr.dest &&
+          D.isPositiveNumVal(left) && D.isNonNegativeIntVal(result)) {
+        outState = D.setDenseInc(outState, instr.dest, instr.left);
+        if (preDr && preDr.lenReg && preDr.lenReg[instr.left]) {
+          const lr = preDr.lenReg[instr.left];
+          if (lr && lr.delta === 0) {
+            outState = D.setDenseLenReg(outState, instr.dest, lr.objId, -1);
+          }
         }
       }
     }
